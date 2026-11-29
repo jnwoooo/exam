@@ -416,30 +416,6 @@ if HAVE_GXX:
           [r for r in layout_rows(rf) if r[1] == "통과" and "남은 구조체 다시 검사" in r[2]] and "배치 검사 불합격" in manual_notes(rf) and "REC" in rf["log"])
     check("H-28. stddef.h 의 include 는 남는 치환이 있으므로 남김(빼지 않음)", "stddef.h" in o_f or "stddef.h" in (changed(rf, "Src/Rec.h") or "") or "#include <stddef.h>" not in o_p)
 
-# ---- 38: 이어서 실행해도 C-12 의 판단이 같다
-m = Mock(ans_factory(K2, [(r"Put\(n\);", "Put(sz);"), (r"Put\(s\);", "Put(buf);"), (r"Put\(g_v\);", "Put(g_s);")], []))
-pk3 = make_pkg("C12R", (("Src/Util.h", UH), ("Src/Util.cpp", UC)))
-ctx = V._make_ctx(V._selftest_ns(os.path.join(work, "res"), pk3, m.url, from_vs="2008", no_compile=True, max_parallel=1,
-                                 ask=["Put 호출을 고쳐 주세요"], max_calls=1))
-try:
-    code1 = V.run_pipeline(ctx, [s for s, _n in V.STAGES])
-    rdir = ctx.run_dir
-finally:
-    ctx.store.close()
-    V._SINK.close()
-ns = V._selftest_ns(os.path.join(work, "res"), pk3, m.url, from_vs="2008", no_compile=True, max_parallel=1)
-ns.resume = rdir
-ctx = V._make_ctx(ns)
-try:
-    code2 = V.run_pipeline(ctx, [s for s, _n in V.STAGES], resume=True)
-finally:
-    ctx.store.close()
-    V._SINK.close()
-m.close()
-print("38", code1, code2)
-check("38. 예산으로 멈춘 뒤 이어서 실행한 결과가 한 번에 돈 결과와 같음(C-12 의 판단 포함)",
-      code1 == 4 and changed({"run": rdir}, "Src/Util.cpp") == ok_)
-
 # ---- A-5: 엉성하게 답하는 모의 모델. 멈추지 않고, 대상 밖을 고치지 않으며, 원본을 건드리지 않는다
 SL = """#include <string.h>
 #include <stdio.h>

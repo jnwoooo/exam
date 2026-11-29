@@ -361,8 +361,8 @@ if HAVE_GXX:
 src_v = open(os.path.join(sys.argv[1], "vupdate.py"), encoding="utf-8").read()
 ot = src_v[src_v.index("def _overload_table("):src_v.index("def _ovl_ptype(")]
 check("리팩토링: _overload_table 은 _decl_rows 를 쓰고 정규식을 따로 두지 않음", "_decl_rows(d)" in ot and "re.compile" not in ot)
-check("리팩토링: S6 끝 정리는 _s6_finalize 하나, 작업 다시 열기는 _reopen_task 하나",
-      src_v.count("        _s6_finalize(ctx)\n") == 1 and src_v.count("        _reopen_task(ctx, t, ") == 2)
+check("리팩토링: S6 끝 정리는 _s6_finalize 하나(0.14.0: 보통 실행과 재처리의 두 곳에서 부름), 작업 다시 열기는 _reopen_task 하나",
+      src_v.count("        _s6_finalize(ctx)\n") == 2 and src_v.count("        _reopen_task(ctx, t, ") == 2)
 
 bad = [n for n, ok in checks if not ok]
 for n, ok in checks:

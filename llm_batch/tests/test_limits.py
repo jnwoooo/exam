@@ -295,20 +295,10 @@ check("J: 환경변수 VUPDATE_LLM_ENDPOINT 의 주소로 호출함", stat["n"] 
 rep_txt = open(os.path.join(rd, "out", "report.md"), encoding="utf-8").read()
 check("F: 보고서에 처리 범위와 호출자가 적힘", "처리 범위: only=src/*, thirdparty/*" in rep_txt and "호출자: " in rep_txt)
 
-# H. 이어서 실행할 때 옵션 유지
-out = os.path.join(work, "rH")
-with lock:
-    stat.update(cur=0, max=0, n=0)
-code1, _ = cli("run", "--compat-llm", "3", "--package", pkg, "--from-vs", "2008", "--to-vs", "2022", "--platform", "x64", "--server-config", scfg,
-               "--llm-endpoint", url, "--only", "Src/A_*", "--no-llm", "--until", "S2", "--out", out)
-rd = last_run(out)
-code2, log2 = cli("run", "--resume", rd, "--server-config", scfg, "--llm-endpoint", url, "--only", "Src/*")
-opts = json.load(open(os.path.join(rd, "run.json"), encoding="utf-8"))["opts"]
-scope = dict(db(rd, "SELECT path, status FROM files WHERE kind='source'"))
-check("H: 이어서 실행해도 처음의 --no-llm, --only 가 유지됨",
-      opts["no_llm"] and opts["only"] == ["src/a_*"] and stat["n"] == 0
-      and scope.get("Src/B_util.cpp") == "범위제외" and "처리 범위(--only, --exclude)를 바꿀 수 없습니다" in log2
-      and code2 == 1)
+# H. (0.14.0) 일시정지·이어하기 옵션(--until, --resume)은 없어졌다. 재처리 옵션의 유지는 test_v140 에서 본다
+code1, log1 = cli("run", "--package", pkg, "--from-vs", "2008", "--to-vs", "2022", "--no-llm", "--until", "S2", "--out", os.path.join(work, "rH"))
+code2, log2 = cli("run", "--resume", os.path.join(work, "rH"))
+check("H: --until, --resume 을 주면 모르는 옵션으로 멈춤", code1 == 2 and "--until" in log1 and code2 == 2 and "--resume" in log2)
 
 # I. rules 명령
 code, text = cli("rules", "--from-vs", "2015", "--to-vs", "2022")

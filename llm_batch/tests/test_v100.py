@@ -536,17 +536,27 @@ cD, tD = cli("run", "--package", pkg, "--request", request("reqD.json", [{"id": 
 check("입력 오류: 모르는 cast 값은 종료 코드 3", cD == 3 and "cast" in tD)
 
 # ---------------------------------------------------------------- 4. 다른 수정과 겹치면 묶음 전체를 바꾸지 않는다
-cE, tE = cli("run", "--package", pkg, "--request", reqA, "--out", os.path.join(work, "E"), "--until", "S4", *BASE)
-rd = run_dir(os.path.join(work, "E"))
+# (0.14.0) --until·--resume 을 없앴다. 규칙 적용(S4) 바로 뒤에 겹치는 수정을 넣는 갈고리로 같은 상황을 만든다
 text = open(os.path.join(pkg, "Src", "MesProc.cpp"), "rb").read().decode("cp949").replace("\r\n", "\n")
 pos = text.index("szLot[m_nIdx], m_dto")
-import sqlite3
-con = sqlite3.connect(os.path.join(rd, "state.db"))
-con.execute("INSERT INTO edits(path,base,start,end,before,after,origin,ref,issue_ids,review,status,note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-            ("Src/MesProc.cpp", "snapshot", pos, pos + 5, "szLot", "szLot", "rule", "TEST", "", 0, "accepted", "시험용: 겹치는 수정"))
-con.commit()
-con.close()
-cE2, tE2 = cli("run", "--resume", rd, "--no-llm")
+_s4 = V.STAGE_FUNCS["S4"]
+
+
+def _s4_hook(ctx):
+    _s4(ctx)
+    ctx.store.x("INSERT INTO edits(path,base,start,end,before,after,origin,ref,issue_ids,review,status,note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("Src/MesProc.cpp", "snapshot", pos, pos + 5, "szLot", "szLot", "rule", "TEST", "", 0, "accepted", "시험용: 겹치는 수정"))
+    ctx.store.commit()
+
+
+V.STAGE_FUNCS["S4"] = _s4_hook
+try:
+    _ctx = V._make_ctx(V._selftest_ns(os.path.join(work, "E"), pkg, "", from_vs="2010", no_compile=True, no_llm=True, request=reqA))
+    V.run_pipeline(_ctx, [s for s, _n in V.STAGES])
+    _ctx.store.close()
+    V._SINK.close()
+finally:
+    V.STAGE_FUNCS["S4"] = _s4
 srcE = out_text(os.path.join(work, "E"), "changed", "Src", "MesProc.cpp")
 check("겹침: 다른 수정과 범위가 겹치면 그 묶음은 하나도 바꾸지 않음(전문 버퍼의 수정은 그대로 들어감)",
       "struct BuildListRec" not in srcE and "char szLot[MAX_ITEM][LEN_CODE + 1];" in srcE and "pBody->szQty" in srcE
@@ -581,7 +591,7 @@ check("옛 변환기: 문자열 배열을 글자 필드로 쪼개지 않고, 레
 mock.close()
 
 # ---------------------------------------------------------------- 7. 분석 함수 단위 확인
-ns = V._selftest_ns(os.path.join(work, "U"), pkg, "", from_vs="2010", no_compile=True, no_llm=True, until="S2")
+ns = V._selftest_ns(os.path.join(work, "U"), pkg, "", from_vs="2010", no_compile=True, no_llm=True)
 ctx = V._make_ctx(ns)
 try:
     V.run_pipeline(ctx, [s for s, _n in V.STAGES])

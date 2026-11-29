@@ -6,7 +6,7 @@
   1. 구조 분석: 블록 트리, 제어문 범위, 선언 찾기
   2. 배열·표 -> 구조체: 사용처 전수 분류, 기계적으로 못 바꾸는 곳은 sLLM 에, 실패하면 요청 전체를 되돌림, 큰 표
   3. 참고 영역과 작업 나누기
-  4. 호출 예산, 대기, 이어서 실행
+  4. 호출 예산, 대기, 재처리
   5. 수용 검사: 새 이름, 선언 변화, 크기 인자, 중복 선언
   6. 요청문(--ask): 원문을 sLLM 이 의도별로 나누고, 도구가 대상을 찾아 의도별로 수정 요청을 보냄
   7. 환경 호환성 항목의 처리 깊이(--compat-llm 1|2|3. 기본 1)
@@ -38,13 +38,13 @@ def cli(*args):
 
 
 def out_of(root, *parts):
-    hits = [os.path.join(b, parts[-1]) for b, _d, fs in os.walk(root) if parts[-1] in fs and b.replace("\\", "/").endswith("/".join(("out",) + parts[:-1]))]
-    return open(hits[0], "rb").read().decode("cp949" if parts[0] == "changed" else "utf-8") if hits else ""
+    hits = sorted(os.path.join(b, parts[-1]) for b, _d, fs in os.walk(root) if parts[-1] in fs and b.replace("\\", "/").endswith("/".join(("out",) + parts[:-1])))
+    return open(hits[-1], "rb").read().decode("cp949" if parts[0] == "changed" else "utf-8") if hits else ""   # 가장 나중 실행(재처리 폴더 _r1 …)
 
 
 def run_dir(root):
-    hits = [b for b, _d, fs in os.walk(root) if "state.db" in fs]
-    return hits[0] if hits else ""
+    hits = sorted(b for b, _d, fs in os.walk(root) if "state.db" in fs)
+    return hits[-1] if hits else ""
 
 
 def write(pkg, rel, lines):
@@ -259,17 +259,28 @@ src = out_of(os.path.join(work, "m2"), "changed", "Src", "Many.cpp")
 check("작업 나누기(V8): 한 작업이 실패해도 그 작업의 8곳만 수동 검토로 가고 나머지 12곳은 고쳐짐",
       src.count("fgets(") == 12 and "gets(b10);" in src and "fgets(b01," in src and "fgets(b20," in src)
 
-# ------------------------------------------------------------------ 4. 호출 예산, 대기, 이어서 실행
+# ------------------------------------------------------------------ 4. 호출 예산, 대기, 재처리(0.14.0: 이어서 실행 대신)
+
+
+def retry_all(rd, *extra):
+    """끝난 실행의 retry_list.md 에서 모든 주제에 '예'를 적고 --retry 로 다시 처리한다. 결과는 새 폴더(_r1)"""
+    p = os.path.join(rd, "out", "retry_list.md")
+    t = open(p, encoding="utf-8").read().replace("- 다시: \n", "- 다시: 예\n")
+    open(p, "w", encoding="utf-8").write(t)
+    return cli("run", "--retry", rd, *extra)
+
+
 m = Mock(fix_gets)
 code1, text = cli(*BASEC, "--package", pkg, "--llm-endpoint", m.url, "--max-calls", "1", "--out", os.path.join(work, "b1"))
 rd = run_dir(os.path.join(work, "b1"))
 src1, rep1 = out_of(os.path.join(work, "b1"), "changed", "Src", "Many.cpp"), out_of(os.path.join(work, "b1"), "report.md")
 check("호출 예산(V11): --max-calls 를 다 쓰면 남은 작업을 대기로 두고 종료 코드 4",
       code1 == 4 and m.calls == 1 and src1.count("fgets(") == 8 and "아직 끝나지 않은 실행" in rep1 and "수동 검토 0건" in text)
-code2, text = cli("run", "--resume", rd)
+code2, text = retry_all(rd)
 src2, rep2 = out_of(os.path.join(work, "b1"), "changed", "Src", "Many.cpp"), out_of(os.path.join(work, "b1"), "report.md")
 m.close()
-check("이어서 실행(V11): 주소를 다시 주지 않아도 이어서 보내고, 받아 둔 응답은 다시 보내지 않음(호출 합계 3회)",
+print("V11 재처리", code2, m.calls, src2.count("fgets("), "아직 끝나지 않은 실행" in rep2)
+check("재처리(V11, 0.14.0): F1(보내지 못함)을 고르면 주소를 다시 주지 않아도 남은 것만 보냄(호출 합계 3회). 결과는 새 폴더",
       code2 in (0, 1) and m.calls == 3 and src2.count("fgets(") == 20 and "아직 끝나지 않은 실행" not in rep2)
 
 
@@ -288,9 +299,10 @@ src1, manual1 = out_of(os.path.join(work, "b2"), "changed", "Src", "Many.cpp"), 
 check("과부하: 서버가 끝까지 바쁘다고 답한 작업은 수동 검토가 아니라 대기로 둠(종료 코드 4)",
       code1 == 4 and src1.count("fgets(") == 12 and "gets(b10);" in src1 and "b10" not in manual1)
 m = Mock(fix_gets)
-code2, text = cli("run", "--resume", rd, "--llm-endpoint", m.url)
+code2, text = retry_all(rd, "--llm-endpoint", m.url)
 m.close()
-check("과부하 뒤 이어서 실행: 대기였던 작업만 새로 보냄(1회)", m.calls == 1 and out_of(os.path.join(work, "b2"), "changed", "Src", "Many.cpp").count("fgets(") == 20)
+print("과부하 재처리", code2, m.calls, out_of(os.path.join(work, "b2"), "changed", "Src", "Many.cpp").count("fgets("))
+check("과부하 뒤 재처리: 대기였던 작업만 새로 보냄(1회)", m.calls == 1 and out_of(os.path.join(work, "b2"), "changed", "Src", "Many.cpp").count("fgets(") == 20)
 
 pkgw = os.path.join(work, "WIDE")
 Lw = ["#include <windows.h>", "", "void WideFn(HWND h, void** p)", "{"]
@@ -319,12 +331,12 @@ src0 = out_of(os.path.join(work, "w0"), "changed", "Src", "Wide.cpp")
 m = Mock(fix_swl)
 code1, text1 = cli(*BASEC, "--platform", "x64", "--package", pkgw, "--llm-endpoint", m.url, "--server-config", cfgw, "--max-calls", "1", "--out", os.path.join(work, "w1"))
 src1 = out_of(os.path.join(work, "w1"), "changed", "Src", "Wide.cpp")
-code2, text2 = cli("run", "--resume", run_dir(os.path.join(work, "w1")), "--server-config", cfgw)
+code2, text2 = retry_all(run_dir(os.path.join(work, "w1")), "--server-config", cfgw)
 src2 = out_of(os.path.join(work, "w1"), "changed", "Src", "Wide.cpp")
 m.close()
 check("분할 순차와 대기: 한 구간의 뒤 조각이 대기 중이면 앞 조각의 수정도 결과에 넣지 않음(시험 조건: 조각 2개 이상)",
       n_parts >= 2 and src0.count("SetWindowLongPtr(") == 40 and code1 == 4 and "SetWindowLongPtr(" not in src1)
-check("분할 순차와 대기: 이어서 실행하면 끊지 않은 실행과 같은 결과가 되고 호출 합계도 같음",
+check("분할 순차와 대기: 재처리하면 끊지 않은 실행과 같은 결과가 되고 호출 합계도 같음",
       src2 == src0 and m.calls == n_parts and code2 != 4)
 
 pkg = os.path.join(work, "ARR8")
@@ -337,10 +349,10 @@ rd = run_dir(os.path.join(work, "h1"))
 check("요청의 원자성과 대기: sLLM 에 맡긴 사용처가 대기 중이면 그 요청의 수정을 결과에 넣지 않음(반쯤 바뀐 결과를 내지 않음)",
       code1 == 4 and not out_of(os.path.join(work, "h1"), "changed", "Src", "Data.cpp") and "대기 중" in out_of(os.path.join(work, "h1"), "report.md"))
 m = Mock(arr_responder)
-code2, text = cli("run", "--resume", rd, "--llm-endpoint", m.url)
+code2, text = retry_all(rd, "--llm-endpoint", m.url)
 m.close()
 src = out_of(os.path.join(work, "h1"), "changed", "Src", "Data.cpp")
-check("요청의 원자성과 대기: 이어서 실행해 사용처가 고쳐지면 요청 전체를 적용",
+check("요청의 원자성과 대기: 재처리로 사용처가 고쳐지면 요청 전체를 적용",
       code2 != 4 and "G_DATA_T g_data = {0};" in src and "((int*)&g_data)[i]" in src and "Send((int*)&g_data);" in src and "g_data.temp = 20;" in src)
 # ------------------------------------------------------------------ 5. 수용 검사 추가
 pkg = os.path.join(work, "CHK")
@@ -483,9 +495,9 @@ m = ask_mock([intent("modify", "Catalog 호출의 인자에 1을 더한다", nam
              edit=lambda l: l.replace("Catalog(a)", "Catalog(a + 1)"))
 code1, text = cli(*BASE, "--package", pkg, "--llm-endpoint", m.url, "--max-calls", "1", "--ask", "Catalog 호출의 인자에 1을 더해 줘", "--out", os.path.join(work, "s2r"))
 n1 = m.calls
-code2, text = cli("run", "--resume", run_dir(os.path.join(work, "s2r")))
+code2, text = retry_all(run_dir(os.path.join(work, "s2r")))
 m.close()
-check("요청문과 호출 예산: 분석 호출도 예산에 들어가고, 이어서 실행하면 분석 결과를 다시 묻지 않고 남은 수정 요청만 보냄",
+check("요청문과 호출 예산: 분석 호출도 예산에 들어가고, 재처리하면 분석 결과를 다시 묻지 않고 남은 수정 요청만 보냄",
       code1 == 4 and n1 == 1 and code2 == 0 and m.calls == 2 and "Catalog(a + 1);" in out_of(os.path.join(work, "s2r"), "changed", "Src", "Svc.cpp"))
 
 m = ask_mock([intent("modify", "if 문의 조건식을 괄호로 한 번 더 감싼다", construct="if")])

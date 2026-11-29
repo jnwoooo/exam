@@ -516,18 +516,20 @@ try:
 finally:
     ctx.store.close()
     V._SINK.close()
-ns = V._selftest_ns(os.path.join(work, "res"), pkA, m.url, from_vs="2008", no_compile=True, max_parallel=1)
-ns.resume = rd
-ctx = V._make_ctx(ns)
+lst = os.path.join(rd, "out", "retry_list.md")                # (0.14.0) 이어서 실행 대신 재처리: 모든 주제에 '예'
+txt = open(lst, encoding="utf-8").read().replace("- 다시: \n", "- 다시: 예\n")
+open(lst, "w", encoding="utf-8").write(txt)
+ctx = V._make_ctx(V._selftest_ns(os.path.join(work, "res"), None, m.url, max_parallel=1, retry=rd))
 try:
-    code2 = V.run_pipeline(ctx, [s for s, _n in V.STAGES], resume=True)
+    code2 = V.run_pipeline(ctx, [s for s, _n in V.STAGES])
+    rd2 = ctx.run_dir
 finally:
     ctx.store.close()
     V._SINK.close()
 m.close()
-same = all(changed(full, x) == changed({"run": rd}, x) for x in ("A/Src/Calc1.cpp", "A/Src/Calc2.cpp"))
-print("A-4", code1, code2, changed({"run": rd}, "A/Src/Calc1.cpp"))
-check("A-4. 이어서 실행: 예산으로 멈춘(종료 코드 4) 뒤 --resume 의 결과가 한 번에 돈 결과와 같음(1-b 로 Calc 두 파일 모두 빠짐)",
+same = all(changed(full, x) == changed({"run": rd2}, x) for x in ("A/Src/Calc1.cpp", "A/Src/Calc2.cpp"))
+print("A-4", code1, code2, changed({"run": rd2}, "A/Src/Calc1.cpp"))
+check("A-4. 재처리(0.14.0): 예산으로 멈춘(종료 코드 4) 뒤 모든 주제를 고른 --retry 의 결과가 한 번에 돈 결과와 같음(1-b 로 Calc 두 파일 모두 빠짐)",
       code1 == 4 and same and changed(full, "A/Src/Calc1.cpp") is None)
 
 bad = [n for n, ok in checks if not ok]

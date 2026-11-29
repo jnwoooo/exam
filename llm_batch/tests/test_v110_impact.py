@@ -488,17 +488,20 @@ finally:
     V._SINK.close()
 a_mid = changed({"run": run_dir}, "Src/A.cpp")
 n_mid = len(m.prompts)
-ns = V._selftest_ns(os.path.join(work, "res"), pk1, m.url, from_vs="2008", no_compile=True, max_parallel=1)
-ns.resume = run_dir
+lst = os.path.join(run_dir, "out", "retry_list.md")              # (0.14.0) 이어서 실행 대신 재처리: 모든 주제에 '예'
+txt = open(lst, encoding="utf-8").read().replace("- 다시: \n", "- 다시: 예\n")
+open(lst, "w", encoding="utf-8").write(txt)
+ns = V._selftest_ns(os.path.join(work, "res"), None, m.url, max_parallel=1, retry=run_dir)
 ctx = V._make_ctx(ns)
 try:
-    code2 = V.run_pipeline(ctx, [s for s, _n in V.STAGES], resume=True)
+    code2 = V.run_pipeline(ctx, [s for s, _n in V.STAGES])
+    run_dir2 = ctx.run_dir
 finally:
     ctx.store.close()
     V._SINK.close()
 m.close()
-a_end, b_end, h_end = changed({"run": run_dir}, "Src/A.cpp"), changed({"run": run_dir}, "Src/B.cpp"), changed({"run": run_dir}, "Src/Calc.h")
-check("이어서 실행: 예산으로 전파가 멈추면(종료 코드 4) 처음 수정도 이번 결과에 넣지 않고(held), --resume 에서 전파를 마치고 함께 넣음",
+a_end, b_end, h_end = changed({"run": run_dir2}, "Src/A.cpp"), changed({"run": run_dir2}, "Src/B.cpp"), changed({"run": run_dir2}, "Src/Calc.h")
+check("재처리(0.14.0): 예산으로 전파가 멈추면(종료 코드 4) 처음 수정도 이번 결과에 넣지 않고(held), 그 주제(F1)를 고른 --retry 에서 전파를 마치고 함께 넣음",
       code1 == 4 and held >= 1 and (a_mid is None or "nMode" not in a_mid) and code2 in (0, 1)
       and a_end and "int Calc(int nVal, int nMode)" in a_end and b_end and "Calc(5, 0)" in b_end and h_end and "int Calc(int nVal, int nMode);" in h_end
       and len(m.prompts) > n_mid)

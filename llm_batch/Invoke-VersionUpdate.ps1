@@ -5,7 +5,7 @@
   같은 폴더의 vupdate.exe (없으면 python vupdate.py) 를 호출한다.
   처리는 전부 vupdate 가 한다. 이 스크립트는 인자를 넘기고 종료 코드를 돌려줄 뿐이다.
   종료 코드: 0 완료 / 1 완료(수동 검토 있음) / 2 단계 실패 / 3 입력 오류
-             4 sLLM 에 보내지 못한 작업이 대기로 남음(-MaxCalls 를 다 썼거나 서버가 계속 바쁨). -Resume 으로 이어서 보낸다
+             4 sLLM 에 보내지 못한 작업이 대기로 남음(-MaxCalls 를 다 썼거나 서버가 계속 바쁨). out\retry_list.md 의 F1 에서 골라 -Retry 로 보낸다
 
   sLLM(또는 중계 서버) 주소는 이 스크립트에 적지 않는다. 다음 순서로 정해진다.
     1) -LlmEndpoint  2) 환경변수 VUPDATE_LLM_ENDPOINT  3) config\server.json 의 llm.endpoint
@@ -23,16 +23,14 @@
   .\Invoke-VersionUpdate.ps1 -Package D:\src\PKG_A -FromVs 2008 -ToVs 2022 -Backups keep
   (백업으로 보이는 폴더와 파일도 처리한다. 주지 않으면 skip: 빼고 out\backup_excluded.md 에 목록을 낸다)
 .EXAMPLE
-  .\Invoke-VersionUpdate.ps1 -Resume D:\work\runs\PKG_A\20261124_101500
+  .\Invoke-VersionUpdate.ps1 -Retry D:\work\runs\PKG_A\20261124_101500
+  (끝난 실행의 out\retry_list.md 에서 '- 다시: 예'로 고른 실패 주제만 sLLM 에 다시 묻는다. 결과는 새 폴더 20261124_101500_r1)
 .EXAMPLE
   .\Invoke-VersionUpdate.ps1 -Package D:\src\PKG_A -FromVs 2008 -ToVs 2022 -MaxCalls 200
-  (sLLM 호출을 200회까지만 한다. 남은 작업이 있으면 종료 코드 4 로 끝나고, -Resume 으로 이어서 보낸다)
+  (sLLM 호출을 200회까지만 한다. 남은 작업이 있으면 종료 코드 4 로 끝나고, retry_list.md 의 F1 에서 골라 -Retry 로 보낸다)
 .EXAMPLE
   .\Invoke-VersionUpdate.ps1 -Package D:\src\PKG_A -FromVs 2008 -ToVs 2022 -Ask "WriteLog 호출에 줄 번호 인자를 추가하고 g_data 배열을 구조체로 바꾼다"
   (요청문. 형식 없이 글로 적는다. sLLM 이 의도별로 나누고 도구가 대상을 찾아 수정 요청을 보낸다. 결과는 out\ask_plan.json)
-.EXAMPLE
-  .\Invoke-VersionUpdate.ps1 -Package D:\src\PKG_A -FromVs 2008 -ToVs 2022 -Only "Src/Net/*" -UntilStage S5 -Ask "if 문 안에서 로그를 남기는 함수를 찾아 줘"
-  (대상 판정까지만 돌려 out\ask_trace.md 로 모델의 답과 어떻게 이해했는지 먼저 본다)
 .EXAMPLE
   .\Invoke-VersionUpdate.ps1 -Package D:\src\PKG_A -FromVs 2008 -ToVs 2022 -CompatLlm 3 -MaxCalls 50
   (환경 호환성 항목의 처리 깊이. 1: 기계적 변경만(기본), 2: 1 + 선언을 읽어 판정하는 기계적 변환(지역 배열에 쓰는 보안 CRT 호출),
@@ -74,8 +72,8 @@ param(
     [string]$VsPath,
     [string]$SdkPath,
     [string]$Out,
-    [string]$UntilStage,
-    [string]$Resume,
+    [string]$Retry,
+    [string]$RetryList,
     [switch]$DryRun,
     [switch]$NoCompile,
     [switch]$NoLlm,
@@ -88,8 +86,9 @@ $exe = Join-Path $here "vupdate.exe"
 $py = Join-Path $here "vupdate.py"
 
 $a = @("--console-encoding", "utf-8", "run")
-if ($Resume) {
-    $a += @("--resume", $Resume)
+if ($Retry) {
+    $a += @("--retry", $Retry)
+    if ($RetryList) { $a += @("--retry-list", $RetryList) }
 } else {
     if (-not $Package) { Write-Host "오류: -Package 로 대상 패키지 폴더를 지정하세요."; exit 3 }
     $a += @("--package", $Package)
@@ -125,7 +124,6 @@ if ($MaxCalls -gt 0) { $a += @("--max-calls", "$MaxCalls") }
 if ($VsPath)      { $a += @("--vs-path", $VsPath) }
 if ($SdkPath)     { $a += @("--sdk-path", $SdkPath) }
 if ($Out)         { $a += @("--out", $Out) }
-if ($UntilStage)  { $a += @("--until", $UntilStage) }
 if ($DryRun)      { $a += "--dry-run" }
 if ($NoCompile)   { $a += "--no-compile" }
 if ($NoLlm)       { $a += "--no-llm" }

@@ -370,9 +370,12 @@ for rel in ("Src/Net/Sock.cpp", "Src/Ui/View.cpp", "ThirdParty/Lib.cpp"):
                      "    gets(buf);", "    SetWindowLong(h, GWL_USERDATA, (LONG)p);", "}"])
 V.write_bytes(os.path.join(work, "ex_rules.json"), json.dumps([{"id": "R-X-EXAMPLE", "tier": "T3", "title": "예시 규칙", "pattern": "OldVendorCall\\s*\\("}],
                                                                ensure_ascii=False).encode("utf-8"))
-mock = Mock(lambda user: "NO_CHANGE")
-c0, t0 = cli("run", "--package", pkg, "--from-vs", "2010", "--to-vs", "2022", "--no-compile", "--until", "S4", "--out", os.path.join(work, "ex_seed"))
+mock = Mock(lambda user: "고칠 수 없습니다")                  # (0.14.0) 형식에 맞지 않는 답: 실패 주제(F2)가 생겨 --retry 예를 돌릴 수 있다
+c0, t0 = cli("run", "--package", pkg, "--from-vs", "2010", "--to-vs", "2022", "--no-compile", "--compat-llm", "3", "--llm-endpoint", mock.url,
+             "--out", os.path.join(work, "ex_seed"))
 run_seed = [b for b, _d, fs in os.walk(os.path.join(work, "ex_seed")) if "state.db" in fs][0]
+seed_list = os.path.join(run_seed, "out", "retry_list.md")
+V.write_bytes(seed_list, open(seed_list, encoding="utf-8").read().replace("- 다시: \n", "- 다시: 예\n").encode("utf-8"))
 fill = {"PKG": pkg, "OUT": os.path.join(work, "ex_out"), "ASKFILE": os.path.join(vdir, "config", "EXAMPLE_asks.txt"),
         "REQ": os.path.join(vdir, "config", "requests", "EXAMPLE.json"), "SERVER": os.path.join(vdir, "config", "server.json"),
         "RULES": os.path.join(work, "ex_rules.json"), "EXC": os.path.join(vdir, "config", "EXAMPLE_exceptions.json"), "RUN": run_seed}
@@ -386,11 +389,13 @@ for _title, rows in V.USAGE:
         argv = [mock.url if a.startswith("http://10.") else a for a in argv]
         argv = [a.format(**fill) if "{" in a else a for a in argv]
         if argv[0] == "run":
-            if "--out" not in argv and "--resume" not in argv:
-                argv += ["--out", os.path.join(work, "ex_out")]
-            if "--resume" not in argv:
+            if "--retry" in argv:                           # (0.14.0) 재처리 예: 위의 실행을 기준으로, 모든 주제에 '예'를 적은 목록으로
+                argv = [seed_list if a.endswith("retry_list.md") else a for a in argv] + ["--llm-endpoint", mock.url]
+            else:
+                if "--out" not in argv:
+                    argv += ["--out", os.path.join(work, "ex_out")]
                 argv += ["--no-llm", "--no-compile"]        # 예시의 옵션이 받아들여지는지만 본다(서버와 컴파일러는 쓰지 않는다)
-                if "--until" not in argv and "--dry-run" not in argv:
+                if "--dry-run" not in argv:
                     argv.append("--dry-run")
         code, text = cli(*argv)
         ran += 1

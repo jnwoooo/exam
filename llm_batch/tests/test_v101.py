@@ -187,10 +187,12 @@ check("--backups keep: 백업에 같은 이름의 구조체가 또 정의돼 있
       "MES_HDR msg_pBuf;" in srcB and "memcpy(pSeq, msg_pBuf.szSeq, 6);" in srcB and "같은 이름의 정의" in scanB and "include 하는 헤더의 정의" in scanB)
 
 # ---------------------------------------------------------------- 5. 이어서 실행, 입력 오류, 사용 예
-cC, tC = cli("run", "--package", pkg, "--out", os.path.join(work, "C"), "--until", "S2", *BASE)
-cC2, tC2 = cli("run", "--resume", run_dir(os.path.join(work, "C")), "--backups", "keep", "--no-llm")
+cC, tC = cli("run", "--package", pkg, "--out", os.path.join(work, "C"), *BASE)
+cC2, tC2 = cli("run", "--retry", run_dir(os.path.join(work, "C")), "--backups", "keep")
 fC = {r["path"]: r for r in rows(os.path.join(work, "C"), "SELECT path, status FROM files")}
-check("이어서 실행: 처음 실행의 값을 그대로 쓰고, 바꾸려 하면 알려 줌", fC["Src/Main_bak.cpp"]["status"] == "백업제외" and "백업 처리(--backups)를 바꿀 수 없습니다" in tC2)
+check("(0.14.0) 재처리: 고른 주제가 없으면 입력 오류(3)로 멈추고 새 폴더를 만들지 않음. 기준 실행의 백업 처리는 그대로",
+      fC["Src/Main_bak.cpp"]["status"] == "백업제외" and cC2 == 3 and "고른 주제가 없습니다" in tC2
+      and not [d for d in os.listdir(os.path.dirname(run_dir(os.path.join(work, "C")))) if "_r" in d])
 cD, tD = cli("run", "--package", pkg, "--out", os.path.join(work, "D"), "--backups", "maybe", *BASE)
 check("입력 오류: 모르는 값은 받지 않음", cD != 0 and "maybe" in tD)
 cE, tE = cli("examples")
