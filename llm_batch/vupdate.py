@@ -142,7 +142,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.14.1"
+VERSION = "0.14.2"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -6799,11 +6799,11 @@ def _layout_probe(ctx, rel, text, checks):
             key = sha256_bytes(("layout\n%s\n%s" % (key, sha256_bytes(probe_text.encode("utf-8")))).encode("utf-8"))
         hit = _cc_get(ctx, key)
         if hit is not None:
-            ran, diags, raw = hit["ran"], hit["diags"], "(재처리: 같은 입력의 컴파일 결과를 다시 씀)\n" + hit["raw"]
+            ran, diags, raw = hit["ran"], _cc_abs_diags(hit["diags"], root), "(같은 입력의 컴파일 결과를 다시 씀)\n" + hit["raw"]
         else:
             ran, diags, raw = run_cl_syntax(ctx.tools, src, dname, flags, ctx.cfg["limits"]["compile_timeout_sec"], plan["arch"])
             if ran:
-                _cc_put(ctx, key, ran, diags, raw)
+                _cc_put(ctx, key, ran, _cc_rel_diags(diags, root, src), raw)
         write_text(ctx.p("logs", "compile", "layout", rel.replace("/", "__") + ".log"), raw)
     except Exception as ex:
         return None, "배치 검사를 하지 못함(%s: %s)" % (type(ex).__name__, ex)
@@ -9289,6 +9289,14 @@ def shift_pos(pos, edits):
 def reject_edits(ctx, ids_reasons):
     """수정 레코드를 기각하고, 연결된 이슈를 수동 검토로 돌린다."""
     st = ctx.store
+    ids_reasons = list(ids_reasons)
+    try:
+        _reject_edits_body(ctx, st, ids_reasons)
+    finally:
+        _retry_restore(ctx, [eid for eid, _r in ids_reasons])  # (0.14.2) 재처리: 기준 수정을 덮은 수정이 빠지면 기준 수정을 되살린다
+
+
+def _reject_edits_body(ctx, st, ids_reasons):
     for eid, reason in ids_reasons:
         row = st.q("SELECT issue_ids, path, before FROM edits WHERE id=?", (eid,))
         st.x("UPDATE edits SET status='rejected', note=? WHERE id=?", (reason, eid))
@@ -9592,12 +9600,28 @@ def check_block(task, search, replace):
         return None, "괄호 짝이 원문과 달라짐"
     if task.get("retry_b"):                                    # (0.14.0) 재처리 차례 B: 앞뒤의 같은 줄을 떼어 앞 차례의 수정과 겹치지 않게 한다
         ts, te, before, replace = _trim_same_lines(ts, te, before, replace)
+    repl = []
     if task.get("view_edits"):                                 # (0.14.1) 기준 실행이 이미 고친 줄은 건드리지 않는다(고친 것을 지키고, 위치를 되돌릴 수 있게)
-        for vs, ve in _view_spans(task["view_edits"]):
-            if (ts < ve and te > vs) or (ts == te and vs < ts < ve):
-                ln = bisect.bisect_right(task["ls1"], vs)
-                return None, "처음 실행에서 이미 고친 줄(%d줄 근처)을 건드림. [수정 대상 줄]만 고치고 이미 고친 줄은 그대로 둔다" % ln
-    return {"start": ts, "end": te, "before": before, "after": replace}, ""
+        tl = _task_target_spans(task)                          # (0.14.2) 다만 [수정 대상 줄]에 든 고친 줄은 다시 고칠 수 있다(한 줄에 두 요청)
+        spans = list(zip(_view_spans(task["view_edits"]), task["view_edits"]))
+        moved = True
+        while moved:
+            moved = False
+            for (vs, ve), b in spans:
+                if not ((ts < ve and te > vs) or (ts == te and vs < ts < ve) or (vs == ve and ts < vs < te)):
+                    continue
+                if not any((vs < b2 and ve > a2) or (vs == ve and a2 <= vs <= b2) for a2, b2 in tl):
+                    ln = bisect.bisect_right(task["ls1"], vs)
+                    return None, "처음 실행에서 이미 고친 줄(%d줄 근처)을 건드림. [수정 대상 줄]만 고치고 이미 고친 줄은 그대로 둔다" % ln
+                if ts > vs or te < ve:                         # 고친 범위를 다 덮게 넓힌다(글은 같다). 합친 수정이 그 기준 수정을 대신한다
+                    nts, nte = min(ts, vs), max(te, ve)
+                    replace = text1[nts:ts] + replace + text1[te:nte]
+                    ts, te = nts, nte
+                    before = text1[ts:te]
+                    moved = True
+                if b["id"] not in repl:
+                    repl.append(b["id"])
+    return {"start": ts, "end": te, "before": before, "after": replace, "replaces": repl}, ""
 
 
 def _symbol_hits(ctx, short):
@@ -10317,7 +10341,7 @@ def _make_task(rel, d, text1, ls1, big, members, la, lb, fn, guidance, env_txt, 
             "fmt": {"env": env_txt, "guidance": "\n".join(guidance), "targets": "\n".join(targets),
                     "context": context, "path": rel, "start_line": la, "end_line": lb, "code": view},
             "plan": {"d": d, "big": big, "fn": fn, "guidance": guidance, "env": env_txt, "members": list(members), "aux": aux},
-            "view_edits": list((aux or {}).get("view_edits") or []),
+            "view_edits": list((aux or {}).get("view_edits") or []), "view_post": (aux or {}).get("view_post"),
             "extra": "", "feedback": "", "attempts": 0, "ctx_rounds": 0, "over": 0}
 
 
@@ -10511,6 +10535,7 @@ def plan_tasks(ctx, only_ids=None):
         e0 = live_edits(ctx, rel, "snapshot")
         text1, _bad = apply_edits(d.text, e0)
         vE = _retry_view_edits(ctx, rel, text1)            # (0.14.1) 재처리 차례 B: 기준 실행의 수정(살아 있는 것)을 반영한 본문으로 조각을 만든다
+        text_post = text1
         if vE:
             text1 = apply_edits(text1, vE)[0]                  # 조각은 고친 뒤의 모습. 받은 수정은 기록할 때 규칙 수정 반영 본문의 위치로 되돌린다
         ls1 = _line_starts(text1)
@@ -10528,10 +10553,7 @@ def plan_tasks(ctx, only_ids=None):
                 st.x("UPDATE issues SET status='skipped', note='규칙 수정 범위에 포함됨' WHERE id=?", (i["id"],))
                 continue
             if vE:
-                p = shift_pos(p, vE)
-                if p is None:                                  # 차례 B 의 준비(_retry_phase_b)가 덮은 수정을 뺀다. 그래도 남으면 사람에게
-                    _mark_manual(ctx, [i["id"]], "재처리: 이 곳이 기준 실행의 수정 범위 안이라 고친 코드 위에서 다시 물을 수 없음")
-                    continue
+                p = _view_pos_in(p, vE)                        # (0.14.2) 기준 실행이 고친 줄 안이면 그 고친 줄을 대상 줄로 둔다
             located.append((bisect.bisect_right(ls1, p), i))
         clusters = []
         for line, i in located:
@@ -10543,7 +10565,7 @@ def plan_tasks(ctx, only_ids=None):
         struct1 = mask_preprocessor(mask_code(text1)[0])
         aux = {"ctx": ctx, "struct1": struct1, "blocks1": block_tree(_apply_brace_macros(struct1))[0],
                "limit": int(lim.get("ref_chars", 1500) or 0) if lim.get("ref_decl", True) else 0,
-               "view_edits": vE}                              # (0.14.1) 조각에 반영한 기준 실행의 수정(작업마다 그때의 것을 지닌다)
+               "view_edits": vE, "view_post": text_post if vE else None}   # (0.14.1) 조각에 반영한 기준 실행의 수정과 반영 전 본문
         ctx._aux[rel] = aux
         # 독립 수정은 작업 하나의 크기에 상한을 둔다. 한 번의 실패가 미치는 범위를 줄이기 위한 것이다(14_확인... 2절)
         max_t, max_l = int(lim.get("task_max_targets", 8) or 0), int(lim.get("task_max_lines", 150) or 0)
@@ -10668,6 +10690,7 @@ def _replan(ctx, t, groups, why, split=False):
             return None                            # 나눠도 방금 보낸 것보다 작아지지 않는다
     for nt in new:                                         # (0.14.1) 재처리: 같은 본문(t["text1"])에서 나눴으므로 같은 반영 수정을 지닌다
         nt["view_edits"] = list(t.get("view_edits") or [])
+        nt["view_post"] = t.get("view_post")
     for x in rest:
         st.x("UPDATE tasks SET status='replanned', note=? WHERE id=?", ("다시 계획함: " + why, x["id"]))
     _register_tasks(ctx, new, groups, gid, done_n)
@@ -11837,9 +11860,11 @@ def _reject_task_edits(ctx, tid, note, held=False):
     """(0.12.0) 작업 tid 의 살아 있는 sLLM 수정을 모두 기각한다(held 면 대기로 둔 것도). 이슈는 건드리지 않는다. 돌려주는 값: 기각한 수 수"""
     sts = _LIVE + (("held",) if held else ())
     q = "origin='llm' AND ref=? AND status IN (%s)" % ",".join("?" * len(sts))
-    n = ctx.store.one("SELECT COUNT(*) FROM edits WHERE " + q, ("task%d" % tid,) + sts) or 0
+    gone = [r["id"] for r in ctx.store.q("SELECT id FROM edits WHERE " + q, ("task%d" % tid,) + sts)]
+    n = len(gone)
     if n:
         ctx.store.x("UPDATE edits SET status='rejected', note=? WHERE " + q, (note[:600], "task%d" % tid) + sts)
+        _retry_restore(ctx, gone)                              # (0.14.2) 기준 수정을 덮은 수정이 빠지면 기준 수정을 되살린다
     return n
 
 
@@ -14139,17 +14164,29 @@ def _handle_response(ctx, t, ok, content, kind=""):
         memo = ([("분할 순차 %d/%d" % (t["part"], t["parts"]))] if t.get("group") else []) + list(memos.get(k) or [])
         if t.get("forced"):
             memo.append("근거 없이 강제 수정(정의를 찾지 못함: %s). 이 이름의 타입과 크기를 확인한다" % ", ".join(t["forced"]))
-        es, ee = e["start"], e["end"]
+        es, ee, bf, eids = e["start"], e["end"], e["before"], ids
+        repl = []
         if t.get("view_edits"):                               # (0.14.1) 재처리: 고친 뒤 본문의 위치 -> 규칙 수정 반영 본문의 위치
             es, ee = _view_unshift(es, t["view_edits"]), _view_unshift(ee, t["view_edits"])
             if es is None or ee is None:                       # 블록 검사가 겹침을 막으므로 오지 않는다. 오면 이 블록만 버린다
                 LOG6.warn("%s: 재처리 수정의 위치를 되돌리지 못해 이 블록을 버립니다(%d~%d)" % (t["path"], e["start"], e["end"]))
                 continue
             memo.append("재처리: 기준 실행의 수정 위에서 고침")
-        st.x("INSERT INTO edits(path,base,start,end,before,after,origin,ref,issue_ids,review,status,note) "
-             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-             (t["path"], "post_rule", es, ee, e["before"], e["after"], "llm", "task%d" % t["id"],
-              ids, 1, "accepted", "; ".join(memo)))
+            repl = [b for b in t["view_edits"] if b["id"] in (e.get("replaces") or [])]
+            if repl:                                           # (0.14.2) 기준 수정을 덮는 수정: 반영 전 본문의 글로 적고, 덮은 수정의 이슈도 함께 진다
+                bf = (t.get("view_post") or "")[es:ee]
+                if not t.get("view_post") or apply_edits(bf, [dict(b, start=b["start"] - es, end=b["end"] - es) for b in repl])[0] != e["before"]:
+                    LOG6.warn("%s: 재처리 수정이 덮는 기준 수정의 글이 맞지 않아 이 블록을 버립니다" % t["path"])
+                    continue
+                extra = [x for b in repl for x in str(st.one("SELECT issue_ids FROM edits WHERE id=?", (b["id"],)) or "").split(",") if x.strip()]
+                eids = ",".join(OrderedDict.fromkeys([x for x in ids.split(",") if x] + extra))
+                memo.append("기준 실행의 수정 #%s 를 덮어 합침" % ", #".join(str(b["id"]) for b in repl))
+        cur = st.x("INSERT INTO edits(path,base,start,end,before,after,origin,ref,issue_ids,review,status,note) "
+                   "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (t["path"], "post_rule", es, ee, bf, e["after"], "llm", "task%d" % t["id"],
+                    eids, 1, "accepted", "; ".join(memo)))
+        if repl:
+            _retry_replace(ctx, cur.lastrowid, [b["id"] for b in repl])
     return "수용", "수정 블록 %d개%s" % (len(edits), (", 고치지 않은 지점 %d곳은 수동 검토로" % len(missed)) if missed else "")
 
 
@@ -14360,7 +14397,7 @@ def _cc_load(ctx):
             data = json.loads(read_bytes(p).decode("utf-8"))
         except Exception as ex:
             LOGA.warn("컴파일 결과 기록을 읽지 못해 새로 만듭니다(%s)" % ex)
-    ctx._cc = {"lock": threading.Lock(), "data": data, "dirty": False, "files": {}, "reuse": bool(getattr(ctx, "retry", None))}
+    ctx._cc = {"lock": threading.Lock(), "data": data, "dirty": False, "files": {}, "reuse": True}   # (0.14.2) 처음 실행에서도 다시 쓴다
 
 
 def _cc_save(ctx):
@@ -14383,13 +14420,17 @@ def _cc_file(cc, fp):
     except OSError:
         return None, None
     k = (fp, stt.st_mtime_ns, stt.st_size)
+    fixed = cc.get("fixed") or ()                              # (0.14.2) 시각·크기로 기억하는 것은 바뀌지 않는 폴더(스냅샷, 원본)의 파일만.
+    if not any(os.path.normcase(fp).startswith(f) for f in fixed):   # 작업 폴더의 파일은 같은 시각·크기로 다시 쓰일 수 있어 늘 읽는다
+        k = None
     with cc["lock"]:
-        v = cc["files"].get(k)
+        v = cc["files"].get(k) if k else None
     if v is None:
         data = read_bytes(fp)
         v = (sha256_bytes(data), sorted({norm_rel(x).strip() for x in _CC_INC.findall(data.decode("latin-1"))}))
-        with cc["lock"]:
-            cc["files"][k] = v
+        if k:
+            with cc["lock"]:
+                cc["files"][k] = v
     return v
 
 
@@ -14399,10 +14440,19 @@ def _cc_key(ctx, root, rel, flags, arch):
     cc = getattr(ctx, "_cc", None)
     if cc is None:
         return None
+    if "fixed" not in cc:
+        cc["fixed"] = tuple(os.path.normcase(os.path.abspath(p)) + os.sep for p in (ctx.p("snapshot"), ctx.package) if p)
     try:
         t = _inc_table(ctx)
+        roots = sorted({root, os.path.normpath(root), os.path.abspath(root)}, key=len, reverse=True)
+
+        def norm_flag(f):                                      # (0.14.2) 컴파일 폴더(precheck, merged, snapshot)는 키에서 뺀다. 같은 글이면 같은 결과
+            f = str(f)
+            for r in roots:
+                f = f.replace(r, "<ROOT>")
+            return f.replace(ctx.run_dir, "<RUN>")
         head = [json.dumps(ctx.tools or {}, sort_keys=True, ensure_ascii=False), arch, rel,
-                "\x1f".join(str(f).replace(ctx.run_dir, "<RUN>") for f in flags)]
+                "\x1f".join(norm_flag(f) for f in flags)]
         dirs = _inc_dirs(ctx, rel)
         todo = sorted(_inc_reach(ctx, rel))
         seen, parts = set(todo), []
@@ -14431,7 +14481,35 @@ def _cc_get(ctx, key):
     if not key or not cc or not cc["reuse"]:
         return None
     with cc["lock"]:
-        return cc["data"].get(key)
+        v = cc["data"].get(key)
+    return v if v and v.get("v") == 2 else None                # 0.14.0~0.14.1 의 기록(경로가 그 폴더 그대로)은 쓰지 않는다
+
+
+def _cc_rel_diags(diags, root, src_abs):
+    """(0.14.2) 진단의 파일 경로를 컴파일 폴더 기준(<ROOT>/…)으로 바꾼다. 다른 폴더(precheck, merged, 기준 실행)에서 다시 쓸 수 있게"""
+    r = os.path.normcase(os.path.normpath(root))
+    out = []
+    for x in diags or []:
+        x = dict(x)
+        f = x.get("file") or ""
+        if f:
+            p = os.path.normpath(f if os.path.isabs(f) else os.path.join(os.path.dirname(src_abs), f))
+            if os.path.normcase(p).startswith(r + os.sep):
+                x["file"] = "<ROOT>/" + norm_rel(os.path.relpath(p, os.path.normpath(root)))
+        out.append(x)
+    return out
+
+
+def _cc_abs_diags(diags, root):
+    """(0.14.2) 기록의 <ROOT>/… 경로를 지금 컴파일 폴더의 경로로 되돌린다"""
+    out = []
+    for x in diags or []:
+        x = dict(x)
+        f = x.get("file") or ""
+        if f.startswith("<ROOT>/"):
+            x["file"] = os.path.join(root, *f[len("<ROOT>/"):].split("/"))
+        out.append(x)
+    return out
 
 
 def _cc_put(ctx, key, ran, diags, raw):
@@ -14439,7 +14517,7 @@ def _cc_put(ctx, key, ran, diags, raw):
     if not key or not cc:
         return
     try:
-        v = json.loads(json.dumps({"ran": bool(ran), "diags": diags, "raw": (raw or "")[:20000]}, ensure_ascii=False))
+        v = json.loads(json.dumps({"ran": bool(ran), "diags": diags, "raw": (raw or "")[:20000], "v": 2}, ensure_ascii=False))
     except (TypeError, ValueError):
         return
     with cc["lock"]:
@@ -14461,11 +14539,11 @@ def _compile_run1(ctx, plan, cfg, pdir, cache_key, tag):
         key = _cc_key(ctx, root, rel, flags, plan["arch"])     # (0.14.0) 같은 입력(도구, 옵션, 소스와 닿는 헤더의 내용)이면 같은 결과
         hit = _cc_get(ctx, key)
         if hit is not None:
-            ran, diags, raw = hit["ran"], hit["diags"], "(재처리: 같은 입력의 컴파일 결과를 다시 씀)\n" + hit["raw"]
+            ran, diags, raw = hit["ran"], _cc_abs_diags(hit["diags"], root), "(같은 입력의 컴파일 결과를 다시 씀)\n" + hit["raw"]
         else:
             ran, diags, raw = run_cl_syntax(ctx.tools, src, os.path.dirname(src), flags, tmo, plan["arch"])
             if ran:
-                _cc_put(ctx, key, ran, diags, raw)
+                _cc_put(ctx, key, ran, _cc_rel_diags(diags, root, src), raw)
         write_text(ctx.p("logs", "compile", base[-1], rel.replace("/", "__") + tag + ".log"), raw)
         return ran, [x for x in diags if x["kind"] != "warning"]
 
@@ -15214,18 +15292,21 @@ def s9_report(ctx):
 #         있어, 곳(site)마다가 아니라 주제마다 고른다. 코멘트는 그 주제의 실패한 곳의 물음에만 붙는다.
 # ============================================================================
 RETRY_KEEP_STAGES = ("S0", "S1", "S2", "S3", "S4")       # 재처리에서 기준 실행의 결과를 그대로 쓰는 단계
-RETRY_OPTS_OK = ("max_calls", "max_parallel", "compile_parallel", "vs_path", "sdk_path")   # 재처리에서 바꿀 수 있는 옵션
+RETRY_OPTS_OK = ("max_calls", "max_parallel", "compile_parallel", "vs_path", "sdk_path",
+                 "impact", "force_fix")                       # (0.14.2) 설정 때문에 막힌 곳(F6)을 다른 설정으로 다시 묻는다. 기준 결과에는 쓰지 않는다   # 재처리에서 바꿀 수 있는 옵션
 RETRY_IGNORED_ARGS = (("package", "--package"), ("request", "--request"), ("ask", "--ask"), ("ask_file", "--ask-file"),
                       ("profile", "--profile"), ("only", "--only"), ("exclude", "--exclude"), ("exceptions", "--exceptions"),
                       ("disable_rule", "--disable-rule"), ("out", "--out"), ("dry_run", "--dry-run"))
 RETRY_CATS = OrderedDict([("F1", "보내지 못함"), ("F2", "sLLM 수정 실패"), ("F3", "검사에서 빠짐"), ("F4", "묶여서 빠짐"),
-                          ("F5", "요청을 이해하지 못함")])
+                          ("F5", "요청을 이해하지 못함"), ("F6", "설정 때문에 막힘")])
+RETRY_F6_MARK = (("영향도 --impact limit", "impact"), ("--force-fix true 를 주면", "force_fix"))   # (0.14.2) 설정 때문에 막힌 사유와 그 설정
 RETRY_EXCLUDE = ("컴파일 오류 없이",                       # 가상 함수·콜백의 머리 변경(C-31·32): 사람이 판단한다
                  "보내지 않음(--compat-llm", "--no-llm", "sLLM 주소 미설정", "지원하지 않는 요청 유형", "사람이 확인함")
 RETRY_F4_MARK = ("함께 뺌", "함께 뺀", "변경 묶음", "같은 요청의 다른", "분할 순차", "같은 구간", "영향 전파")   # 다른 곳의 실패로 함께 빠짐
 RETRY_F3_MARK = ("수정 뒤 검사", "검증", "배치 검사", "컴파일", "정합 검사")                                  # 검사가 뺌
 RETRY_F5_TITLES = ("요청을 분석하지 못함", "요청의 대상을 찾지 못함", "요청을 처리하지 못함")
 RETRY_COMMENT_MAX = 500
+RETRY_MOVED = "SNAPSHOT_REMOVED.txt"                        # (0.14.2) 51: 재처리가 끝나 기준 폴더의 스냅샷을 지웠다는 표시(다음 폴더 경로)
 RETRY_DIFF_VALS = {"예": True, "네": True, "y": True, "yes": True, "o": True, "true": True, "1": True,
                    "": False, "아니오": False, "아니요": False, "n": False, "no": False, "x": False, "false": False, "0": False}
 LOGR = Log("M10b.재처리")
@@ -15245,6 +15326,8 @@ def _retry_classify(r):
         return None
     if any(m in note for m in RETRY_EXCLUDE):
         return None
+    if any(m in note for m, _o in RETRY_F6_MARK):          # (0.14.2) 설정 때문에 막힘: 설정을 바꾸거나 코멘트로 다른 방법을 적어 다시 묻는다
+        return "F6"
     if not r["llm"]:
         if r["source"] == "request" and (r["title"] or "") in RETRY_F5_TITLES:
             return "F5"
@@ -15277,6 +15360,7 @@ def _retry_topics(ctx):
         for it in rec.get("intents") or []:
             instr[it.get("id")] = it.get("instruction") or ""
     groups = OrderedDict()
+    absent_list = []
     held = set()
     for e in st.q("SELECT issue_ids FROM edits WHERE status='held'"):      # 대기 묶음 때문에 이번 결과에서 뺀 수정: 그 곳도 '보내지 못함'이다
         held |= {int(x) for x in str(e["issue_ids"] or "").split(",") if x.strip().isdigit()}
@@ -15313,10 +15397,72 @@ def _retry_topics(ctx):
             rule = (getattr(ctx, "rule_by_id", None) or {}).get(k[1]) or {}
             title, ask_text = "규칙 %s: %s (%s)" % (k[1], rule.get("title") or "", k[2]), ""
         g["cats"].sort(key=order.index)
+        if k[0] == "ask":                                      # (0.14.2) 48: 요청문의 이름이 패키지에 아예 없는가 / 53: 재처리로 할 수 없는가
+            hint, absent = _retry_name_hint(ctx, g, ask_text)
+            if absent:
+                absent_list.append({"key": g["key"], "title": title.rstrip(": "), "ask_text": ask_text, "names": absent})
+                continue
+            if hint:
+                g["hint"] = hint
+            if any("재처리에서는 구조 분석" in (x["note"] or "") for x in g["sites"]):
+                g["norerun"] = True
         g.update(id="T-%03d" % (len(out) + 1), title=title.rstrip(": "), ask_text=ask_text, comment=carry.get(g["key"], ""),
                  diff=bool(carry_diff.get(g["key"])))
         out.append(g)
+    ctx._retry_absent = absent_list
     return out
+
+
+def _retry_ident_index(ctx):
+    """(0.14.2) 패키지 파일의 이름(낱말) -> 처음 나온 곳 '경로:줄'. 한 번 만든다"""
+    idx = getattr(ctx, "_ident_idx", None)
+    if idx is None:
+        idx = ctx._ident_idx = {}
+        for r in ctx.store.q("SELECT path FROM files ORDER BY path"):
+            fp = ctx.p("snapshot", *r["path"].split("/"))
+            if not os.path.isfile(fp):
+                fp = os.path.join(ctx.package, *r["path"].split("/"))
+            try:
+                text = read_bytes(fp).decode("latin-1")
+            except OSError:
+                continue
+            for m in re.finditer(r"[A-Za-z_][A-Za-z0-9_]{2,}", text):
+                if m.group(0) not in idx:
+                    idx[m.group(0)] = "%s:%d" % (r["path"], text.count("\n", 0, m.start()) + 1)
+    return idx
+
+
+_NAME_GONE = re.compile(r"모델이 낸 이름\(([^)]*)\)이 코드에 없음")
+
+
+def _retry_name_hint(ctx, g, ask_text):
+    """(0.14.2) F5 '모델이 낸 이름이 코드에 없음'. 이름이 요청문에 그대로 있고 패키지의 어느 파일에도 그 낱말이 없으면 대상 없음.
+    돌려주는 값: (F5 에 붙일 참고 글, 대상 없음이면 그 이름 목록)"""
+    names = []
+    for x in g["sites"]:
+        m = _NAME_GONE.search(x["note"] or "")
+        if not m:
+            return "", []                                      # 다른 사유가 섞이면 따로 다루지 않는다
+        names += [n.strip() for n in m.group(1).split(",") if n.strip()]
+    names = list(OrderedDict.fromkeys(names))
+    if not names or not all(re.fullmatch(r"[A-Za-z_]\w*", n) and re.search(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % re.escape(n), ask_text or "")
+                            for n in names):
+        return "", []
+    idx = _retry_ident_index(ctx)
+    parts = []
+    for n in names:
+        if n in idx:                                           # 글자는 있다: 대상으로 찾지 못한 것(제외한 파일, 주석, 매크로로 만든 이름 등)
+            parts.append("'%s' 는 %s 에 있으나 대상으로 찾지 못함(제외한 파일, 주석, 매크로로 만든 이름 등)" % (n, idx[n]))
+            continue
+        low = {}
+        for k in idx:
+            low.setdefault(k.lower(), k)
+        near = difflib.get_close_matches(n.lower(), list(low), n=3, cutoff=0.8)   # 오타·대소문자: 비슷한 이름
+        if near:
+            parts.append("'%s' 는 없고 비슷한 이름 %s 가 있음" % (n, ", ".join("%s(%s)" % (low[x], idx[low[x]]) for x in near)))
+    if not parts:
+        return "", names                                       # 비슷한 이름도 없다: 이 패키지에 대상 없음
+    return "; ".join(parts), []
 
 
 def _retry_list_text(ctx, topics):
@@ -15329,12 +15475,15 @@ def _retry_list_text(ctx, topics):
          "- 다시 물을 때 코드 조각은 이 실행에서 고친 뒤의 모습이다(이미 고친 줄은 그대로 두고 실패한 곳만 고치게 한다). "
          "다시 물은 답이 실패하면 이 실행의 결과가 그대로 남는다.",
          "- `- diff 함께:` 를 `예` 로 하면 그 조각에서 이미 바꾼 줄(전→후)도 참고로 함께 보낸다. `아니오`(기본)는 고친 뒤의 코드만 보낸다. F5 에는 쓰지 않는다.",
-         "- 그다음: `vupdate run --retry \"%s\"`. 결과는 새 실행 폴더에 나온다(이 폴더는 바뀌지 않는다)." % ctx.run_dir,
+         "- 그다음: `vupdate run --retry \"%s\"`. 결과는 새 실행 폴더에 나온다. 재처리가 끝나면 이 폴더의 스냅샷은 지우고(결과는 남김) "
+         "다음 재처리는 새 폴더로 한다." % ctx.run_dir,
          "- 구분: " + ", ".join("%s %s" % kv for kv in RETRY_CATS.items()), ""]
     if not topics:
         L += ["다시 처리할 실패가 없다.", ""]
     for t in topics:
         L += ["### %s  [%s]  %s" % (t["id"], ", ".join("%s %s" % (c, RETRY_CATS[c]) for c in t["cats"]), t["title"])]
+        if t.get("hint"):
+            L.append("- 참고: %s" % t["hint"])
         if t.get("ask_text"):
             L.append("- 원래 요청: %s" % " ".join(t["ask_text"].split()))
         where = ["%s:%d" % (x["path"], x["line"]) if x["path"] else "(파일 없음)" for x in t["sites"]]
@@ -15346,8 +15495,23 @@ def _retry_list_text(ctx, topics):
                 seen.append(n)
         for n in seen[:3]:
             L.append("- 사유: %s" % n)
+        if t.get("norerun"):                                   # (0.14.2) 53: 재처리로 할 수 없다. 칸을 두지 않는다
+            L += ["- 재처리 불가: 이 요청은 구조 분석(전문 버퍼·병렬 배열)이 필요해 재처리로 할 수 없다. 요청문을 고쳐 새로 실행한다", ""]
+            continue
+        if "F6" in t["cats"]:                                  # (0.14.2) 50: 설정 때문에 막힘
+            opts = [o for mk, o in RETRY_F6_MARK if any(mk in (x["note"] or "") for x in t["sites"])]
+            how = " / ".join("--impact propagate" if o == "impact" else "--force-fix true" for o in OrderedDict.fromkeys(opts))
+            L.append("- 안내: 설정 때문에 막혔다. '- 다시: 예' 로 두고 재처리할 때 %s 를 주면 이 주제의 곳만 그 설정으로 다시 묻는다"
+                     "(기준 실행의 결과는 그대로). 설정을 그대로 두고 코멘트로 다른 방법을 적어도 된다" % how)
         L += ["- 다시: "] + ([] if "F5" in t["cats"] else ["- diff 함께: %s" % ("예" if t.get("diff") else "아니오")]) \
             + ["- 코멘트: %s" % (t.get("comment") or ""), ""]
+    ab = getattr(ctx, "_retry_absent", None) or []
+    if ab:                                                     # (0.14.2) 48: 참고만. '### T-' 가 아니라 도구가 읽지 않는다
+        L += ["## 참고: 이 패키지에 대상이 없는 요청(재처리하지 않는다)", ""]
+        for a in ab:
+            L.append("- %s: 요청문에 적힌 %s 가 이 패키지의 어느 파일에도 없다. 원래 요청: %s"
+                     % (a["title"], ", ".join(a["names"]), " ".join((a["ask_text"] or "").split())[:200]))
+        L.append("")
     return "\n".join(L) + "\n"
 
 
@@ -15425,6 +15589,11 @@ def _retry_open_base(base, list_path):
     if info.get("dry_run"):
         raise UserInputError("탐지만 한 실행(--dry-run)은 재처리할 수 없습니다: %s" % base)
     done = _retry_ro_meta(db, "stages_done", []) or []
+    if not os.path.isdir(os.path.join(base, "snapshot")):      # (0.14.2) 51: 뒤의 재처리가 이 폴더를 밀어냈다
+        mv = os.path.join(base, RETRY_MOVED)
+        nxt = read_bytes(mv).decode("utf-8", "replace").strip().splitlines()[0] if os.path.isfile(mv) else ""
+        raise UserInputError("이 실행은 뒤의 재처리로 넘어가 스냅샷을 지웠습니다. 가장 마지막 실행 폴더로 재처리하세요%s: %s"
+                             % ((": " + nxt) if nxt else "", base))
     if "S9" not in done or (_retry_ro_meta(db, "failed_stage", "") or ""):
         raise UserInputError("끝나지 않은 실행은 재처리할 수 없습니다(끝난 단계: %s). 원인을 고친 뒤 새로 실행하세요: %s"
                              % (", ".join(done) or "없음", base))
@@ -15435,6 +15604,9 @@ def _retry_open_base(base, list_path):
     for t in topics:
         v, c, df = marks.get(t["id"], ("no", "", False))
         t = dict(t, comment=c, mark=v, diff=bool(df) and "F5" not in t["cats"])
+        if v == "yes" and t.get("norerun"):
+            LOGR.warn("%s: 구조 분석이 필요한 요청이라 재처리로 할 수 없어 다시 하지 않습니다. 요청문을 고쳐 새로 실행하세요" % t["id"])
+            v = "no"
         if v == "yes" and "F5" in t["cats"] and not c:
             LOGR.warn("%s(F5 요청을 이해하지 못함): 코멘트(바꾼 요청문)가 없어 다시 하지 않습니다. 같은 요청문은 같은 결과가 납니다" % t["id"])
             v = "no"
@@ -15463,6 +15635,23 @@ def _retry_new_dir(base):
         except FileExistsError:
             continue
     raise RuntimeError("재처리 폴더를 만들지 못함: %s" % base)
+
+
+def _retry_push(ctx):
+    """(0.14.2) 51: 재처리가 끝나면 기준 폴더의 스냅샷을 지운다. 결과(out, state.db, 로그)는 남긴다(사람이 비교한다).
+    기준 폴더에는 다음 폴더를 적은 표시 파일을 둔다. 다음 재처리는 이 새 폴더로 한다. 디스크 정리는 사람이 한다"""
+    base = ctx.store.get_meta("retry_base", "") or ""
+    snap = os.path.join(base, "snapshot")
+    if not base or os.path.normcase(os.path.abspath(base)) == os.path.normcase(os.path.abspath(ctx.run_dir)) or not os.path.isdir(snap):
+        return
+    if not os.path.isfile(os.path.join(base, "run.json")):
+        return                                                 # 실행 폴더가 아닌 곳은 건드리지 않는다
+    try:
+        write_text(os.path.join(base, RETRY_MOVED), ctx.run_dir + "\n이 실행의 스냅샷은 위 재처리가 끝나 지웠다. 다음 재처리는 위 폴더로 한다.\n")
+        shutil.rmtree(snap)
+        LOGM.info("재처리: 기준 폴더의 스냅샷을 지웠습니다(밀어내기). 다음 재처리는 이 폴더로 합니다: %s" % ctx.run_dir)
+    except OSError as ex:
+        LOGM.warn("재처리: 기준 폴더의 스냅샷을 지우지 못했습니다(%s). 직접 지워도 됩니다: %s" % (ex, snap))
 
 
 def _retry_copy_base(base, new):
@@ -15523,8 +15712,14 @@ def _retry_prepare(ctx, ri):
                     a["text"] = t["comment"]
                     LOGR.info("%s: 요청 %s 를 바꾼 요청문으로 다시 분석합니다: %s" % (t["id"], aid, t["comment"][:120]))
             continue
+        bopts = (ri.get("info") or {}).get("opts") or {}
         for x in t["sites"]:                                   # (0.14.1) 곳마다: 주제의 코멘트, 그 곳의 사유, diff 함께
-            h = {"comment": t["comment"] or "", "why": _retry_site_why(x), "diff": bool(t.get("diff")), "topic": t["id"]}
+            why = _retry_site_why(x)
+            for mk, opt in RETRY_F6_MARK:                      # (0.14.2) 막은 설정을 이번에 바꿨으면 지난 사유(선언을 바꾸지 말 것 등)는 붙이지 않는다
+                if mk in (x.get("note") or "") and ctx.opts.get(opt) not in (None, bopts.get(opt)):
+                    why = "지난번에는 설정(--%s %s) 때문에 이 수정을 받지 않았다. 이번에는 --%s %s 로 묻는다" % (
+                        opt.replace("_", "-"), bopts.get(opt) or "기본값", opt.replace("_", "-"), ctx.opts.get(opt))
+            h = {"comment": t["comment"] or "", "why": why, "diff": bool(t.get("diff")), "topic": t["id"]}
             if h["comment"] or h["why"] or h["diff"]:
                 hints[x["key"]] = h
     st.set_meta("retry_hints", hints)
@@ -15583,7 +15778,7 @@ def _retry_s5(ctx):
                 contracts.append(_request_safe(ctx, ft, _array_request, ctx, ft))
             else:
                 LOGR.warn("재처리 S5: 바꾼 요청 %s 의 의도 %s(%s)는 구조 분석이 필요해 재처리에서 하지 않습니다. 새로 실행하세요"
-                          % (ft.get("ask") or "", ft.get("id"), ft["type"]))
+                          % (ft.get("ask") or ", ".join(aids), ft.get("id"), ft["type"]))
                 _ask_unresolved(ctx, ft.get("id") or aids[0], "요청을 처리하지 못함", ft.get("text") or "",
                                 "재처리에서는 구조 분석(%s)을 하지 않음. 새로 실행해야 한다" % ft["type"])
         contracts += _user_asks(ctx, files)                  # 이 요청의 의도만(req 의 asks 가 그것뿐)
@@ -15631,28 +15826,8 @@ def _retry_phase_b(ctx):
     rows = [r for r in st.q("SELECT id, source, rule_id, path, line, start, status FROM issues WHERE status IN ('manual','skipped','open','pending')")
             if _retry_site_key(r) in keys]
     ids = {r["id"] for r in rows}
-    more, n_rej = set(), 0
-    by_file = {}
-    for r in rows:
-        by_file.setdefault(r["path"], []).append(r)
-    for rel, rs in by_file.items():                            # 고른 곳이 기준 실행의 수정 범위 안: 그 수정만 뺀다(드묾)
-        if not rel:
-            continue
-        try:
-            e0 = live_edits(ctx, rel, "snapshot")
-            E = live_edits(ctx, rel, "post_rule")
-        except Exception:
-            continue
-        for r in rs:
-            p = shift_pos(r["start"] or 0, e0)
-            if p is None:
-                continue
-            for e in E:
-                if e["start"] < p < e["end"] and e["status"] in _LIVE:
-                    st.x("UPDATE edits SET status='rejected', note=? WHERE id=?",
-                         ("재처리: 고른 곳이 이 수정의 범위 안이라 이 수정을 빼고 다시 물음", e["id"]))
-                    more |= {int(x) for x in str(e["issue_ids"] or "").split(",") if x.strip().isdigit()} - ids
-                    n_rej += 1
+    more, n_rej = set(), 0                                     # (0.14.2) 기준 실행의 수정은 빼지 않는다. 고친 줄 안의 곳은 그 고친 줄 위에서 묻는다(plan_tasks)
+    ctx._retry_repl = {}
     if more:
         q = ",".join(str(i) for i in more)
         st.x("UPDATE issues SET status='skipped', note='재처리: 전파를 다시 함' WHERE source='impact' AND id IN (%s)" % q)
@@ -15662,8 +15837,7 @@ def _retry_phase_b(ctx):
     st.commit()
     n_open = st.one("SELECT COUNT(*) FROM issues WHERE tier='T3' AND llm=1 AND status='open'") or 0
     LOGR.info("재처리 sLLM 단계: 고른 주제의 곳 %d곳을 다시 엽니다. 기준 실행의 수정은 그대로 두고 그 수정을 반영한 코드로 묻습니다"
-              "(범위 안이라 뺀 수정 %d건, 함께 다시 여는 곳 %d곳, 되살린 대기 수정 %d건). 보낼 열린 이슈 %d건"
-              % (len(ids), n_rej, len(more), n_unhold, n_open))
+              "(되살린 대기 수정 %d건). 보낼 열린 이슈 %d건" % (len(ids), n_unhold, n_open))
     return bool(n_open)
 
 
@@ -15675,6 +15849,60 @@ def _view_spans(vE):
         out.append((vs, vs + len(b["after"])))
         delta += len(b["after"]) - (b["end"] - b["start"])
     return out
+
+
+def _view_pos_in(pos, vE):
+    """(0.14.2) 규칙 수정 반영 본문의 위치 -> 고친 뒤 본문의 위치. 기준 실행이 고친 범위 안이면 그 고친 글의 같은 번째 줄로 옮긴다"""
+    delta = 0
+    for b in vE:
+        if b["end"] <= pos:
+            delta += len(b["after"]) - (b["end"] - b["start"])
+            continue
+        if b["start"] < pos:
+            k = b["before"][:pos - b["start"]].count("\n")
+            lines = b["after"].split("\n")
+            return b["start"] + delta + sum(len(x) + 1 for x in lines[:min(k, len(lines) - 1)])
+        break
+    return pos + delta
+
+
+def _task_target_spans(task):
+    """(0.14.2) 작업의 [수정 대상 줄]이 고친 뒤 본문에서 차지하는 범위 [(시작, 끝)]"""
+    ls1, n = task["ls1"], len(task["text1"])
+    return [(ls1[line - 1], ls1[line] if line < len(ls1) else n) for line, _i in task["plan"]["members"]]
+
+
+def _retry_replace(ctx, new_id, old_ids):
+    """(0.14.2) 재처리 수정 new_id 가 기준 수정 old_ids 를 덮어 합쳤다. 기준 수정은 빼 두고, 새 수정이 빠지면 되살릴 수 있게 적는다"""
+    st = ctx.store
+    m = ctx.__dict__.setdefault("_retry_repl", {})
+    for oid in old_ids:
+        r = st.q("SELECT status, note, issue_ids FROM edits WHERE id=?", (oid,))
+        if not r:
+            continue
+        iids = [int(x) for x in str(r[0]["issue_ids"] or "").split(",") if x.strip().isdigit()]
+        ist = {i: s for i, s in st.q("SELECT id, status FROM issues WHERE id IN (%s)" % ",".join(str(i) for i in iids))} if iids else {}
+        m.setdefault(new_id, []).append({"id": oid, "status": r[0]["status"], "note": r[0]["note"] or "", "issues": ist})
+        st.x("UPDATE edits SET status='rejected', note=? WHERE id=?", ("재처리: 수정 #%d 에 합침(같은 줄을 다시 고침)" % new_id, oid))
+    st.set_meta("retry_replaced", {str(k): v for k, v in m.items()})
+
+
+def _retry_restore(ctx, gone_ids):
+    """(0.14.2) 빠진 수정이 덮었던 기준 수정을 되살린다(상태, 사유, 그 수정의 이슈 상태)"""
+    m = getattr(ctx, "_retry_repl", None)
+    if not m:
+        return
+    st = ctx.store
+    for gid in gone_ids:
+        for o in m.pop(gid, []):
+            cur = st.one("SELECT status FROM edits WHERE id=?", (o["id"],))
+            if cur != "rejected":
+                continue
+            st.x("UPDATE edits SET status=?, note=? WHERE id=?", (o["status"], o["note"], o["id"]))
+            for iid, s0 in o["issues"].items():
+                st.x("UPDATE issues SET status=? WHERE id=? AND status IN ('manual','skipped','open')", (s0, iid))
+            LOG6.info("재처리: 수정 #%d 가 빠져, 그것이 덮었던 기준 실행의 수정 #%d 를 되살립니다" % (gid, o["id"]))
+    st.set_meta("retry_replaced", {str(k): v for k, v in m.items()})
 
 
 def _view_unshift(pos, vE):
@@ -15747,6 +15975,13 @@ def _retry_note(ctx, task):
     out = ""
     if task.get("view_edits"):
         out += "\n[재처리: 코드 조각] 처음 실행에서 고친 뒤의 코드다(줄 번호도 그 기준). [수정 대상 줄]만 고치고, 이미 고친 줄은 그대로 둔다.\n"
+        tl = _task_target_spans(task)
+        on = sorted({bisect.bisect_right(task["ls1"], a) for (vs, ve) in _view_spans(task["view_edits"]) for a, b in tl
+                     if (vs < b and ve > a) or (vs == ve and a <= vs <= b)})
+        if on:                                                 # (0.14.2) 대상 줄이 이미 고친 줄이다(한 줄에 두 요청)
+            vls = [_task_vline(task, x) for x in on]
+            out += ("[수정 대상 줄] 가운데 %s 은 처음 실행에서 다른 요청이 이미 고친 줄이다. 그 고침은 그대로 지키면서 이 요청에 맞게 더 고친다.\n"
+                    % ", ".join("%d번째 줄" % v for v in vls if v))
         if any(h.get("diff") for _i, h in hs):
             dl = _retry_view_diff(task)
             if dl:
@@ -15771,8 +16006,12 @@ def _retry_note(ctx, task):
 def _retry_write(ctx):
     """S9: 실패 주제 목록(meta retry_topics, out/retry_list.md)을 쓰고, 재처리 실행이면 고른 주제의 결과를 보고서 줄로 돌려준다"""
     st = ctx.store
+    if ctx.dry_run:                                            # (0.14.2) 54: 탐지만 한 실행은 재처리할 수 없다. 목록을 쓰지 않는다
+        st.set_meta("retry_topics", [])
+        return ["", "## 재처리", "", "- 탐지만 한 실행(--dry-run)이라 재처리 목록을 만들지 않았다"]
     topics = _retry_topics(ctx)
     st.set_meta("retry_topics", topics)
+    st.set_meta("retry_absent", getattr(ctx, "_retry_absent", None) or [])
     write_text(ctx.p("out", "retry_list.md"), _retry_list_text(ctx, topics))
     LOG9.info("재처리 목록: 실패 주제 %d개(%s)" % (len(topics), ", ".join("%s %d" % (c, sum(1 for t in topics if c in t["cats"])) for c in RETRY_CATS)))
     R = ["", "## 재처리", ""]
@@ -15868,6 +16107,8 @@ def run_pipeline(ctx, plan):
                                                            (", 대기 %d건" % n_pending) if n_pending else ""))
     LOGM.info("산출물: %s" % ctx.p("out"))
     LOGM.info("로그: %s" % ctx.p("logs", "run.log"))
+    if getattr(ctx, "retry", None):                            # (0.14.2) 51: 끝난 재처리는 기준 폴더의 스냅샷을 지운다(밀어내기)
+        _retry_push(ctx)
     n_topics = len(st.get_meta("retry_topics", []) or [])
     if n_topics:
         LOGM.info("재처리 목록: %s (실패 주제 %d개). 다시 할 주제에 '- 다시: 예'를 적고 vupdate run --retry \"%s\""
@@ -16142,6 +16383,9 @@ def _make_ctx(args, need_env=True):
             if k in ctx.opts and k not in RETRY_OPTS_OK and ctx.opts[k] != v:
                 LOGA.warn("재처리에서는 %s 를 바꿀 수 없습니다. 기준 실행의 값(%s)을 씁니다" % (k, v))
                 ctx.opts[k] = v
+            elif k in ("impact", "force_fix") and ctx.opts.get(k) is not None and ctx.opts.get(k) != v:
+                LOGA.info("재처리: --%s 를 %s 로 바꿉니다(기준 실행 %s). 다시 묻는 곳에만 쓰고, 기준 실행의 결과는 그대로 둡니다"
+                          % (k.replace("_", "-"), ctx.opts.get(k), v))
     ctx.env["compat"] = ctx.opts["compat_llm"]
     ctx.pkg_name = os.path.basename(ctx.package.rstrip("\\/")) or "package"
     if rinfo:
@@ -17131,7 +17375,8 @@ def build_parser():
     r.add_argument("--dry-run", dest="dry_run", action="store_true", help="탐지까지만 수행(S0~S2)하고 보고")
     r.add_argument("--retry", help="(0.14.0) 끝난 실행 폴더. 그 실행의 out/retry_list.md 에서 '- 다시: 예'로 고른 실패 주제만 sLLM 에 다시 묻는다. "
                         "결과는 새 실행 폴더(기준 폴더 이름_r1, _r2 …)에 나온다. 패키지, 환경값, 요청, 옵션은 기준 실행의 값을 쓴다"
-                        "(바꿀 수 있는 것: --max-calls, --max-parallel, --compile-parallel, --llm-endpoint)")
+                        "(바꿀 수 있는 것: --max-calls, --max-parallel, --compile-parallel, --llm-endpoint. "
+                        "--impact, --force-fix 는 다시 묻는 곳에만 쓴다(설정 때문에 막힌 F6 주제). 끝나면 이 폴더의 스냅샷은 지운다)")
     r.add_argument("--retry-list", dest="retry_list", help="고친 재처리 목록 파일. 기본은 --retry 폴더의 out/retry_list.md")
     r.add_argument("--no-compile", dest="no_compile", action="store_true", help="컴파일 검사를 하지 않음")
     r.add_argument("--no-llm", dest="no_llm", action="store_true",

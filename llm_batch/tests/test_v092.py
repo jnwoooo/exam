@@ -286,7 +286,7 @@ def fake_cl(tools, src_abs, cwd, flags, timeout, arch="x86"):
             break
         if "OLD_ERR" in line:
             diags.append({"file": src_abs, "line": no, "kind": "error", "code": "C2065", "msg": "'missing_symbol': 선언되지 않은 식별자"})
-        if "fgets(" in line and merged and os.path.basename(src_abs) == "New.cpp":
+        if "fgets(" in line and os.path.basename(src_abs) == "New.cpp":   # (0.14.2) 컴파일 결과는 글로 정해진다(폴더 이름에 기대지 않는다)
             diags.append({"file": src_abs, "line": no, "kind": "fatal error", "code": "C1083", "msg": "포함 파일을 열 수 없습니다. 'added.h'"})
     return True, diags, "\n".join("%s(%d): %s %s: %s" % (x["file"], x["line"], x["kind"], x["code"], x["msg"]) for x in diags)
 
@@ -390,6 +390,10 @@ for _title, rows in V.USAGE:
         argv = [a.format(**fill) if "{" in a else a for a in argv]
         if argv[0] == "run":
             if "--retry" in argv:                           # (0.14.0) 재처리 예: 위의 실행을 기준으로, 모든 주제에 '예'를 적은 목록으로
+                ran_n = ran                                 # (0.14.2) 재처리가 끝나면 기준 폴더의 스냅샷을 지운다(밀어내기). 예마다 기준 실행을 복사해 쓴다
+                fork = run_seed + "_ex%d" % ran_n
+                shutil.copytree(run_seed, fork)
+                argv = [fork if a == run_seed else a for a in argv]
                 argv = [seed_list if a.endswith("retry_list.md") else a for a in argv] + ["--llm-endpoint", mock.url]
             else:
                 if "--out" not in argv:

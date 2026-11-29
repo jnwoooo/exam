@@ -248,8 +248,24 @@ def topic_of(res, word):
     return None
 
 
-def retry(tag, base, mock, **over):
-    """--retry 를 같은 프로세스에서 돌린다(새 실행 폴더). 돌려주는 값은 run() 과 같다"""
+def retry(tag, base, mock, keep=True, **over):
+    """--retry 를 같은 프로세스에서 돌린다(새 실행 폴더). 돌려주는 값은 run() 과 같다.
+    (0.14.2) 재처리가 끝나면 기준 폴더의 스냅샷을 지운다(밀어내기). 같은 기준으로 여러 번 시험하려고 keep 이면 스냅샷을 되돌려 둔다"""
+    snap, bak = os.path.join(base, "snapshot"), os.path.join(work, "_snap_" + tag)
+    if keep and os.path.isdir(snap):
+        shutil.rmtree(bak, ignore_errors=True)
+        shutil.copytree(snap, bak)
+    try:
+        return _retry(tag, base, mock, **over)
+    finally:
+        if keep and os.path.isdir(bak) and not os.path.isdir(snap):
+            shutil.move(bak, snap)
+            mv = os.path.join(base, V.RETRY_MOVED)
+            if os.path.isfile(mv):
+                os.remove(mv)
+
+
+def _retry(tag, base, mock, **over):
     ctx = V._make_ctx(V._selftest_ns(os.path.join(work, tag), None, mock.url if mock else "", retry=base, **over))
     try:
         code = V.run_pipeline(ctx, [s for s, _n in V.STAGES])
@@ -582,7 +598,7 @@ if HAVE_GXX:
         CL["n"] = 0
         r45 = retry("r45", c45["run"], m)
         u45r = changed(r45, "Shared/Use.cpp") or ""
-        reuse = sum(open(p, encoding="utf-8", errors="replace").read().startswith("(재처리: 같은 입력의 컴파일 결과를 다시 씀)")
+        reuse = sum(open(p, encoding="utf-8", errors="replace").read().startswith("(같은 입력의 컴파일 결과를 다시 씀)")
                     for p in glob.glob(os.path.join(r45["run"], "logs", "compile", "*", "*.log")))
         print("45 재처리", u45r[-120:], CL["n"], reuse)
         check("45 재처리: 코멘트로 고친 수정은 두 프로젝트의 설정 모두에서 컴파일되어 받음", "fgets(c1, sizeof(c1), stdin)" in u45r)
