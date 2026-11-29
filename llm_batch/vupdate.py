@@ -251,6 +251,68 @@ class _CaseSink:
 
 _CASES = _CaseSink()
 
+TRACE_HELP = (
+    "# 추적 기록 (vupdate %s). 실제 시험 한 번으로 원인을 잡기 위한 체크포인트 기록이다. 동작에는 영향이 없다.",
+    "# 줄 꼴: 시각 [체크포인트][모듈][함수명] 키=값 … . 찾기 예) findstr /L /C:\"[C22]\" trace.log",
+    "# C00 실행 환경   C01 도구·컴파일러   C02 개발자 환경(VsDevCmd)   C10 단계 시작·끝과 상태 건수",
+    "# C20 sLLM 호출(모든 종류)   C21 작업 계획   C22 작업 판정   C23 수정 블록 판정   C24 수정 기록   C25 수정 빼기·되살림",
+    "# C30 컴파일 한 번(실제 cl 명령 포함)   C31 컴파일 기록 다시 씀/새로 함",
+    "# C40 재처리 분류   C41 재처리 곳마다 붙인 글   C42 재처리 다시 연 곳   C43 대상 없음·비슷한 이름   C44 밀어내기   C45 고친 줄 합치기",
+    "# C90 경고와 함께 잡힌 예외의 호출 경로   C99 끝 요약(자세한 것은 trace_summary.md, 표는 db/*.csv)",
+    "#")
+
+
+class _TraceSink:
+    """(0.14.2) 체크포인트 기록(logs/trace.log)과 끝 요약의 재료. 콘솔에는 내지 않는다"""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.fh, self.count, self.stat = None, {}, {}
+
+    def open(self, path):
+        self.close()
+        with self.lock:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            new = not os.path.exists(path) or os.path.getsize(path) == 0
+            self.fh = open(path, "a", encoding="utf-8")
+            self.count, self.stat = {}, {}
+            if new:
+                self.fh.write("\n".join(TRACE_HELP) % VERSION + "\n")
+            self.fh.flush()
+
+    def close(self):
+        with self.lock:
+            if self.fh:
+                self.fh.close()
+            self.fh = None
+
+    def write(self, code, line):
+        with self.lock:
+            self.count[code] = self.count.get(code, 0) + 1
+            if self.fh:
+                self.fh.write(line + "\n")
+                self.fh.flush()
+
+    def add(self, name, value):
+        """끝 요약용 값 모으기"""
+        with self.lock:
+            self.stat.setdefault(name, []).append(value)
+
+
+_TRACE = _TraceSink()
+
+
+def _tv(v, n=300):
+    """추적 줄의 값: 줄바꿈을 보이게, 길면 자른다"""
+    t = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, default=str)
+    t = t.replace("\r", "\\r").replace("\n", "\\n")
+    return t if len(t) <= n else t[:n] + "…(%d자)" % len(t)
+
+
+def _qh(text):
+    """물음 글의 짧은 지문(sLLM 호출 줄과 작업 판정 줄을 잇는다)"""
+    return hashlib.sha256((text or "").encode("utf-8", "replace")).hexdigest()[:10]
+
 
 class Log:
     """구획별 로거. 접두어 [모듈][함수명]의 함수명은 호출한 함수 이름을 자동으로 넣는다."""
@@ -271,6 +333,16 @@ class Log:
 
     def warn(self, msg):
         self._emit("WARN", msg)
+        if sys.exc_info()[0] is not None:                      # (0.14.2) 예외를 잡고 경고만 낸 곳: 호출 경로를 추적 기록에 남긴다
+            self._trace("C90", "경고=%s 예외=%s" % (_tv(msg, 300), _tv(traceback.format_exc().strip(), 2500)))
+
+    def trace(self, code, msg):
+        """(0.14.2) 체크포인트 기록: logs/trace.log 에 '[코드][모듈][함수명] 키=값' 꼴로 남긴다"""
+        self._trace(code, msg)
+
+    def _trace(self, code, msg):
+        func = sys._getframe(2).f_code.co_name
+        _TRACE.write(code, "%s [%s][%s][%s] %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), code, self.module, func, msg))
 
     def error(self, msg):
         self._emit("ERROR", msg)
@@ -3078,9 +3150,10 @@ def llm_chat(llm_cfg, system, user):
             raw = choice["message"].get("content") or ""
             content = _THINK_RE.sub("", raw).strip()
             usage = data.get("usage") or {}
-            return True, content, ms(), {"in": usage.get("prompt_tokens"), "out": usage.get("completion_tokens"),
-                                         "finish": choice.get("finish_reason") or "", "kind": "",
-                                         "think": bool(_THINK_RE.search(raw))}
+            info = {"in": usage.get("prompt_tokens"), "out": usage.get("completion_tokens"),
+                    "finish": choice.get("finish_reason") or "", "kind": "", "think": bool(_THINK_RE.search(raw))}
+            _trace_llm(user, True, ms(), info, wait_no, raw=raw, content=content)
+            return True, content, ms(), info
         except urllib.error.HTTPError as e:
             detail = ""
             try:
@@ -3097,11 +3170,28 @@ def llm_chat(llm_cfg, system, user):
                 LOGL.debug("서버 과부하(HTTP %s). %.1f초 뒤 다시 보냅니다(%d/%d)" % (e.code, wait, wait_no + 1, busy_max))
                 time.sleep(wait)
                 continue
+            _trace_llm(user, False, ms(), {"kind": kind, "limit": lim, "asked_in": a_in}, wait_no, err="HTTP %s %s %s" % (e.code, e.reason, detail))
             return False, "HTTP %s %s %s" % (e.code, e.reason, detail[:300]), ms(), {
                 "kind": kind, "limit": lim, "asked_in": a_in}
         except Exception as e:
+            _trace_llm(user, False, ms(), {"kind": "error"}, wait_no, err="%s: %s" % (type(e).__name__, e))
             return False, "%s: %s" % (type(e).__name__, e), ms(), {"kind": "error"}
+    _trace_llm(user, False, ms(), {"kind": "busy"}, busy_max, err="과부하 응답이 계속됨")
     return False, "과부하 응답이 계속됨", ms(), {"kind": "busy"}
+
+
+def _trace_llm(user, ok, ms, info, waits, err="", raw="", content=""):
+    """(0.14.2) C20: sLLM 호출 한 번. q 는 물음의 지문(작업 판정 줄 C22 의 q 와 같다)"""
+    try:
+        head = re.search(r"\[(요청 원문|수정 지침|새로 쓰인 이름|검토할 변경|후보)\]", user or "")
+        LOGL.trace("C20", "q=%s 종류=%s 물음=%d자 성공=%s ms=%d 과부하대기=%d 입력토큰=%s 출력토큰=%s 끝=%s think=%s 오류종류=%s 답=%d자 %s" % (
+            _qh(user), head.group(1) if head else "-", len(user or ""), ok, ms, waits, info.get("in") or info.get("asked_in"), info.get("out"),
+            info.get("finish", ""), info.get("think", ""), info.get("kind", ""), len(content or ""),
+            ("오류=" + _tv(err, 600)) if err else ("답앞=" + _tv((content or "")[:160], 200))))
+        _TRACE.add("llm", {"ok": ok, "ms": ms, "finish": info.get("finish"), "kind": info.get("kind"), "think": info.get("think"),
+                           "in": info.get("in"), "out": info.get("out"), "err": err[:300]})
+    except Exception:
+        pass
 
 
 # ============================================================================
@@ -3252,6 +3342,15 @@ def get_vs_env(tools, arch="x86"):
         env[key] = os.pathsep.join(list(tools["sdk_include"]) + ([env[key]] if env.get(key) else []))
         LOGB.info("INCLUDE 앞에 지정한 Windows SDK 의 헤더 폴더 %d개를 넣었습니다" % len(tools["sdk_include"]))
     _VS_ENV[arch] = env
+    try:                                                       # (0.14.2) C02: 개발자 환경(실제 Windows 에서 경로 문제를 볼 때)
+        if env is None:
+            LOGB.trace("C02", "arch=%s 개발자환경=없음 cl_in_path=%s vsdevcmd=%s" % (arch, tools.get("cl_in_path"), tools.get("vsdevcmd")))
+        else:
+            g = lambda n: next((v for k, v in env.items() if k.upper() == n), "")
+            LOGB.trace("C02", "arch=%s INCLUDE=%s LIB=%s PATH앞=%s VSCMD_VER=%s WindowsSDKVersion=%s" % (
+                arch, _tv(g("INCLUDE"), 1500), _tv(g("LIB"), 600), _tv(g("PATH"), 800), g("VSCMD_VER"), g("WINDOWSSDKVERSION")))
+    except Exception:
+        pass
     return env
 
 
@@ -3264,12 +3363,16 @@ def run_cl_syntax(tools, src_abs, cwd, flags, timeout, arch="x86"):
     path_var = next((v for k, v in env.items() if k.upper() == "PATH"), "")
     cl = shutil.which("cl", path=path_var) or tools.get("cl_in_path") or tools.get("cl_modern") or "cl"
     cmd = [cl, "/nologo", "/Zs", "/EHsc", "/W3"] + flags + [src_abs]
+    t0 = time.time()
     try:
         out = subprocess.run(cmd, capture_output=True, timeout=timeout, env=env, cwd=cwd)
     except Exception as e:
+        LOGB.trace("C30", "cl 실행 실패 명령=%s cwd=%s 오류=%s: %s" % (_tv(subprocess.list2cmdline(cmd), 1500), cwd, type(e).__name__, e))
         return False, [], "%s: %s" % (type(e).__name__, e)
     enc = "mbcs" if sys.platform.startswith("win") else "utf-8"
     text = (out.stdout + out.stderr).decode(enc, "replace")
+    LOGB.trace("C30", "cl 명령=%s cwd=%s 종료코드=%s 초=%.1f 출력=%d자 출력앞=%s" % (
+        _tv(subprocess.list2cmdline(cmd), 1500), cwd, out.returncode, time.time() - t0, len(text), _tv(text[:400], 450)))
     diags = []
     for line in text.splitlines():
         m = _DIAG_RE.match(line.strip())
@@ -6798,12 +6901,14 @@ def _layout_probe(ctx, rel, text, checks):
         if key:
             key = sha256_bytes(("layout\n%s\n%s" % (key, sha256_bytes(probe_text.encode("utf-8")))).encode("utf-8"))
         hit = _cc_get(ctx, key)
+        t0 = time.time()
         if hit is not None:
             ran, diags, raw = hit["ran"], _cc_abs_diags(hit["diags"], root), "(같은 입력의 컴파일 결과를 다시 씀)\n" + hit["raw"]
         else:
             ran, diags, raw = run_cl_syntax(ctx.tools, src, dname, flags, ctx.cfg["limits"]["compile_timeout_sec"], plan["arch"])
             if ran:
                 _cc_put(ctx, key, ran, _cc_rel_diags(diags, root, src), raw)
+        _trace_cl(ctx, "배치검사", rel, "merged", pdir, "", hit is not None, key, ran, diags, time.time() - t0, flags)
         write_text(ctx.p("logs", "compile", "layout", rel.replace("/", "__") + ".log"), raw)
     except Exception as ex:
         return None, "배치 검사를 하지 못함(%s: %s)" % (type(ex).__name__, ex)
@@ -9290,6 +9395,10 @@ def reject_edits(ctx, ids_reasons):
     """수정 레코드를 기각하고, 연결된 이슈를 수동 검토로 돌린다."""
     st = ctx.store
     ids_reasons = list(ids_reasons)
+    who = sys._getframe(1).f_code.co_name
+    for eid, reason in ids_reasons:                            # (0.14.2) C25: 누가 왜 뺐나
+        LOG6.trace("C25", "뺌 수정=%s 부른곳=%s 사유=%s" % (eid, who, _tv(reason, 400)))
+        _TRACE.add("reject", (who, reason or ""))
     try:
         _reject_edits_body(ctx, st, ids_reasons)
     finally:
@@ -10500,6 +10609,10 @@ def _register_tasks(ctx, new, groups=None, gid=0, done_n=0):
                    (t["path"], t["la"], t["lb"], ",".join(str(x) for x in t["issue_ids"]), "pending", 0, "",
                     0, done_n + k if multi else None, total if multi else None))
         t["id"] = cur.lastrowid
+        LOG6.trace("C21", "작업=%d 파일=%s 줄=%d~%d 이슈=%s 대상줄=%s 입력추정=%s 재처리조각=%s 기준수정반영=%d" % (
+            t["id"], t["path"], t["la"], t["lb"], ",".join(str(x) for x in t["issue_ids"]),
+            ",".join(str(l) for l, _i in (t.get("plan") or {}).get("members") or []), t.get("est_in"),
+            bool(getattr(ctx, "_retry_phase_b", False)), len(t.get("view_edits") or [])))
         if multi:
             gid = gid or t["id"]
             t["group"], t["part"], t["parts"] = gid, done_n + k, total
@@ -11864,6 +11977,9 @@ def _reject_task_edits(ctx, tid, note, held=False):
     n = len(gone)
     if n:
         ctx.store.x("UPDATE edits SET status='rejected', note=? WHERE " + q, (note[:600], "task%d" % tid) + sts)
+        who = sys._getframe(1).f_code.co_name
+        LOG6.trace("C25", "뺌(작업 단위) 작업=%d 수정=%s 부른곳=%s 사유=%s" % (tid, ",".join(str(x) for x in gone), who, _tv(note, 400)))
+        _TRACE.add("reject", (who, note or ""))
         _retry_restore(ctx, gone)                              # (0.14.2) 기준 수정을 덮은 수정이 빠지면 기준 수정을 되살린다
     return n
 
@@ -13179,6 +13295,10 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
                 tag = (" [분할 %d/%d]" % (t["part"], t["parts"])) if t.get("group") else ""
                 LOG6.info("작업 %d%s (%s %d~%d줄) %d차: %s%s" % (t["id"], tag, t["path"], t["la"], t["lb"], t["attempts"],
                                                             verdict, (" - " + note) if note else ""))
+                LOG6.trace("C22", "작업=%d%s 시도=%d q=%s 받아둔답=%s ms=%s 성공=%s 끝=%s 판정=%s 사유=%s 물음파일=%s 답파일=%s 재처리=%s 수정뒤검사차례=%s" % (
+                    t["id"], tag, t["attempts"], _qh(t["prompt"]), t["cached"] is not None, ms, ok, info.get("finish", ""), verdict,
+                    _tv(note or "", 500), rfile.replace("response", "prompt"), rfile, bool(t.get("retry_b")), t.get("post_round") or 0))
+                _TRACE.add("verdict", (verdict.split("(")[0], note or ""))
                 if verdict == "수용":
                     st.x("UPDATE tasks SET status='done', attempts=?, note=? WHERE id=?", (t["attempts"], note, t["id"]))
                 elif verdict == "재요청":
@@ -14054,8 +14174,13 @@ def _handle_response(ctx, t, ok, content, kind=""):
         t["feedback"] = "- 출력 형식이 맞지 않는다. 수정 블록, NO_CHANGE, NEED_CONTEXT 중 하나만 쓴다."
         return "재요청", "형식 오류"
     edits, reasons = [], []
-    for search, replace in blocks:
+    for bi, (search, replace) in enumerate(blocks, 1):
         e, why = check_block(t, search, replace)
+        LOG6.trace("C23", "작업=%d 블록=%d/%d 결과=%s 사유=%s SEARCH앞=%s REPLACE앞=%s" % (
+            t["id"], bi, len(blocks), "받음" if e else ("버림(같은 글)" if not why else "기각"), _tv(why or "", 300),
+            _tv(search[:160], 180), _tv(replace[:160], 180)))
+        if why:
+            _TRACE.add("block", why)
         if e:
             edits.append(e)
         elif why:
@@ -14185,6 +14310,9 @@ def _handle_response(ctx, t, ok, content, kind=""):
                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                    (t["path"], "post_rule", es, ee, bf, e["after"], "llm", "task%d" % t["id"],
                     eids, 1, "accepted", "; ".join(memo)))
+        LOG6.trace("C24", "수정=%d 작업=%d 파일=%s 위치=%d~%d 이슈=%s 기준수정반영=%s 덮음=%s 앞=%s 뒤=%s" % (
+            cur.lastrowid, t["id"], t["path"], es, ee, eids, bool(t.get("view_edits")), ",".join(str(b["id"]) for b in repl) or "-",
+            _tv(bf[:200], 220), _tv(e["after"][:200], 220)))
         if repl:
             _retry_replace(ctx, cur.lastrowid, [b["id"] for b in repl])
     return "수용", "수정 블록 %d개%s" % (len(edits), (", 고치지 않은 지점 %d곳은 수동 검토로" % len(missed)) if missed else "")
@@ -14485,6 +14613,19 @@ def _cc_get(ctx, key):
     return v if v and v.get("v") == 2 else None                # 0.14.0~0.14.1 의 기록(경로가 그 폴더 그대로)은 쓰지 않는다
 
 
+def _trace_cl(ctx, kind, rel, where, pdir, tag, hit, key, ran, diags, sec, flags):
+    """(0.14.2) C31: 컴파일 한 번(기록을 다시 썼는지, 진단 건수와 앞 3개)"""
+    try:
+        errs = [x for x in diags or [] if x.get("kind") != "warning"]
+        LOGB.trace("C31", "%s 파일=%s 폴더=%s 프로젝트=%s%s 기록=%s 키=%s 실행=%s 초=%.2f 오류=%d 경고=%d 앞=%s 옵션=%s" % (
+            kind, rel, where, pdir or "-", tag, "다시씀" if hit else "새로함", (key or "-")[:10], ran, sec, len(errs),
+            len(diags or []) - len(errs), _tv(["%s:%s %s %s" % (os.path.basename(x.get("file") or ""), x.get("line"), x.get("code"), x.get("msg", "")[:80])
+                                               for x in errs[:3]], 500), _tv(" ".join(str(f) for f in flags), 600)))
+        _TRACE.add("cl", {"hit": hit, "ran": ran, "sec": sec, "codes": [x.get("code") for x in errs]})
+    except Exception:
+        pass
+
+
 def _cc_rel_diags(diags, root, src_abs):
     """(0.14.2) 진단의 파일 경로를 컴파일 폴더 기준(<ROOT>/…)으로 바꾼다. 다른 폴더(precheck, merged, 기준 실행)에서 다시 쓸 수 있게"""
     r = os.path.normcase(os.path.normpath(root))
@@ -14538,12 +14679,14 @@ def _compile_run1(ctx, plan, cfg, pdir, cache_key, tag):
         src = os.path.join(root, *rel.split("/"))
         key = _cc_key(ctx, root, rel, flags, plan["arch"])     # (0.14.0) 같은 입력(도구, 옵션, 소스와 닿는 헤더의 내용)이면 같은 결과
         hit = _cc_get(ctx, key)
+        t0 = time.time()
         if hit is not None:
             ran, diags, raw = hit["ran"], _cc_abs_diags(hit["diags"], root), "(같은 입력의 컴파일 결과를 다시 씀)\n" + hit["raw"]
         else:
             ran, diags, raw = run_cl_syntax(ctx.tools, src, os.path.dirname(src), flags, tmo, plan["arch"])
             if ran:
                 _cc_put(ctx, key, ran, _cc_rel_diags(diags, root, src), raw)
+        _trace_cl(ctx, "검사", rel, base[-1], pdir, tag, hit is not None, key, ran, diags, time.time() - t0, flags)
         write_text(ctx.p("logs", "compile", base[-1], rel.replace("/", "__") + tag + ".log"), raw)
         return ran, [x for x in diags if x["kind"] != "warning"]
 
@@ -15374,6 +15517,8 @@ def _retry_topics(ctx):
         if r["status"] == "fixed" and r["id"] not in held:
             continue
         cat = "F1" if r["status"] == "fixed" else "F2" if r["status"] == "skipped" else _retry_classify(r)
+        LOGR.trace("C40", "이슈=%d %s:%d 규칙=%s 상태=%s llm=%s 구분=%s 사유=%s" % (
+            r["id"], r["path"] or "-", r["line"] or 0, r["rule_id"], r["status"], r["llm"], cat or "오르지않음", _tv(r["note"] or "", 240)))
         if not cat:
             continue
         key = json.dumps(_retry_topic_key(r, cat), ensure_ascii=False)
@@ -15399,6 +15544,7 @@ def _retry_topics(ctx):
         g["cats"].sort(key=order.index)
         if k[0] == "ask":                                      # (0.14.2) 48: 요청문의 이름이 패키지에 아예 없는가 / 53: 재처리로 할 수 없는가
             hint, absent = _retry_name_hint(ctx, g, ask_text)
+            LOGR.trace("C43", "주제키=%s 대상없음=%s 참고=%s" % (g["key"], ",".join(absent) or "-", _tv(hint or "-", 300)))
             if absent:
                 absent_list.append({"key": g["key"], "title": title.rstrip(": "), "ask_text": ask_text, "names": absent})
                 continue
@@ -15650,6 +15796,7 @@ def _retry_push(ctx):
         write_text(os.path.join(base, RETRY_MOVED), ctx.run_dir + "\n이 실행의 스냅샷은 위 재처리가 끝나 지웠다. 다음 재처리는 위 폴더로 한다.\n")
         shutil.rmtree(snap)
         LOGM.info("재처리: 기준 폴더의 스냅샷을 지웠습니다(밀어내기). 다음 재처리는 이 폴더로 합니다: %s" % ctx.run_dir)
+        LOGM.trace("C44", "밀어내기 지움=%s 다음=%s" % (snap, ctx.run_dir))
     except OSError as ex:
         LOGM.warn("재처리: 기준 폴더의 스냅샷을 지우지 못했습니다(%s). 직접 지워도 됩니다: %s" % (ex, snap))
 
@@ -15720,6 +15867,7 @@ def _retry_prepare(ctx, ri):
                     why = "지난번에는 설정(--%s %s) 때문에 이 수정을 받지 않았다. 이번에는 --%s %s 로 묻는다" % (
                         opt.replace("_", "-"), bopts.get(opt) or "기본값", opt.replace("_", "-"), ctx.opts.get(opt))
             h = {"comment": t["comment"] or "", "why": why, "diff": bool(t.get("diff")), "topic": t["id"]}
+            LOGR.trace("C41", "주제=%s 곳=%s 코멘트=%s diff함께=%s 사유=%s" % (t["id"], x["key"], _tv(h["comment"], 200), h["diff"], _tv(why, 300)))
             if h["comment"] or h["why"] or h["diff"]:
                 hints[x["key"]] = h
     st.set_meta("retry_hints", hints)
@@ -15826,6 +15974,8 @@ def _retry_phase_b(ctx):
     rows = [r for r in st.q("SELECT id, source, rule_id, path, line, start, status FROM issues WHERE status IN ('manual','skipped','open','pending')")
             if _retry_site_key(r) in keys]
     ids = {r["id"] for r in rows}
+    for r in rows:
+        LOGR.trace("C42", "다시엶 이슈=%d %s:%d 규칙=%s 전상태=%s" % (r["id"], r["path"] or "-", r["line"] or 0, r["rule_id"], r["status"]))
     more, n_rej = set(), 0                                     # (0.14.2) 기준 실행의 수정은 빼지 않는다. 고친 줄 안의 곳은 그 고친 줄 위에서 묻는다(plan_tasks)
     ctx._retry_repl = {}
     if more:
@@ -15884,6 +16034,7 @@ def _retry_replace(ctx, new_id, old_ids):
         ist = {i: s for i, s in st.q("SELECT id, status FROM issues WHERE id IN (%s)" % ",".join(str(i) for i in iids))} if iids else {}
         m.setdefault(new_id, []).append({"id": oid, "status": r[0]["status"], "note": r[0]["note"] or "", "issues": ist})
         st.x("UPDATE edits SET status='rejected', note=? WHERE id=?", ("재처리: 수정 #%d 에 합침(같은 줄을 다시 고침)" % new_id, oid))
+        LOG6.trace("C45", "합침 새수정=%d 기준수정=%d 기준상태=%s 이슈=%s" % (new_id, oid, r[0]["status"], _tv(ist, 200)))
     st.set_meta("retry_replaced", {str(k): v for k, v in m.items()})
 
 
@@ -15902,6 +16053,7 @@ def _retry_restore(ctx, gone_ids):
             for iid, s0 in o["issues"].items():
                 st.x("UPDATE issues SET status=? WHERE id=? AND status IN ('manual','skipped','open')", (s0, iid))
             LOG6.info("재처리: 수정 #%d 가 빠져, 그것이 덮었던 기준 실행의 수정 #%d 를 되살립니다" % (gid, o["id"]))
+            LOG6.trace("C45", "되살림 기준수정=%d 상태=%s 빠진수정=%d 이슈=%s" % (o["id"], o["status"], gid, _tv(o["issues"], 200)))
     st.set_meta("retry_replaced", {str(k): v for k, v in m.items()})
 
 
@@ -16058,6 +16210,132 @@ STAGE_FUNCS = {"S0": s0_prepare, "S1": s1_inventory, "S2": s2_detect, "S3": s3_a
                "S5": s5_impact, "S6": s6_llm, "S7": s7_merge, "S8": s8_verify, "S9": s9_report}
 
 
+def _trace_counts(ctx):
+    """(0.14.2) 상태 DB 의 건수(이슈·수정 상태별, 작업, sLLM 호출)"""
+    st = ctx.store
+    try:
+        iss = ",".join("%s:%d" % (r[0], r[1]) for r in st.q("SELECT status, COUNT(*) FROM issues GROUP BY status ORDER BY status"))
+        eds = ",".join("%s:%d" % (r[0], r[1]) for r in st.q("SELECT status, COUNT(*) FROM edits GROUP BY status ORDER BY status"))
+        return "이슈={%s} 수정={%s} 작업=%d 호출=%d" % (iss, eds, st.one("SELECT COUNT(*) FROM tasks") or 0, getattr(ctx, "llm_calls", 0))
+    except Exception as ex:
+        return "건수를 세지 못함(%s)" % ex
+
+
+def _trace_env(ctx, plan, skip):
+    """(0.14.2) C00: 실행 환경. 실제 시험에서 '내 환경에서는 왜 다르지'를 한 번에 보려고 남긴다"""
+    try:
+        import locale
+        safe = {}
+        for k, v in (ctx.cfg or {}).items():
+            safe[k] = {kk: ("***" if "key" in kk.lower() and vv else vv) for kk, vv in v.items()} if isinstance(v, dict) else v
+        LOGM.trace("C00", "판=%s 파이썬=%s 실행파일=%s 플랫폼=%s 인코딩(파일시스템=%s 기본=%s 콘솔=%s) 현재폴더=%s 앱폴더=%s" % (
+            VERSION, sys.version.split()[0], "exe" if getattr(sys, "frozen", False) else "py", sys.platform,
+            sys.getfilesystemencoding(), locale.getpreferredencoding(False), getattr(sys.stdout, "encoding", ""), os.getcwd(), app_dir()))
+        LOGM.trace("C00", "명령줄=%s" % _tv(sys.argv, 2000))
+        LOGM.trace("C00", "패키지=%s 실행폴더=%s 재처리기준=%s 단계=%s 건너뜀=%s 탐지만=%s" % (
+            ctx.package, ctx.run_dir, getattr(ctx, "retry", None) and ctx.store.get_meta("retry_base", ""), ",".join(plan), ",".join(sorted(skip)), ctx.dry_run))
+        LOGM.trace("C00", "옵션=%s" % _tv(ctx.opts, 4000))
+        LOGM.trace("C00", "설정=%s" % _tv(safe, 6000))
+        LOGM.trace("C00", "환경값=%s" % _tv(getattr(ctx, "env", {}), 3000))
+        req = getattr(ctx, "request", {}) or {}
+        LOGM.trace("C00", "요청문=%s 요청파일 의도=%d" % (_tv([a.get("text") for a in req.get("asks_raw") or []], 3000), len(req.get("features") or [])))
+    except Exception as ex:
+        LOGM.warn("실행 환경을 추적 기록에 남기지 못함(%s)" % ex)
+
+
+def _trace_finish(ctx, why):
+    """(0.14.2) C99: 끝 요약. logs/trace_summary.md 와 logs/db/*.csv(상태 DB 의 표)를 쓴다. 실패해도 실행에는 영향이 없다"""
+    try:
+        LOGM.trace("C99", "%s %s 체크포인트=%s" % (why, _trace_counts(ctx), _tv(dict(sorted(_TRACE.count.items())), 1000)))
+        _trace_dump_db(ctx)
+        write_text(ctx.p("logs", "trace_summary.md"), _trace_summary(ctx, why))
+    except Exception as ex:
+        LOGM.warn("추적 요약을 쓰지 못함(%s)" % ex)
+
+
+def _trace_dump_db(ctx):
+    """상태 DB 의 표를 CSV 로(Windows 에서 sqlite 없이 Excel 로 열 수 있게 UTF-8 BOM). 긴 칸은 4000자에서 자른다"""
+    st = ctx.store
+    d = ctx.p("logs", "db")
+    os.makedirs(d, exist_ok=True)
+    for tbl in ("files", "issues", "edits", "tasks", "llm_calls", "verifications", "includes", "meta"):
+        try:
+            cur = st.con.execute("SELECT * FROM %s" % tbl)
+        except Exception:
+            continue
+        cols = [c[0] for c in cur.description]
+        with open(os.path.join(d, tbl + ".csv"), "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(cols)
+            for row in cur:
+                w.writerow([(str(x)[:4000] if x is not None else "") for x in row])
+
+
+def _trace_summary(ctx, why):
+    """trace_summary.md: 실제 시험 뒤 먼저 볼 것을 한 장에"""
+    st = ctx.store
+    S = _TRACE.stat
+    L = ["# 추적 요약 (vupdate %s)" % VERSION, "", "- 실행: `%s`" % ctx.run_dir, "- 끝: %s" % why, "- %s" % _trace_counts(ctx),
+         "- 체크포인트 줄 수: %s" % ", ".join("%s %d" % kv for kv in sorted(_TRACE.count.items())), ""]
+    calls = S.get("llm", [])
+    if calls:
+        ok = [c for c in calls if c["ok"]]
+        ms = sorted(c["ms"] for c in calls)
+        L += ["## sLLM 호출", "",
+              "- 호출 %d번(성공 %d, 실패 %d). 걸린 시간 ms: 가운데 %d, 90%% %d, 가장 김 %d" % (
+                  len(calls), len(ok), len(calls) - len(ok), ms[len(ms) // 2], ms[min(len(ms) - 1, int(len(ms) * 0.9))], ms[-1]),
+              "- 끝난 이유: %s" % ", ".join("%s %d" % (k or "-", v) for k, v in collections.Counter(c.get("finish") or "" for c in ok).most_common()),
+              "- 실패 종류: %s" % (", ".join("%s %d" % kv for kv in collections.Counter(c.get("kind") or "-" for c in calls if not c["ok"]).most_common()) or "없음"),
+              "- 추론 블록(<think>)이 있던 답: %d" % sum(1 for c in ok if c.get("think")),
+              "- 서버가 알려 준 토큰: 입력 합 %d, 출력 합 %d" % (sum(c.get("in") or 0 for c in ok), sum(c.get("out") or 0 for c in ok)), ""]
+        bad = [c for c in calls if not c["ok"]][:5]
+        for c in bad:
+            L.append("  - 실패 예: %s" % _tv(c.get("err") or "", 200))
+        L.append("")
+    tv = S.get("verdict", [])
+    if tv:
+        L += ["## 작업 판정", "", "- %s" % ", ".join("%s %d" % kv for kv in collections.Counter(x[0] for x in tv).most_common()), ""]
+        top = collections.Counter((x[0], x[1][:80]) for x in tv if x[0] != "수용").most_common(15)
+        if top:
+            L += ["| 판정 | 사유(앞 80자) | 건수 |", "|---|---|---|"]
+            for (v, n), c in top:
+                L.append("| %s | %s | %d |" % (v, n.replace("|", "/"), c))
+            L.append("")
+    bl = S.get("block", [])
+    if bl:
+        L += ["## 받지 않은 수정 블록의 사유", "", "| 사유(앞 80자) | 건수 |", "|---|---|"]
+        for n, c in collections.Counter(x[:80] for x in bl).most_common(15):
+            L.append("| %s | %d |" % (n.replace("|", "/"), c))
+        L.append("")
+    cl = S.get("cl", [])
+    if cl:
+        hit = sum(1 for x in cl if x["hit"])
+        L += ["## 컴파일", "", "- %d번(기록 다시 씀 %d, 새로 함 %d). 새로 한 것의 시간 합 %.1f초, 가장 김 %.1f초" % (
+            len(cl), hit, len(cl) - hit, sum(x["sec"] for x in cl if not x["hit"]), max([x["sec"] for x in cl if not x["hit"]] or [0])),
+            "- 실행하지 못함: %d" % sum(1 for x in cl if not x["ran"]),
+            "- 오류 코드 많은 순: %s" % (", ".join("%s %d" % kv for kv in collections.Counter(c for x in cl for c in x["codes"]).most_common(10)) or "없음"), ""]
+    rj = S.get("reject", [])
+    if rj:
+        L += ["## 빠진 수정(누가, 왜)", "", "| 부른 곳 | 사유(앞 80자) | 건수 |", "|---|---|---|"]
+        for (w, n), c in collections.Counter((x[0], x[1][:80]) for x in rj).most_common(15):
+            L.append("| %s | %s | %d |" % (w, n.replace("|", "/"), c))
+        L.append("")
+    try:
+        rows = st.q("SELECT path, level, result, substr(detail,1,120) d FROM verifications WHERE result NOT LIKE '통과%' ORDER BY path")
+        if rows:
+            L += ["## 통과하지 못한 검증", "", "| 파일 | 수준 | 결과 | 자세히 |", "|---|---|---|---|"]
+            for r in rows[:30]:
+                L.append("| %s | %s | %s | %s |" % (r["path"], r["level"], r["result"], (r["d"] or "").replace("|", "/").replace("\n", " ")))
+            L.append("")
+    except Exception:
+        pass
+    if _TRACE.count.get("C90"):
+        L += ["## 잡힌 예외 %d건" % _TRACE.count["C90"], "", "- trace.log 에서 `[C90]` 을 찾는다(호출 경로가 있다)", ""]
+    L += ["## 파일", "", "- `logs/trace.log` 체크포인트 기록, `logs/run.log` 전체 로그, `logs/llm/` 물음과 답 원문, `logs/compile/` 컴파일 출력,",
+          "  `logs/db/*.csv` 상태 DB 의 표(issues, edits, tasks, llm_calls, verifications 등), `logs/review_cases.log` 확인 사례", ""]
+    return "\n".join(L) + "\n"
+
+
 def run_pipeline(ctx, plan):
     """S0~S9 를 차례로 돈다. 단계 하나가 끝날 때마다 meta(stages_done)에 적는다(끝난 실행인지를 --retry 가 본다).
     (0.14.0) 재처리 실행(ctx.retry)은 기준 실행의 S0~S4 결과(스냅샷, 탐지, 규칙 수정, 도구)를 그대로 쓰고 S5 부터 돈다.
@@ -16074,10 +16352,12 @@ def run_pipeline(ctx, plan):
     st.set_meta("stages_done", done)
     st.set_meta("failed_stage", "")
     t_all = time.time()
+    _trace_env(ctx, plan, skip)
     for sid in plan:
         if sid in skip:
             continue
         LOGM.info("===== %s %s 시작 =====" % (sid, names[sid]))
+        LOGM.trace("C10", "단계=%s 시작 %s" % (sid, _trace_counts(ctx)))
         t0 = time.time()
         try:
             STAGE_FUNCS[sid](ctx)
@@ -16086,6 +16366,8 @@ def run_pipeline(ctx, plan):
         except Exception:
             LOGM.exception("단계 %s(%s) 실패. 원인은 아래 호출 경로의 마지막 줄을 본다" % (sid, names[sid]))
             st.set_meta("failed_stage", sid)
+            LOGM.trace("C10", "단계=%s 실패 초=%.1f 호출경로=%s" % (sid, time.time() - t0, _tv(traceback.format_exc().strip(), 4000)))
+            _trace_finish(ctx, "단계 %s 실패" % sid)
             _cc_save(ctx)
             LOGM.error("중단했습니다. 끝나지 않은 실행은 재처리(--retry)할 수 없습니다. 원인을 고친 뒤 새로 실행합니다")
             return EXIT_FAIL
@@ -16094,10 +16376,14 @@ def run_pipeline(ctx, plan):
         st.set_meta("stages_done", done)
         st.set_meta("failed_stage", "")
         _cc_save(ctx)                                          # (0.14.0) 컴파일 결과 기록(재처리에서 다시 쓴다)
+        LOGM.trace("C10", "단계=%s 끝 초=%.1f %s" % (sid, time.time() - t0, _trace_counts(ctx)))
+        if sid == "S0":
+            LOGM.trace("C01", "등급=%s 도구=%s" % (ctx.grade, _tv(ctx.tools or {}, 3000)))
         LOGM.info("===== %s %s 완료 (%.1f초) =====" % (sid, names[sid], time.time() - t0))
     n_manual = st.one("SELECT COUNT(*) FROM issues WHERE status IN ('manual','open') AND tier!='T0'") or 0
     n_changed = st.one("SELECT COUNT(*) FROM files WHERE status IN ('변경됨','부분수정')") or 0
     n_pending = st.one("SELECT COUNT(*) FROM issues WHERE status='pending'") or 0
+    _trace_finish(ctx, "끝(%.1f초)" % (time.time() - t_all))
     if ctx.dry_run:
         LOGM.info("탐지만 수행했습니다 (%.1f초): 처리 대상 이슈 %d건. 건수는 out/report.md 4절 참조"
                   % (time.time() - t_all, n_manual))
@@ -16107,6 +16393,7 @@ def run_pipeline(ctx, plan):
                                                            (", 대기 %d건" % n_pending) if n_pending else ""))
     LOGM.info("산출물: %s" % ctx.p("out"))
     LOGM.info("로그: %s" % ctx.p("logs", "run.log"))
+    LOGM.info("추적 기록: %s (요약 %s, 표 %s)" % (ctx.p("logs", "trace.log"), ctx.p("logs", "trace_summary.md"), ctx.p("logs", "db")))
     if getattr(ctx, "retry", None):                            # (0.14.2) 51: 끝난 재처리는 기준 폴더의 스냅샷을 지운다(밀어내기)
         _retry_push(ctx)
     n_topics = len(st.get_meta("retry_topics", []) or [])
@@ -16398,6 +16685,7 @@ def _make_ctx(args, need_env=True):
         _retry_copy_base(rinfo["base"], ctx.run_dir)          # 스냅샷, state.db, 컴파일 기록. 기준 폴더는 읽기만 한다
     _SINK.open(ctx.p("logs", "run.log"))
     _CASES.open(ctx.p("logs", "review_cases.log"))           # (0.13.0) 실제 시험 뒤 확인할 사례
+    _TRACE.open(ctx.p("logs", "trace.log"))                    # (0.14.2) 체크포인트 기록
     LOGA.info("실행 폴더: %s" % ctx.run_dir)
     LOGA.info("호출자: %s" % ctx.opts["caller"])
 
