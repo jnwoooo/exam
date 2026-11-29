@@ -455,17 +455,25 @@ srcA = out_text(os.path.join(work, "A"), "changed", "Src", "MesProc.cpp")
 scanA = out_text(os.path.join(work, "A"), "struct_scan.md")
 repA = out_text(os.path.join(work, "A"), "report.md")
 manA = out_text(os.path.join(work, "A"), "manual_review.md")
+reqL = request("reqL.json", [{"id": "REQ-BUF", "type": "buffer_fields", "method": "local_copy"}, {"id": "REQ-REC", "type": "record_group"}])
+cL, tL = cli("run", "--package", pkg, "--request", reqL, "--out", os.path.join(work, "AL"), *BASE)
+srcL = out_text(os.path.join(work, "AL"), "changed", "Src", "MesProc.cpp")
+scanL = out_text(os.path.join(work, "AL"), "struct_scan.md")
 check("실행: 종료 코드 1(검토 필요)이고 결과 파일이 CP949, CRLF 그대로", cA == 1 and "\r\n" in srcA and "\n" not in srcA.replace("\r\n", "") and "로트" in srcA)
 check("전문 버퍼(이미 겹쳐 봄): 숫자 위치의 접근을 있는 포인터의 필드로 바꿈. 캐스팅을 더 넣지 않음",
       "memcpy(pBody->szQty, szTmp, 6);" in srcA and "pBody->szEtx[0] = 0x03;" in srcA and srcA.count("(MES_BODY*)pBuf") == 1)
 check("전문 버퍼(이미 겹쳐 봄): 이미 필드로 쓰는 문장과 버퍼 전체를 다루는 문장은 그대로",
       'memcpy(pBody->szTc, "PA007", 5);' in srcA and "ConvTime(pBody->szTime, lTime);" in srcA and "memset(pBuf, ' ', sizeof(MES_BODY));" in srcA)
-check("전문 버퍼(읽기만 하는 고정 구간): 로컬 구조체에 한 번 복사하고 필드로 읽음. 커서 계산과 반환값은 그대로",
-      "MES_INSP msg_pBuf;" in srcA and "memcpy(&msg_pBuf, pBuf, sizeof(msg_pBuf));" in srcA and "memcpy(m_szLot, msg_pBuf.szLot, 10);" in srcA
-      and "memcpy(m_szItem, msg_pBuf.szItem, 10);" in srcA and "memcpy(m_szValue, msg_pBuf.szValue, 8);" in srcA and "nPos += 8;" in srcA
-      and srcA.index("return -1;") < srcA.index("memcpy(&msg_pBuf") < srcA.index("memcpy(m_szLot, msg_pBuf"))
-check("전문 버퍼(겹쳐 보는 포인터가 없음): 대응은 확인하되 캐스팅을 넣지 않고 그대로 둠",
-      "memcpy(pDst + 5, pSrc + 5, 6);" in srcA and "MES_HDR50*" not in srcA and "대응 확인: MES_HDR50.szSeq" in scanA)
+check("전문 버퍼(method: local_copy, 읽기만 하는 고정 구간): 로컬 구조체에 한 번 복사하고 필드로 읽음. 커서 계산과 반환값은 그대로",
+      "MES_INSP msg_pBuf;" in srcL and "memcpy(&msg_pBuf, pBuf, sizeof(msg_pBuf));" in srcL and "memcpy(m_szLot, msg_pBuf.szLot, 10);" in srcL
+      and "memcpy(m_szItem, msg_pBuf.szItem, 10);" in srcL and "memcpy(m_szValue, msg_pBuf.szValue, 8);" in srcL and "nPos += 8;" in srcL
+      and srcL.index("return -1;") < srcL.index("memcpy(&msg_pBuf") < srcL.index("memcpy(m_szLot, msg_pBuf"))
+check("전문 버퍼(method: local_copy, 겹쳐 보는 포인터가 없음): 대응은 확인하되 캐스팅을 넣지 않고 그대로 둠",
+      "memcpy(pDst + 5, pSrc + 5, 6);" in srcL and "MES_HDR50*" not in srcL and "대응 확인: MES_HDR50.szSeq" in scanL)
+check("전문 버퍼(기본, 0.11.0): 겹쳐 보는 포인터가 없어도 숫자 위치·길이를 offsetof·필드 크기로. 대응하지 않는 쪽(pDst, 새 배치)은 그대로",
+      "memcpy(pDst + 5, pSrc + offsetof(MES_HDR50, szSeq), sizeof(((MES_HDR50*)0)->szSeq));" in srcA and "(MES_HDR50*)pSrc" not in srcA and "pmsg_" not in srcA
+      and "#include <stddef.h>" in srcA and "숫자 위치를 offsetof(구조체 이름 기준)로 / 구조체 `MES_HDR50`" in scanA)
+check("전문 버퍼(기본): 위치가 커서 변수인 접근(ParseInsp)은 바꾸지 않고 사유를 남김", "위치가 커서 변수(nPos)" in scanA and "msg_pBuf" not in srcA)
 check("전문 버퍼(필드의 일부만 채움): 길이가 필드와 달라 대응시키지 않음", "위치와 길이가 맞는 기존 구조체가 없음" in scanA and "MES_HDR100*" not in srcA)
 check("전문 버퍼(실행 중에 정해지는 길이): 바꾸지 않고 사유를 남김",
       "memcpy(pBuf + nPos, pItems[i], nItemLen[i]);" in srcA and "길이 모름" in scanA and "위치 모름" in scanA and "반복 뒤" in scanA)
@@ -494,7 +502,7 @@ check("집계: 보고서에 전문 문장과 병렬 묶음을 따로 센 표가 
       and "미처리 위치(파일:줄, 사유):" in repA and "sLLM 에 수정 요청을 한 건도 보내지 않습니다" in tA)
 check("집계: struct_scan.md 에 버퍼별 문장 표, 겹쳐 보는 포인터, 묶음, 구조체 배치가 나옴",
       "버퍼 `pBuf` 를 `MES_BODY* pBody` 로 겹쳐 본다. 필드 접근 5곳(유지)" in scanA and "ParseInsp() 의 버퍼 `pBuf`" in scanA
-      and "로컬 구조체에 복사해 필드로 / 구조체 `MES_INSP`" in scanA and "## 2. 지역 병렬 배열의 묶음" in scanA and "szLot[0..10)" in scanA)
+      and "로컬 구조체에 복사해 필드로 / 구조체 `MES_INSP`" in scanL and "## 2. 지역 병렬 배열의 묶음" in scanA and "szLot[0..10)" in scanA)
 outA = build("A", pkg, os.path.join(work, "A"))
 if base_out is None:
     print("[건너뜀] g++ 가 없어 변환 전후의 동작 비교는 하지 않음")
@@ -942,18 +950,23 @@ def build_c(tag, changed_root, std):
 cJ, tJ = cli("run", "--package", epkg, "--request", reqA, "--out", os.path.join(work, "J"), *BASE)
 srcJ = out_text(os.path.join(work, "J"), "changed", "Src", "MesEdge.c")
 scanJ = out_text(os.path.join(work, "J"), "struct_scan.md")
+cJL, tJL = cli("run", "--package", epkg, "--request", reqL, "--out", os.path.join(work, "JL"), *BASE)
+srcJL = out_text(os.path.join(work, "JL"), "changed", "Src", "MesEdge.c")
 check("경계: 겹쳐 보는 구조체가 버퍼 중간에 놓여도 그 위치를 빼고 대응시킴(char 하나짜리 필드, 필드 안의 글자 포함)",
       "memcpy(pBody->szQty, szTmp, 6);" in srcJ and "pBody->cEnd = 0x03;" in srcJ and "pBody->szLot[1] = 'X';" in srcJ)
 check("경계: 길이가 필드와 다른 접근, NUL 을 더 쓰는 sprintf, 구조체 범위 밖의 접근은 그대로 두고 사유를 남김",
       "memcpy(pBuf + EDGE_HDR_LEN + 10, szTmp, 5);" in srcJ and 'sprintf(pBuf + EDGE_HDR_LEN + 10, "%05d", nQty);' in srcJ and 'memcpy(pBuf + 5, "000001", 6);' in srcJ
       and "필드의 경계와 다름(위치 10, 길이 5" in scanJ and "sprintf 는 끝에 NUL 을 더 써서 필드 밖으로 나감" in scanJ and "구조체의 범위(17바이트) 밖" in scanJ)
-check("경계: 갈래 안에서 선언한 포인터는 그 갈래 안의 접근에만 쓰고, 밖의 접근은 그대로 둠",
-      'memcpy(pHdr->szSeq, "000001", 6);' in srcJ and 'memcpy(pBuf + 11, "Y", 1);' in srcJ and "보이는 범위 밖" in scanJ)
-check("경계: const 로 겹쳐 본 버퍼의 읽기는 그 포인터의 필드로",
-      "memcpy(pOut + 5, pHdr->szSeq, 6);" in srcJ and "memcpy(pOut + 11, pHdr->szFlag, 1);" in srcJ)
+check("경계: 갈래 안에서 선언한 포인터는 그 갈래 안의 접근에만 쓰고, 밖의 접근은 그대로 둠(method: local_copy). "
+      "기본(0.11.0)은 밖의 접근을 같은 구조체 기준의 offsetof 로",
+      'memcpy(pHdr->szSeq, "000001", 6);' in srcJL and 'memcpy(pBuf + 11, "Y", 1);' in srcJL
+      and 'memcpy(pHdr->szSeq, "000001", 6);' in srcJ and 'memcpy(pBuf + offsetof(EDGE_HDR, szFlag), "Y", sizeof(((EDGE_HDR*)0)->szFlag));' in srcJ)
+check("경계: const 로 겹쳐 본 버퍼의 읽기는 그 포인터의 필드로(복사 대상 pOut 의 숫자 위치는 기본에서 offsetof 로)",
+      "memcpy(pOut + 5, pHdr->szSeq, 6);" in srcJL and "memcpy(pOut + 11, pHdr->szFlag, 1);" in srcJL
+      and "memcpy(pOut + offsetof(EDGE_HDR, szSeq), pHdr->szSeq, sizeof(((EDGE_HDR*)0)->szSeq));" in srcJ)
 check("경계: pack(1) 안의 구조체는 char 가 아닌 멤버도 대응시키고(주소 연산자), 채움이 있을 수 있는 구조체는 쓰지 않음",
-      "EDGE_BIN msg_pBuf;" in srcJ and "memcpy(&pOut->nValue, &msg_pBuf.nValue, sizeof(int));" in srcJ and "memcpy(&pOut->nKind, &msg_pBuf.nKind, sizeof(short));" in srcJ
-      and "EDGE_PAD" not in srcJ)
+      "EDGE_BIN msg_pBuf;" in srcJL and "memcpy(&pOut->nValue, &msg_pBuf.nValue, sizeof(int));" in srcJL and "memcpy(&pOut->nKind, &msg_pBuf.nKind, sizeof(short));" in srcJL
+      and "EDGE_PAD" not in srcJL and "EDGE_PAD" not in srcJ)
 check("경계: 한 문장에 여럿 선언한 배열, 0 으로 초기화한 선언, sizeof(이름)도 묶음으로 바꿈",
       "struct EdgeGroupRec" in srcJ and "} stRec[8] = {0};" in srcJ and "i < (int)(sizeof(stRec) / sizeof(stRec[0]));" in srcJ
       and "(sizeof(stRec[0].szKey) * (8)) + (sizeof(stRec[0].szVal) * (8))" in srcJ and "stRec[i].szVal, stRec[i].nLen" in srcJ)
@@ -973,8 +986,8 @@ check("경계: 일부만 0 으로 지우는 묶음은 레코드마다 그 필드
 check("경계: 배열 전체를 이어진 메모리로 다루는 문장, 매크로가 이름으로 가리키는 배열이 있으면 묶음을 그대로 둠",
       "char szS[2][6];" in srcJ and "memset(szS[0], 'x', sizeof(szS));" in srcJ and "char szM[2][6];" in srcJ
       and "행 하나(szS)에 행보다 긴 길이를 줌" in scanJ and "이름 szM 이(가) 매크로의 본문에 나옴" in scanJ)
-viaJ = out_text(os.path.join(work, "J"), "changed", "Src", "EdgeVia.c")
-check("경계: 구조체의 정의를 다른 헤더를 거쳐 include 해도 로컬 구조체 복사로 바꿈",
+viaJ = out_text(os.path.join(work, "JL"), "changed", "Src", "EdgeVia.c")
+check("경계: 구조체의 정의를 다른 헤더를 거쳐 include 해도 로컬 구조체 복사로 바꿈(method: local_copy)",
       "EDGE_HDR msg_pBuf;" in viaJ and "memcpy(pLen, msg_pBuf.szLen, 8);" in viaJ)
 c_base, c_new = build_c("orig", None, "c99"), build_c("J", os.path.join(work, "J"), "c99")
 if c_base is None:
@@ -1153,7 +1166,7 @@ check("커서: 순서대로 읽히는 곳은 바꿈(대조), switch 의 갈래�
 check("커서: 값을 확신할 수 없는 곳은 바꾸지 않음(이어지는 case, switch 뒤, 참조 인자, 매크로, 주소를 넘긴 변수, try 뒤, 레이블, 쉼표 식, 분기 뒤)",
       all(kept(k) for k in ("H03", "H05", "H06", "H07", "H08", "H09", "H11", "H12", "H13", "H14")))
 check("커서: 바꾸지 않은 곳마다 사유가 남음",
-      all(w in scanK for w in ("switch 의 갈래가 이어짐", "switch 뒤", "함수 Advance 에 넘긴 뒤", "함수 STEP 에 넘긴 뒤", "주소를 다른 곳에 넘긴 뒤",
+      all(w in scanK for w in ("switch 의 갈래가 이어짐", "switch 뒤", "함수 Advance 에 넘긴 뒤", "필드의 경계와 다름(위치 5, 길이 5", "주소를 다른 곳에 넘긴 뒤",
                                "레이블 뒤", "읽지 못한 꼴의 대입", "분기에 따라 값이 다름")) and "필드의 경계와 다름(위치 0, 길이 6" in scanK
       and ("try 블록 뒤" in scanK or "읽지 않은 블록 안에서 바뀜" in scanK))
 if shutil.which("g++"):

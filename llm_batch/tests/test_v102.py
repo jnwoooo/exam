@@ -149,19 +149,19 @@ check("추적 파일: 요청 원문, 답 원문, 요청문 1건 -> 의도 4개",
       and "**해석된 의도 4개**(요청문 1건 -> 의도 4개)" in trace and "- 상태: 최종" in trace and "- 1차 답: 호출," in trace and "쓸 수 있음" in trace)
 check("추적 파일: 해석하면서 바꾼 것", "  - 해석하면서 바꾼 것: 4번째 의도: 종류 'refactor'" in trace)
 sec1 = trace.split("### ASK-1-1 [modify]", 1)[1].split("### ASK-1-2", 1)[0] if "### ASK-1-1 [modify]" in trace else ""
-check("추적 파일: 수정 의도의 집계(대상 3: 호출 2곳과 선언 1곳, 모두 sLLM 에 보냄, 호출 2곳을 고치고 선언은 고칠 필요 없다고 봄)와 작업 목록",
-      "- 집계: 대상 3 / 규칙 수정 0 / sLLM 수정 요청 3(보낸 것 3, 작업 2, 호출 2) / sLLM 수정 2 / 미수정 0 / sLLM 이 고칠 필요가 없다고 본 곳 1" in sec1
-      and "수정 요청(sLLM 작업)" in sec1 and "| Src/Ui.cpp |" in sec1 and "| Src/Log.h |" in sec1)
+check("추적 파일: 수정 의도의 집계(0.12.2 부터 call 요청은 선언 줄을 대상에서 뺌: 대상 2 = 호출 2곳, 모두 고침)와 작업 목록",
+      "- 집계: 대상 2 / 규칙 수정 0 / sLLM 수정 요청 2(보낸 것 2, 작업 1, 호출 1) / sLLM 수정 2 / 미수정 0" in sec1
+      and "수정 요청(sLLM 작업)" in sec1 and "| Src/Ui.cpp |" in sec1 and "| Src/Log.h |" not in sec1)
 sec2 = trace.split("### ASK-1-2 [array_to_struct]", 1)[1].split("### ASK-1-3", 1)[0] if "### ASK-1-2 [array_to_struct]" in trace else ""
 check("추적 파일: 대상을 찾지 못한 의도는 그 건수와 비고(이름, 사유)가 남음", "대상을 찾지 못한 이름·요청" in sec2 and "| 대상 없음 |" in sec2)
 check("추적 파일: 조건 의도는 처리 경로가 남음", "### ASK-1-3 [constraint]" in trace and "모든 수정 요청에 조건으로 붙임" in trace)
 plan = json.loads(r["plan"]) if r["plan"] else {}
 att = (((plan.get("asks") or [{}])[0].get("analysis") or {}).get("attempts") or [{}])[0]
 check("ask_plan.json 의 analysis 에 답 원문과 호출 정보가 있음", att.get("raw") == RAW_GOOD and att.get("usable") is True and att.get("source") == "호출")
-check("보고서: 요청문 처리 추적 표와 미수정 비고", "### 요청문 처리 추적" in report and "| ASK-1 | ASK-1-1 | modify | WriteLog | 3 | 0 | 3(2/2) | 2 | 0 |" in report and "out/ask_trace.md" in report)
+check("보고서: 요청문 처리 추적 표와 미수정 비고", "### 요청문 처리 추적" in report and "| ASK-1 | ASK-1-1 | modify | WriteLog | 2 | 0 | 2(1/1) | 2 | 0 |" in report and "out/ask_trace.md" in report)
 check("보고서: 처리 단계별 집계 표", "### 처리 단계별 집계(--compat-llm)" in report and "| 1단계 기계적 변경(규칙) |" in report and "| 3단계 sLLM 수정 |" in report
       and "지금 단계는 --compat-llm 3 이다" in report)
-check("로그: 의도별 집계 줄", "요청 ASK-1-1 [modify] 집계: 대상 3 / 규칙 수정 0 / sLLM 수정 요청 3(보낸 것 3, 작업 2, 호출 2) / sLLM 수정 2 / 미수정 0" in log
+check("로그: 의도별 집계 줄", "요청 ASK-1-1 [modify] 집계: 대상 2 / 규칙 수정 0 / sLLM 수정 요청 2(보낸 것 2, 작업 1, 호출 1) / sLLM 수정 2 / 미수정 0" in log
       and "요청 ASK-1-2 [array_to_struct] 집계: 대상 0" in log and "대상을 찾지 못한 이름·요청 1" in log
       and "요청 ASK-1-3 [constraint] 결과: 모든 수정 요청에 조건으로 붙임" in log)
 check("로그: 처리 단계별 집계 줄(1단계 itoa, 2단계 strcpy, 3단계 gets 가 sLLM 으로 고쳐짐)",

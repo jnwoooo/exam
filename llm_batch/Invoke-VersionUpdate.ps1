@@ -61,6 +61,12 @@ param(
     [string[]]$Exclude,
     [string]$Backups,
     [string]$AskMatch,
+    [ValidateSet('false', 'true')]
+    [string]$ForceFix,
+    [ValidateSet('report', 'limit', 'propagate')]
+    [string]$Impact,
+    [ValidateSet('false', 'true')]
+    [string]$PostCheck,
     [string]$LlmEndpoint,
     [int]$MaxParallel = 0,
     [int]$CompileParallel = -1,
@@ -109,6 +115,9 @@ foreach ($p in $Only)    { if ($p) { $a += @("--only", $p) } }
 foreach ($p in $Exclude) { if ($p) { $a += @("--exclude", $p) } }
 if ($Backups)     { $a += @("--backups", $Backups) }
 if ($AskMatch)    { $a += @("--ask-match", $AskMatch) }
+if ($ForceFix)    { $a += @("--force-fix", $ForceFix) }
+if ($Impact)      { $a += @("--impact", $Impact) }
+if ($PostCheck)   { $a += @("--post-check", $PostCheck) }
 if ($LlmEndpoint) { $a += @("--llm-endpoint", $LlmEndpoint) }
 if ($MaxParallel -gt 0) { $a += @("--max-parallel", "$MaxParallel") }
 if ($CompileParallel -ge 0) { $a += @("--compile-parallel", "$CompileParallel") }

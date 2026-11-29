@@ -276,9 +276,11 @@ src = changed(r, "Src/MesProc.cpp")
 check("요청 연결: 일반 낱말 TC 가 지역 글자 버퍼의 이름과 같아도 구조 분석으로 넘어감(계획에 -buf, -rec 요청이 생기고 글자 버퍼는 참고로만 적힘)",
       "ASK-1-1-buf" in r["plan"] and "ASK-1-1-rec" in r["plan"] and "글자 버퍼로 보임" in r["plan"] and "char TC[6];" in src and "TC_T" not in src
       and not any(x["title"] == "요청의 대상을 찾지 못함" for x in r["manual"]))
-check("멤버 구조체의 sizeof: 클래스 멤버 m_stInsp 의 타입을 클래스 정의에서 찾아 위치와 길이를 확정하고 로컬 구조체 복사로 바꿈",
-      "MES_INSP msg_pBuf;" in src and "memcpy(&msg_pBuf, pBuf, sizeof(msg_pBuf));" in src
-      and "memcpy(m_stInsp.szLot, msg_pBuf.szLot, sizeof(m_stInsp.szLot));" in src and "memcpy(m_stInsp.szResult, msg_pBuf.szResult, sizeof(m_stInsp.szResult));" in src)
+check("멤버 구조체의 sizeof: 클래스 멤버 m_stInsp 의 타입을 클래스 정의에서 찾아 위치와 길이를 확정하고 MES_INSP 에 대응시킴. "
+      "위치가 커서(nPos)라 기본(0.11.0, 숫자 위치만 바꿈)에서는 고치지 않고 사유를 남김",
+      "| 6 | 읽기 | 0 | 12 | memcpy / offset | `m_stInsp.szLot` | 확정 | 위치가 커서 변수(nPos)" in r["scan"]
+      and "| 10 | 읽기 | 22 | 2 | memcpy / offset | `m_stInsp.szResult` | 확정 | 위치가 커서 변수(nPos)" in r["scan"]
+      and "memcpy(m_stInsp.szLot, pBuf + nPos, sizeof(m_stInsp.szLot));" in src and "msg_pBuf" not in src)
 check("_s 함수: memcpy_s 로 쓰는 위치 접근을 읽어 기존 겹쳐 보기 포인터의 필드로 바꿈",
       "memcpy_s(pBody->szLot, 10, Data, 10);" in src and "memcpy_s(pBody->szQty, 6, Data, 6);" in src)
 check("값으로 채우는 묶음(일부만 채움): 공백으로 채우는 문장 3개를 레코드마다 도는 반복문 하나로 바꾸고 묶음을 구조체의 배열로",
@@ -312,7 +314,7 @@ else:
 
 # 요청에 llm: off 를 주면 남은 자리를 보내지 않는다
 req = os.path.join(work, "req.json")
-V.write_bytes(req, json.dumps({"features": [{"id": "REQ-BUF", "type": "buffer_fields", "llm": "off"}]}).encode("utf-8"))
+V.write_bytes(req, json.dumps({"features": [{"id": "REQ-BUF", "type": "buffer_fields", "llm": "off", "method": "local_copy"}]}).encode("utf-8"))
 m = Mock(an(), keep_prompt)
 r_off = run("a2", pkg, m, request=req, compat_llm=1)
 m.close()

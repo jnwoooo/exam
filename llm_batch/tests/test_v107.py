@@ -259,8 +259,9 @@ finally:
     ctx.store.close()
     V._SINK.close()
 m2.close()
-check("3단계의 남은 경고 줄만 든 작업: 답이 모두 걸러지면 다시 묻지 않고(호출 1회) 사유와 함께 남김. limits.soft_retry 를 1 로 주면 다시 물음",
-      m.n_edit == 1 and any("다시 묻지 않음" in (x["note"] or "") and "포인터의 sizeof" in (x["note"] or "") for x in r6["manual"]) and m2.n_edit >= 2)
+mr6 = open(os.path.join(r6["run"], "out", "manual_review.md"), encoding="utf-8").read()
+check("3단계의 남은 경고 줄만 든 작업: 답이 모두 걸러지면 다시 묻지 않고(호출 1회) 사유와 함께 남김(0.11.4 부터 수동 검토가 아니라 '설정으로 해결'). limits.soft_retry 를 1 로 주면 다시 물음",
+      m.n_edit == 1 and not r6["manual"] and "포인터의 sizeof" in mr6 and "## 설정으로 해결되는 줄(수동 검토에서 뺌, 1건)" in mr6 and m2.n_edit >= 2)
 
 bad = [n for n, ok in checks if not ok]
 for n, ok in checks:

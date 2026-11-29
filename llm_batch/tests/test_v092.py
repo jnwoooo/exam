@@ -346,8 +346,9 @@ check("실코드 결함: 3단계는 남은 줄을 sLLM 에 보내지만, 실제 
       "받지 않고 사유와 함께 남김(8곳 가운데 1곳만 규칙으로 바꿈, 7곳은 미수정)",
       m.calls >= 1 and "8곳 가운데 조건에 맞는 1곳을 규칙으로 바꿨다" in report and man_rd.count("| R-T3-CRT-SECURE-REST |") == 7
       and "보안 함수로 바꾼 꼴을 받을 수 없다" in man_rd)
-check("실코드 결함: 결과에서 바뀐 줄은 지역 배열의 strcpy 하나뿐이고, 나머지 줄은 원본과 같음",
-      code == 1 and [i for i, (a, b) in enumerate(zip(RD, got_lines)) if a != b] == [RD.index("    strcpy(path, \"D:\\\\MES\\\\\");")]
+check("실코드 결함: 결과에서 바뀐 줄은 지역 배열의 strcpy 하나뿐이고, 나머지 줄은 원본과 같음"
+      "(0.11.4 부터 남은 7곳은 '설정으로 해결'이라 수동 검토가 0건이고 종료 코드는 0)",
+      code == 0 and "## 설정으로 해결되는 줄(수동 검토에서 뺌, 7건)" in man_rd and [i for i, (a, b) in enumerate(zip(RD, got_lines)) if a != b] == [RD.index("    strcpy(path, \"D:\\\\MES\\\\\");")]
       and "    strcpy_s(path, sizeof(path), \"D:\\\\MES\\\\\");" in got_lines)
 
 # ------------------------------------------------------------------ 7. 옵션별 사용 예

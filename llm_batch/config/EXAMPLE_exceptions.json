@@ -28,5 +28,9 @@
     "ignore": [
       "DECLARE_MY_TABLE"
     ]
-  }
+  },
+  "exports": [
+    "ExportedFunc",
+    "MES_SendData"
+  ]
 }

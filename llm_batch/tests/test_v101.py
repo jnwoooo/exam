@@ -141,7 +141,7 @@ for rel in LIVE + BACKUP + KEPT:
 write(pkg, "PKG.vcxproj", PROJ % "\n".join('    <ClCompile Include="%s" />' % r.replace("/", "\\") for r in LIVE + ["Src/Cfg_old.cpp"] if r.endswith(".cpp")))
 write(pkg, "Backup/PKG/PKG.vcxproj", PROJ % '    <ClCompile Include="Src\\Main.cpp" />')
 req = os.path.join(work, "req.json")
-V.write_bytes(req, json.dumps({"features": [{"id": "REQ-BUF", "type": "buffer_fields"}]}).encode("utf-8"))
+V.write_bytes(req, json.dumps({"features": [{"id": "REQ-BUF", "type": "buffer_fields", "method": "local_copy"}]}).encode("utf-8"))
 BASE = ["--from-vs", "2010", "--to-vs", "2022", "--no-compile", "--no-llm", "--request", req]
 
 # ---------------------------------------------------------------- 3. 기본값(skip)
