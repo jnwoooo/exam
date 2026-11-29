@@ -142,7 +142,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.12.3"
+VERSION = "0.13.1"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -196,6 +196,61 @@ class _Sink:
 
 _SINK = _Sink()
 
+CASE_HELP = (
+    "# 실제 시험 뒤 확인할 사례 (vupdate %s)",
+    "# 줄 꼴: 시각 [번호][모듈][함수명] 내용. 번호로 찾는다. 예) findstr /L /C:\"[36]\" review_cases.log",
+    "# 같은 줄이 run.log 에도 있다(앞뒤 흐름을 볼 때). 이 파일이 없으면 확인할 사례가 없었다는 뜻이다(이어서 실행하면 뒤에 덧붙는다).",
+    "#",
+    "# [36] 커서를 바꾸는 '인자 있는 매크로'를 펼쳐 커서 값을 셈(예: STEP(nPos, 5) 를 nPos += 5 로).",
+    "#      S5 줄: 파일:줄, 함수, 매크로 호출, 펼친 글. S8 줄: 그 파일의 배치 검사 결과(통과/불합격/미수행).",
+    "#      확인할 것: 매크로 정의와 펼친 글이 같은 뜻인지, 그 커서로 만든 offsetof 치환(out/diff)이 맞는지.",
+    "#      미수행(컴파일러 없음)은 아무도 확인하지 않은 값이다. 결정할 것: 컴파일러가 없을 때도 펼칠지(지금) / 있을 때만 펼칠지.",
+    "# [39] 겹지정 판단에서 인자가 멤버·전역 변수라 종류를 정하지 않고 '확인 필요'로 받음(지역 변수·함수 인자만 본다).",
+    "#      줄: 파일:줄, 바뀐 호출, 그 변수의 선언(찾은 경우), 멤버·전역까지 봤다면 내렸을 판단.",
+    "#      결정할 것: 멤버·전역 변수의 선언도 볼지(보면 그 판단대로 받거나 수동 검토로 돌린다).",
+    "#")
+
+
+class _CaseSink:
+    """(0.13.0) 실제 시험 뒤 사람이 확인할 사례만 모으는 파일(logs/review_cases.log). 콘솔에는 내지 않는다."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.fh, self.path, self.early, self.count = None, None, [], {}
+
+    def open(self, path):
+        """파일은 첫 사례가 생길 때 만든다(사례가 없으면 파일도 없다)"""
+        self.close()
+        with self.lock:
+            self.path, self.count = path, {}
+            early, self.early = self.early, []
+        for num, line in early:
+            self.write(num, line)
+
+    def close(self):
+        with self.lock:
+            if self.fh:
+                self.fh.close()
+            self.fh, self.path = None, None
+
+    def write(self, num, line):
+        with self.lock:
+            self.count[num] = self.count.get(num, 0) + 1
+            if self.fh is None and self.path:
+                os.makedirs(os.path.dirname(self.path), exist_ok=True)
+                new = not os.path.exists(self.path) or os.path.getsize(self.path) == 0
+                self.fh = open(self.path, "a", encoding="utf-8")
+                if new:                                        # 처음 만들 때만 안내를 붙인다(이어서 실행하면 뒤에 덧붙는다)
+                    self.fh.write("\n".join(CASE_HELP) % VERSION + "\n")
+            if self.fh:
+                self.fh.write(line + "\n")
+                self.fh.flush()
+            else:
+                self.early.append((num, line))
+
+
+_CASES = _CaseSink()
+
 
 class Log:
     """구획별 로거. 접두어 [모듈][함수명]의 함수명은 호출한 함수 이름을 자동으로 넣는다."""
@@ -222,6 +277,13 @@ class Log:
 
     def exception(self, msg):
         self._emit("ERROR", msg + "\n" + traceback.format_exc().rstrip())
+
+    def case(self, num, msg):
+        """(0.13.0) 실제 시험 뒤 확인할 사례: logs/review_cases.log 에 '[번호][모듈][함수명]' 꼴로 따로 남긴다. run.log 에도 같은 글을 DEBUG 로 둔다"""
+        func = sys._getframe(1).f_code.co_name
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        _CASES.write(num, "%s [%s][%s][%s] %s" % (ts, num, self.module, func, msg))
+        _SINK.write("DEBUG", "%s DEBUG [%s][%s] [%s] %s" % (ts, self.module, func, num, msg))
 
 
 LOG = Log("M01.공통")
@@ -1415,10 +1477,19 @@ def decl_regex(name):
                       % ("|".join(sorted(_NOT_DECL_WORDS)), re.escape(name)), re.S)
 
 
+def _decl_before(text, name):
+    """(0.13.0, 37) 선언 글에서 name 이 선언자로 나온 자리 앞의 글. name 은 대소문자까지 같은 한 낱말로만 찾는다
+    (요청문의 --ask-match 1단계와 같은 기준. 선언 찾기는 늘 이 기준이다). char *pn, n 에서 n 은 pn 안의 n 이 아니다.
+    선언자 꼴(이름 뒤에 [ ] = , ; { ( ) 또는 끝)을 먼저 찾고, 없으면 그 낱말이 처음 나온 자리. 낱말이 없으면 글 전체"""
+    w = r"(?<![\w$])%s(?![\w$])" % re.escape(name)
+    m = re.search(w + r"(?=\s*(?:\[[^\]]*\]\s*)*(?:=|,|;|\{|\(|\)|$))", text) or re.search(w, text)
+    return text[:m.start()] if m else text
+
+
 def _decl_info(kind, stmt, name, arr, pos, head=""):
     """선언 문장에서 배열·포인터 여부를 읽어 결과 dict 를 만든다."""
     text = " ".join(stmt.split())
-    before = text.split(name)[0] if name in text else text
+    before = _decl_before(text, name)                          # (0.13.0, 37) 정확히 같은 한 낱말
     # 포인터 여부: 이름 바로 앞 선언자에 * 가 붙었는가(char *a, b[10] 에서 b 는 포인터가 아니다)
     last = before.rsplit(",", 1)[-1]
     return {"kind": kind, "text": text[:200], "pos": pos, "is_array": bool(arr), "is_pointer": "*" in last and not arr,
@@ -4609,6 +4680,32 @@ def _project_of(ctx):
     return m
 
 
+def _projects_all(ctx):
+    """(0.13.1, 45) 패키지의 파일 -> 그 파일을 실은 프로젝트 파일 모두(실은 순서). _project_of 는 그 가운데 첫 프로젝트다.
+    한 소스를 두 프로젝트가 함께 실으면(..\\Shared\\Log.cpp) 두 프로젝트에 모두 들어간다."""
+    m = getattr(ctx, "_proj_all", None)
+    if m is None:
+        m = ctx._proj_all = {}
+        files = _inc_table(ctx)["files"]
+        try:
+            projects = ctx.store.get_meta("projects", {}) or {}
+        except Exception:
+            projects = {}
+        for pf, proj in projects.items():
+            for f in proj.get("files") or []:
+                d = posixpath.dirname(norm_rel(pf))
+                while True:
+                    key = posixpath.normpath(posixpath.join(d, norm_rel(f))).lower()
+                    if key in files:
+                        if pf not in m.setdefault(key, []):
+                            m[key].append(pf)
+                        break
+                    if not d:
+                        break
+                    d = posixpath.dirname(d)
+    return m
+
+
 def _inc_dirs(ctx, rel):
     """rel 을 싣고 있는 프로젝트 파일의 추가 include 폴더(AdditionalIncludeDirectories)를 패키지 기준 경로의 목록으로 돌려준다.
     어느 프로젝트에도 실려 있지 않으면 빈 목록이다. 매크로($(..))가 든 경로, 절대 경로, 패키지 밖의 경로는 뺀다."""
@@ -5089,6 +5186,23 @@ _SX_SAFE_CALLS = frozenset(_SX_CALLS) | _SX_READERS | frozenset(
 _SX_ANYCALL_RX = re.compile(r"(?<!\w)([A-Za-z_]\w*)\s*\(")
 
 
+def _case36(fn, pos, call, body):
+    """(0.13.0, 36) 인자 있는 매크로를 펼쳐 커서 값을 센 자리를 확인 사례로 남긴다. S8 이 그 파일의 배치 검사 결과를 덧붙이도록 meta 에도 적는다"""
+    rel, line = fn.d.rel, fn.d.line_of(pos)
+    seen = fn.ctx.__dict__.setdefault("_case36_seen", set())
+    if (rel, line, call) in seen:
+        return
+    seen.add((rel, line, call))
+    LOG5.case(36, "%s:%d 함수 %s: 매크로 호출 '%s' 를 '%s' 로 펼쳐 커서 값을 셈. 매크로 정의와 같은 뜻인지, 이 커서로 만든 offsetof 치환이 맞는지 확인"
+              % (rel, line, fn.blk.get("name") or "?", call[:120], body[:120]))
+    try:
+        cur = fn.ctx.store.get_meta("case36", {}) or {}
+        cur.setdefault(rel, []).append("%d줄 %s" % (line, call[:60]))
+        fn.ctx.store.set_meta("case36", cur)
+    except Exception as ex:                                    # 사례 기록은 보조다. 실패해도 분석은 계속한다
+        LOG5.debug("확인 사례를 적지 못함(%s)" % ex)
+
+
 class _SxFn:
     """함수 하나를 문장 순서대로 따라가며 전문 버퍼의 접근과 겹쳐 보기 포인터를 모은다.
     커서 값: None(모름) 또는 (기준, 정수). 기준 "" 은 버퍼의 처음, "L줄" 은 그 줄에서 시작하는 반복 한 바퀴의 처음이다.
@@ -5097,6 +5211,7 @@ class _SxFn:
     def __init__(self, ctx, d, blk, sx):
         self.ctx, self.d, self.blk, self.sx = ctx, d, blk, sx
         self.macro_hit, self.cur_consts, self.macro_exp = {}, {}, set()                # (0.11.1) 매크로가 바꾼 변수, 커서에 더한 상수식(배치 검사에 쓴다)
+        self.log_cases = False                                 # (0.13.0) S5 의 첫 분석만 확인 사례([36])를 남긴다(수정 뒤 다시 읽는 분석은 남기지 않는다)
         self.s, self.consts = d.struct, _sx_consts(ctx)
         self.rows, self.why, self.overlays, self.stride, self.bufs = [], {}, [], {}, {}
         self.ints, self.assigned, self._decls, self.dead = set(), {}, {}, set()
@@ -5119,7 +5234,7 @@ class _SxFn:
         info, out = find_decl(self.s, self.blk["close"] - 1, name), None
         if info and info["kind"] in ("local", "param"):
             out = {"kind": info["kind"], "type": info["text"], "ptr": int(info["is_pointer"]), "dims": [],
-                   "const": "const" in info["text"].split(name)[0].split()}
+                   "const": "const" in _decl_before(info["text"], name).split()}   # (0.13.0, 37)
             p = _sx_parse_decl(info["text"])
             for x in (p["decls"] if p else []):
                 if x["name"] == name:
@@ -5386,8 +5501,10 @@ class _SxFn:
             if cl < 0 or cl > b:
                 continue
             risky = name not in _SX_SAFE_CALLS and (not self.is_c or name in self.sx["macros"])
-            if risky and self.macro_simple(name, True, [s[x:y].strip() for x, y in _sx_split(s, op + 1, cl)]):
-                risky = False                                  # (0.12.3, D-15) 펼치면 '변수 += 상수' 꼴인 매크로: 아래 커서 갱신이 펼쳐서 센다
+            whole = not t[:m.start(1)].strip() and s[cl + 1:b].strip() in ("", ";")
+            if risky and whole and self.macro_simple(name, True, [s[x:y].strip() for x, y in _sx_split(s, op + 1, cl)]):
+                risky = False                                  # (0.12.3, D-15) 문장 전체가 펼치면 '변수 += 상수' 꼴인 매크로: 아래 커서 갱신이 펼쳐서 센다
+                                                               # (0.13.0) 문장의 일부(x = STEP(n, 5) 등)면 아래에서 펼치지 않으므로 지금처럼 값 모름
             for x, y in _sx_split(s, op + 1, cl):
                 bare = s[x:y].strip()
                 if risky and bare in self.ints and bare in env:    # 변수를 그대로 넘긴다: 참조 인자나 매크로가 값을 바꿀 수 있다
@@ -5444,10 +5561,14 @@ class _SxFn:
         u = " ".join(t.split())
         xm = re.fullmatch(r"([A-Za-z_]\w*)\s*(\(\s*\))?\s*;?", u)
         xa = None if xm else re.fullmatch(r"([A-Za-z_]\w*)\s*\((.*)\)\s*;?", u)
+        if xa and _match_fwd(u, xa.start(2) - 1, "(", ")", 20000) != xa.end(2):
+            xa = None                                          # (0.13.0) F(a) + G(b) 처럼 첫 괄호가 끝까지 가지 않으면 매크로 하나가 아니다
         if xa:                                                 # (0.12.3, D-15) 인자 있는 매크로 하나: 인자를 넣어 펼친 본문이 정해진 꼴이면
             inner = xa.group(2)
             body = self.macro_simple(xa.group(1), True, [inner[x:y].strip() for x, y in _sx_split(inner, 0, len(inner))])
             if body:
+                if self.log_cases:
+                    _case36(self, a, u, body)
                 u = t = body
                 self.macro_exp.add(xa.group(1))
         if xm:                                                 # (0.11.4) 문장이 인자 없는 매크로 하나다: 본문이 커서를 상수만큼 바꾸는 꼴이면 펼친다
@@ -6229,6 +6350,7 @@ def _sx_scan(ctx, files):
             try:
                 if _SX_CALL_RX.search(body) or re.search(r"\*\s*\)|_cast\s*<", body):
                     fn = _SxFn(ctx, d, blk, _sx_view(ctx, sx, rel))
+                    fn.log_cases = True                        # (0.13.0) 첫 분석만 확인 사례를 남긴다
                     if fn.run(blocks) or fn.overlays:
                         res["fns"].append({"rel": rel, "func": blk["name"], "line": d.line_of(blk["head"]), "fn": fn})
                 if body.count("][") or body.count("[") >= 4:
@@ -9978,7 +10100,7 @@ def lookup_decl(ctx, rel, struct, pos, name, big=()):
             if m:
                 txt = " ".join(m.group(0).split())
                 return {"kind": "member", "text": "%s (클래스 %s 의 멤버)" % (txt[:180], cm.group(1)), "is_array": bool(m.group(1)),
-                        "is_pointer": "*" in txt.split(name)[0] and not m.group(1), "certain": True}
+                        "is_pointer": "*" in _decl_before(txt, name).rsplit(",", 1)[-1] and not m.group(1), "certain": True}   # (0.13.0, 37)
     cands = _global_index(ctx).get(name) or []
     same = [c for c in cands if c[0] == rel]
     pick = same[0] if same else (cands[0] if len(cands) == 1 else None)
@@ -10624,6 +10746,21 @@ def _decl_name(region, kind):
     return m.group(1) if m else ""
 
 
+def _diff_span(text, start, end, after):
+    """(0.13.1, 43) 수정(text[start:end] -> after)에서 실제로 다른 글의 범위(text 기준). 앞뒤의 같은 글을 떼어 낸다.
+    글을 넣기만 했으면 넣은 자리 하나(ds == de)다."""
+    src, aft = text[start:end], after or ""
+    n = min(len(src), len(aft))
+    p = 0
+    while p < n and src[p] == aft[p]:
+        p += 1
+    q = 0
+    while q < n - p and src[len(src) - 1 - q] == aft[len(aft) - 1 - q]:
+        q += 1
+    ds = start + p
+    return ds, max(ds, end - q)
+
+
 def _iface_change(text, struct, blocks, start, end, after):
     """수정 하나(text[start:end] -> after)가 인터페이스(다른 곳에서 이름으로 쓰는 선언)를 바꾸는지 본다.
     돌려주는 값: None(바뀌지 않음, 함수 본문 안) 또는 {"kind", "name", "before", "after", "a", "b"}. a, b 는 text 에서 선언의 범위다."""
@@ -10646,6 +10783,10 @@ def _iface_change(text, struct, blocks, start, end, after):
         fi = block_at(blocks, start, kinds=("func",))
         if fi >= 0 and end <= blocks[fi]["close"]:
             return None                                       # 함수 본문 안: 정의의 안쪽이라 인터페이스가 아니다
+        ds, de = _diff_span(text, start, end, after)
+        for blk in blocks:                                    # (0.13.1, 43) 수정 블록이 한 줄 함수의 머리까지 덮어도, 실제로 다른 글이 본문 안에만 있으면 본문 수정이다
+            if blk["kind"] == "func" and blk["open"] < ds and de <= blk["close"]:
+                return None
         for blk in blocks:                                    # 함수 머리(정의)
             if blk["kind"] == "func" and blk["head"] <= start <= blk["open"]:
                 kind, a, b = "func", blk["head"], max(blk["open"], end)
@@ -10823,16 +10964,16 @@ def _file_projects(ctx, rel):
         c = ctx._fproj = {}
     if rel in c:
         return c[rel]
-    po, out = _project_of(ctx), None
+    pa, out = _projects_all(ctx), None                        # (0.13.1, 45) 소스를 실은 프로젝트 모두
     if rel.lower().endswith(_HEADER_EXT):
         srcs = _includers(ctx).get(rel) or set()
         if srcs:
-            ps = [po.get(norm_rel(x).lower()) for x in srcs]
-            out = None if any(p is None for p in ps) else frozenset(ps)
-        elif po.get(norm_rel(rel).lower()):
-            out = frozenset([po[norm_rel(rel).lower()]])
-    elif po.get(norm_rel(rel).lower()):
-        out = frozenset([po[norm_rel(rel).lower()]])
+            ps = [pa.get(norm_rel(x).lower()) for x in srcs]
+            out = None if any(not p for p in ps) else frozenset(p for x in ps for p in x)
+        elif pa.get(norm_rel(rel).lower()):
+            out = frozenset(pa[norm_rel(rel).lower()])
+    elif pa.get(norm_rel(rel).lower()):
+        out = frozenset(pa[norm_rel(rel).lower()])
     c[rel] = out
     return out
 
@@ -13440,15 +13581,20 @@ def _overload_check(ctx, t, e):
     why, items = "", []
     line = bisect.bisect_right(t["ls1"], e["start"])
     reach = _inc_reach(ctx, t["path"])
-    struct1 = ((t.get("plan") or {}).get("aux") or {}).get("struct1")
+    plan = t.get("plan") or {}
+    big = plan.get("big") or ()                                # (0.13.0, 40) 큰 초기화 표는 건너뛰고 찾는다
+    s1 = [(plan.get("aux") or {}).get("struct1")]
     vk = {}
 
+    def struct1():                                             # (0.13.0, 38) 참고 재료가 없는 작업(전파 작업 등)은 그 작업의 본문으로 만든다
+        if s1[0] is None and t.get("text1"):
+            s1[0] = mask_preprocessor(mask_code(t["text1"])[0])
+        return s1[0]
+
     def typeof(nm):                                            # (0.12.3, C-12) 이 수정 자리에서 보이는 지역 변수·인자의 종류(못 찾으면 None)
-        if struct1 is None:
-            return None
         if nm not in vk:
             try:
-                vk[nm] = _var_kind(find_decl(struct1, e["start"], nm))
+                vk[nm] = _var_kind(find_decl(struct1(), e["start"], nm, big)) if struct1() is not None else None
             except Exception:
                 vk[nm] = None
         return vk[nm]
@@ -13493,7 +13639,40 @@ def _overload_check(ctx, t, e):
                 items.append({"path": t["path"], "line": line, "name": name, "before": tb, "after": ta,
                               "was": "; ".join(s[2] for s in mb), "now": "; ".join(s[2] for s in ma),
                               "action": "받음(인자 수가 같은 겹지정. 타입으로 묶이는 선언이 바뀌었는지 확인 필요)"})
+                _case39(ctx, t, e, line, tb, ta, nb, sigs, typeof, struct1, big)
     return why, items
+
+
+def _case39(ctx, t, e, line, tb, ta, n, sigs, typeof, struct1, big):
+    """(0.13.0, 39) 겹지정 '확인 필요'의 인자가 멤버·전역 변수라 종류를 정하지 않은 자리를 확인 사례로 남긴다.
+    멤버·전역의 선언까지 봤다면 내렸을 판단도 적는다(결정을 돕는 자료일 뿐 동작은 바꾸지 않는다)."""
+    seen = ctx.__dict__.setdefault("_case39_seen", set())
+    if (t["path"], line, ta) in seen or struct1() is None:
+        return
+    found = {}
+    for a in _call_args(tb) + _call_args(ta):
+        a0 = " ".join((a or "").split())
+        if not re.fullmatch(r"[A-Za-z_]\w*", a0) or a0 in found or typeof(a0):
+            continue
+        try:
+            info = lookup_decl(ctx, t["path"], struct1(), e["start"], a0, big)
+        except Exception:
+            info = None
+        if info and info.get("kind") in ("member", "global"):
+            found[a0] = (info, _var_kind(dict(info, kind="local")))
+    if not found:
+        return
+    seen.add((t["path"], line, ta))
+    ext = lambda nm: (found[nm][1] if nm in found else None) or typeof(nm)
+    wb, wa = _kind_bind(tb, n, sigs, typeof=ext), _kind_bind(ta, n, sigs, typeof=ext)
+    if len(wb) == 1 and len(wa) == 1:
+        guess = "같은 선언(%s)에 묶임 -> 그대로 받음" % wa[0][2] if wb[0][5] == wa[0][5] else \
+            "다른 선언에 묶임(%s -> %s) -> 수동 검토로 돌림" % (wb[0][2], wa[0][2])
+    else:
+        guess = "그래도 가리지 못함 -> 지금처럼 확인 필요"
+    LOG6.case(39, "%s:%d 호출 '%s' -> '%s': 인자 %s 는 멤버·전역이라 종류를 정하지 않고 '확인 필요'로 받음. 멤버·전역까지 봤다면: %s"
+              % (t["path"], line, tb[:80], ta[:80],
+                 "; ".join("%s=%s[%s]" % (nm, (f[0].get("text") or "")[:80], f[1] or "종류 모름") for nm, f in found.items()), guess))
 
 
 def _overload_note(ctx, items):
@@ -13516,7 +13695,8 @@ def _overload_report_lines(ctx):
         return []
     L = ["", "### 겹지정(오버로드): 묶이는 선언이 바뀔 수 있는 호출", "",
          "sLLM 이 고친 호출의 인자 수가 바뀌어 다른 선언에 묶이면 받지 않고 수동 검토로 둔다(컴파일은 되지만 다른 함수를 부른다). "
-         "인자 수가 같은 겹지정은 타입 정보가 없어 가리지 못해 확인 필요로만 적는다. 자유 함수(클래스 밖)만 본다.", "",
+         "인자 수가 같은 겹지정은 리터럴의 종류와 지역 변수·함수 인자의 선언으로 가르고, 그래도 가리지 못하면(멤버·전역 변수, 식) 확인 필요로만 적는다. "
+         "자유 함수(클래스 밖)만 본다.", "",
          "| 파일:줄 | 함수 | 전 | 후 | 원래 맞는 선언 | 바뀐 뒤 맞는 선언 | 처리 |", "|---|---|---|---|---|---|---|"]
     for x in items[:200]:
         L.append("| %s:%d | %s | `%s` | `%s` | %s | %s | %s |" % (x["path"], x["line"], x["name"], x["before"].replace("|", "\\|"),
@@ -14041,7 +14221,7 @@ def verify_static(ctx, d, text):
 
 
 def _compile_flags(ctx, rel):
-    """rel 이 속한(또는 가장 가까운) 프로젝트의 구성에서 cl 옵션을 만든다."""
+    """rel 이 속한(또는 가장 가까운) 프로젝트의 구성에서 cl 옵션을 만든다. 여러 프로젝트가 실으면 첫 프로젝트(나머지는 _compile_plan 의 alts)."""
     projects = ctx.store.get_meta("projects", {})
     best, best_dir = None, ""
     own = _project_of(ctx).get(norm_rel(rel).lower())          # (0.10.8) 이 파일을 실은 프로젝트(항목 경로를 패키지의 파일에 맞춰 찾은 것)
@@ -14068,16 +14248,37 @@ def compile_workers(ctx):
 
 
 def _compile_plan(ctx, rel):
-    """rel 의 컴파일 검사에 쓸 값을 모은다. 저장소를 읽으므로 주 스레드에서 부른다."""
+    """rel 의 컴파일 검사에 쓸 값을 모은다. 저장소를 읽으므로 주 스레드에서 부른다.
+    (0.13.1, 45) 소스를 다른 프로젝트도 실으면 그 프로젝트들의 설정(alts)도 담는다. 검사는 프로젝트마다 한다(include 경로와 정의가 다를 수 있다)."""
     cfg, pdir = _compile_flags(ctx, rel)
-    return {"rel": rel, "cfg": cfg, "pdir": pdir, "arch": "x64" if ctx.env["platform"] == "x64" else "x86"}
+    projects = ctx.store.get_meta("projects", {}) or {}
+    alts = []
+    if not rel.lower().endswith(_HEADER_EXT):
+        for pf in (_projects_all(ctx).get(norm_rel(rel).lower()) or [])[1:]:
+            if pf in projects:
+                alts.append({"cfg": pick_config(projects[pf]), "pdir": os.path.dirname(pf), "proj": pf})
+    return {"rel": rel, "cfg": cfg, "pdir": pdir, "alts": alts, "arch": "x64" if ctx.env["platform"] == "x64" else "x86"}
 
 
 def _compile_run(ctx, plan):
     """L3: 병합 결과와 스냅샷을 각각 cl /Zs 로 검사해 새로 생긴 오류만 본다.
     돌려주는 값: (True 통과 / False 새 오류 있음 / None 검사하지 못함, 설명)
     저장소를 쓰지 않으므로 병렬 스레드에서 불러도 된다."""
-    rel, cfg, pdir = plan["rel"], plan["cfg"], plan["pdir"]
+    ok, note = _compile_run1(ctx, plan, plan["cfg"], plan["pdir"], plan["rel"], "")
+    for alt in plan.get("alts") or []:                         # (0.13.1, 45) 같은 소스를 실은 다른 프로젝트의 설정으로도 검사한다
+        if ok is not True:
+            break
+        name = posixpath.splitext(posixpath.basename(norm_rel(alt["proj"])))[0]
+        ok2, note2 = _compile_run1(ctx, plan, alt["cfg"], alt["pdir"], (plan["rel"], alt["pdir"]), "@" + name)
+        if ok2 is not True:
+            return ok2, "%s(프로젝트 %s 의 설정으로 검사)" % (note2, alt["proj"])
+        note += "; 프로젝트 %s: %s" % (alt["proj"], note2)
+    return ok, note
+
+
+def _compile_run1(ctx, plan, cfg, pdir, cache_key, tag):
+    """(0.13.1) 프로젝트 하나의 설정(cfg, pdir)으로 원본과 수정본을 컴파일해 새 오류를 본다. 돌려주는 값은 _compile_run 과 같다."""
+    rel = plan["rel"]
     tmo = ctx.cfg["limits"]["compile_timeout_sec"]
 
     def run(base):
@@ -14087,17 +14288,17 @@ def _compile_run(ctx, plan):
         flags = cl_flags_for(ctx.env, cfg, os.path.join(root, *pdir.split("/")) if pdir else root, orig_proj, (orig_src,))
         src = os.path.join(root, *rel.split("/"))
         ran, diags, raw = run_cl_syntax(ctx.tools, src, os.path.dirname(src), flags, tmo, plan["arch"])
-        write_text(ctx.p("logs", "compile", base[-1], rel.replace("/", "__") + ".log"), raw)
+        write_text(ctx.p("logs", "compile", base[-1], rel.replace("/", "__") + tag + ".log"), raw)
         return ran, [x for x in diags if x["kind"] != "warning"]
 
     try:
         cache = plan.get("before_cache")                       # (0.11.0) 원본의 컴파일 결과는 한 번만 구한다(수정 뒤 검사에서 여러 번 부른다)
-        if cache is not None and rel in cache:
-            ran_a, before = cache[rel]
+        if cache is not None and cache_key in cache:
+            ran_a, before = cache[cache_key]
         else:
             ran_a, before = run(("snapshot",))
             if cache is not None:
-                cache[rel] = (ran_a, before)
+                cache[cache_key] = (ran_a, before)
         ran_b, after = run(plan.get("after") or ("work", "merged"))
     except Exception as e:
         return None, "컴파일 검사 중 오류(%s: %s)" % (type(e).__name__, e)
@@ -14118,6 +14319,8 @@ def _compile_run(ctx, plan):
         if old.get(k, 0) > 0:
             old[k] -= 1
         else:
+            if tag:                                            # (0.13.1, 45) 다른 프로젝트의 설정에서만 난 오류: 그 프로젝트를 적는다(sLLM 에 다시 물을 때도 간다)
+                x = dict(x, msg="(프로젝트 %s 의 설정에서) %s" % (tag[1:], x["msg"]))
             new.append("%s(%d줄) %s" % (x["code"], x["line"], x["msg"][:100]))
             plan.setdefault("new_diags", []).append(x)
     if new:
@@ -14361,6 +14564,11 @@ def _s8_file(ctx, rel, s8):
             ok_l, note_l = None, "컴파일러가 없어 배치를 컴파일로 확인하지 못함(구조 분석의 계산만)"
         st.x("INSERT INTO verifications(path,level,result,detail) VALUES(?,?,?,?)",
              (rel, "배치", {True: "통과", False: "불합격", None: "미수행"}[ok_l], note_l))
+        c36 = (st.get_meta("case36", {}) or {}).get(rel)
+        if c36:                                                # (0.13.0, 36) 매크로를 펼쳐 센 커서가 있는 파일: 배치 검사 결과를 사례에 덧붙인다
+            LOG8.case(36, "%s: 매크로를 펼쳐 센 곳 %d곳(%s)의 배치 검사 %s(%s)%s"
+                      % (rel, len(c36), ", ".join(c36)[:200], {True: "통과", False: "불합격", None: "미수행"}[ok_l], note_l,
+                         " -> 컴파일로 확인하지 못함. 사람이 확인해야 한다" if ok_l is None else ""))
         if ok_l is False:
             ids = _layout_drop_ids(ctx, rel)                  # (0.12.3, H-28) 불합격한 구조체의 치환만(가리지 못하면 파일 전체)
             fail = (getattr(ctx, "_layout_fail", None) or {}).get(rel)
@@ -14372,6 +14580,21 @@ def _s8_file(ctx, rel, s8):
             _rebase_post_rule(ctx, rel, old_e0)                # (0.12.2) offsetof(요청사항) 수정이 빠지면 뒤의 sLLM 수정의 위치를 옮긴다
             d, text, _bad = build_merged(ctx, rel)
             write_merged(ctx, rel, d, text)
+            left = st.one("SELECT COUNT(*) FROM edits WHERE path=? AND origin IN ('request','llm') AND status IN (?,?,?) AND note LIKE 'offsetof 치환%'",
+                          (rel,) + _LIVE)
+            if fail and left and layout[rel]:                  # (0.13.0, H-28) 남은 구조체로 한 번 더: 글이 바뀌었으므로 다시 컴파일해 확인한다
+                ok2, note2 = _layout_probe(ctx, rel, text, layout[rel])
+                st.x("INSERT INTO verifications(path,level,result,detail) VALUES(?,?,?,?)",
+                     (rel, "배치", {True: "통과", False: "불합격", None: "미수행"}[ok2], "남은 구조체 다시 검사: " + note2))
+                LOG8.info("%s: 불합격한 구조체를 뺀 뒤 남은 offsetof 치환 %d건의 배치 검사: %s" % (rel, left, {True: "통과", False: "불합격", None: "미수행"}[ok2]))
+                if ok2 is not True:                            # 다시 검사도 통과하지 못하면 예전처럼 그 파일의 치환을 모두 뺀다
+                    ctx._layout_fail[rel] = None
+                    ids2 = _layout_drop_ids(ctx, rel)
+                    old_e0 = [dict(x) for x in live_edits(ctx, rel, "snapshot")]
+                    reject_edits(ctx, [(i, "배치 다시 검사 불합격: " + note2) for i in ids2])
+                    _rebase_post_rule(ctx, rel, old_e0)
+                    d, text, _bad = build_merged(ctx, rel)
+                    write_merged(ctx, rel, d, text)
     narrow, failed_here = 0, False
     while True:
         ok, res = verify_static(ctx, d, text)
@@ -14856,6 +15079,9 @@ def run_pipeline(ctx, plan, resume=False):
                                                            (", 대기 %d건" % n_pending) if n_pending else ""))
     LOGM.info("산출물: %s" % ctx.p("out"))
     LOGM.info("로그: %s" % ctx.p("logs", "run.log"))
+    if _CASES.count:                                           # (0.13.0) 이번 실행에 생긴 확인 사례
+        LOGM.info("실제 시험 뒤 확인할 사례: %s (%s)" % (ctx.p("logs", "review_cases.log"),
+                                                    ", ".join("[%s] %d건" % (k, v) for k, v in sorted(_CASES.count.items()))))
     if n_pending:
         LOGM.warn("sLLM 에 보내지 못한 이슈 %d건이 대기로 남았습니다. 지금의 결과는 받은 응답까지만 반영한 것입니다. "
                   "이어서 실행: --resume \"%s\"" % (n_pending, ctx.run_dir))
@@ -15121,11 +15347,10 @@ def _make_ctx(args, need_env=True):
     ctx.pkg_name = os.path.basename(ctx.package.rstrip("\\/")) or "package"
     if not resume:
         base = os.path.abspath(getattr(args, "out", None) or os.path.join(os.getcwd(), "runs"))
-        ctx.run_dir = os.path.join(base, ctx.pkg_name, time.strftime("%Y%m%d_%H%M%S"))
-        if os.path.exists(ctx.run_dir):
-            ctx.run_dir += "_%d" % os.getpid()
+        ctx.run_dir = _new_run_dir(os.path.join(base, ctx.pkg_name), time.strftime("%Y%m%d_%H%M%S"))
     os.makedirs(ctx.run_dir, exist_ok=True)
     _SINK.open(ctx.p("logs", "run.log"))
+    _CASES.open(ctx.p("logs", "review_cases.log"))           # (0.13.0) 실제 시험 뒤 확인할 사례
     LOGA.info("실행 폴더: %s" % ctx.run_dir)
     LOGA.info("호출자: %s" % ctx.opts["caller"])
 
@@ -15460,6 +15685,20 @@ def _selftest_mock_server(tok_scale=0.0, tok_extra=0, limit_total=0, limit_numbe
     srv.busy_left, srv.n_busy = busy_first, 0
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
+
+
+def _new_run_dir(parent, stamp):
+    """(0.13.1, 44) 새 실행 폴더를 만든다. 이미 있으면(같은 이름의 패키지를 같은 초에 함께 돌림) _2, _3 … 을 붙여 다시 만든다.
+    만드는 일 자체로 확인하므로(있으면 실패) 동시에 돈 두 실행이 한 폴더를 같이 쓰지 않는다."""
+    os.makedirs(parent, exist_ok=True)
+    for k in range(1, 1000):
+        d = os.path.join(parent, stamp if k == 1 else "%s_%d" % (stamp, k))
+        try:
+            os.mkdir(d)
+            return d
+        except FileExistsError:
+            continue
+    raise RuntimeError("실행 폴더를 만들지 못함: %s" % os.path.join(parent, stamp))
 
 
 def _selftest_ns(work, pkg, url, **over):
@@ -16182,6 +16421,7 @@ def main(argv=None):
         LOGA.exception("예상하지 못한 오류")
         return EXIT_FAIL
     finally:
+        _CASES.close()
         _SINK.close()
 
 
