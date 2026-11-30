@@ -472,8 +472,8 @@ r5 = run("c5", make_pkg("C5", (("Src/C.cpp", CC),)), m, compat_llm=3)
 m.close()
 mr = open(os.path.join(r5["run"], "out", "manual_review.md"), encoding="utf-8").read()
 print("C5", [x["note"][:100] for x in r5["manual"]], mr[:600])
-check("C5. 설정으로 경고가 꺼지는 규칙의 줄(포인터 대상 strcpy)은 sLLM 제안을 받지 않았어도 수동 검토가 아니라 '설정으로 해결'",
-      not any(x["line"] == 5 for x in r5["manual"]) and "## 설정으로 해결되는 줄(수동 검토에서 뺌, 1건)" in mr and "_CRT_SECURE_NO_WARNINGS" in mr)
+check("C5. 설정으로 경고가 꺼지는 규칙의 줄(포인터 대상 strcpy): 도구가 증명하지 못한 줄이라 sLLM 제안을 받지 않고 보류(0.14.5. 원래 코드, 경고는 설정으로 끈다)",
+      any(x["line"] == 5 and (x["note"] or "").startswith("보류(안전성 미입증)") for x in r5["manual"]) and "## 보류:" in mr and "_CRT_SECURE_NO_WARNINGS" in mr)
 
 bad = [n for n, ok in checks if not ok]
 for n, ok in checks:

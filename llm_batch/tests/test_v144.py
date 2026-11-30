@@ -534,7 +534,7 @@ check("4 지침이 검사 조건과 같은 말로 바뀜('바꿀 수 있다'인 
 check("4 실제 사례: 19바이트 배열에 다른 곳에서 만든 시각 문자열(길이 미상) -> 모델이 바꿔도 받지 않고 보류, 원래 코드",
       held3("strcpy(g_time, pszTime)", "원본이 문자열 리터럴이 아니라") and "strcpy(g_time, pszTime);" in c3)
 check("5 멤버 배열에 64바이트 버퍼 복사: 모델이 NO_CHANGE 로 답해도 '수정 불필요'가 아니라 도구 판정의 보류로 남음, 원래 코드",
-      held3("strcpy(pRec->szTime, szNow)", "이름 하나가 아니다") and "strcpy(pRec->szTime, szNow);" in c3)
+      held3("strcpy(pRec->szTime, szNow)", "필드다") and "strcpy(pRec->szTime, szNow);" in c3)
 check("4 크기를 아는 char 배열 원본(최대 7자) -> 16바이트 static 배열 변환을 받음(검사와 근거가 같은 판정)",
       "strcpy_s(g_ok, sizeof(g_ok), a);" in c3 and 'sprintf_s(g_ok, sizeof(g_ok), "[%s]", a);' in c3)
 check("4 자동 규칙도 같은 계산: 지역 8바이트 원본 -> 지역 16바이트 목적지(strcpy, %s-%d 숫자 리터럴)는 바꿈",

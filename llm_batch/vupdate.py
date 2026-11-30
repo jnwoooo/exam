@@ -142,7 +142,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.14.4"
+VERSION = "0.14.5"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -453,6 +453,7 @@ DEFAULT_SERVER = {
         "word_suffixes": ["s", "er", "ger", "ing", "ging", "ed", "ged"],   # 요청문: 낱말 뒤에 붙어도 같은 낱말로 보는 꼴(log -> logs, logger, logging)
         "ask_max_candidates": 600,   # 요청문: 낱말로 고른 후보 이름의 최대 수(많이 쓰인 순서로 자른다)
         "ask_check_over": 8,         # 요청문: 낱말로 고른 후보가 이 수를 넘으면 sLLM 에 번호로 추리게 한다. 0 이면 묻지 않고 전부 대상으로 한다
+        "scrt_track": {"global": False, "elem2d": False, "member": False, "pointer": False, "param": False},   # (0.14.5) 보안 함수 보류 조건의 추적. --scrt-track
         "impact_mode": "report",     # (0.11.0) 수정의 영향도: report(받고 목록만) / limit(바깥에 영향을 주는 sLLM 수정을 막음) / propagate(영향받는 곳까지 고침). --impact
         "post_check": False,         # (0.11.0) 빌드로 확인할 수 없는 파일의 수정을 sLLM 이 재검토한다. --post-check
         "force_fix": False,          # (0.11.0) 모델이 요청한 정의를 찾지 못했을 때: False 면 수동 검토로, True 면 그 이름에 기대지 않는 수정만 하라고 다시 묻는다(--force-fix)
@@ -855,7 +856,7 @@ def collect_opts(args, saved=None):
     재처리할 때(saved 가 None 이 아닐 때)는 기준 실행의 값에서 시작하고, 명령줄에 다시 준 값만 덮어쓴다(_make_ctx 가 RETRY_OPTS_OK 밖의 값은 되돌린다).
     처리 범위(only, exclude)와 호출자는 처음 실행의 값을 그대로 쓴다(중간에 바꾸면 앞 단계 결과와 어긋난다)."""
     o = {"no_llm": False, "no_compile": False, "compat_llm": 1, "only": [], "exclude": [], "caller": "",
-         "max_parallel": 0, "compile_parallel": -1, "disable_rules": [], "exceptions": "", "backups": "skip", "ask_match": 0, "force_fix": None, "impact": None, "post_check": None}
+         "max_parallel": 0, "compile_parallel": -1, "disable_rules": [], "exceptions": "", "backups": "skip", "ask_match": 0, "force_fix": None, "impact": None, "post_check": None, "scrt_track": None}
     if saved is not None:
         o.update({k: saved[k] for k in o if k in saved})
     for k in ("no_llm", "no_compile"):
@@ -895,6 +896,9 @@ def collect_opts(args, saved=None):
     v = getattr(args, "impact", None)          # (0.11.0) 수정의 영향도. 주지 않으면 설정(limits.impact_mode)
     if v is not None:
         o["impact"] = str(v)
+    v = getattr(args, "scrt_track", None)      # (0.14.5) 보안 함수 보류 조건의 추적. 주지 않으면 설정(limits.scrt_track)
+    if v is not None:
+        o["scrt_track"] = parse_scrt_track(v)
     v = getattr(args, "post_check", None)      # (0.11.0) 수정 뒤 sLLM 재검토. 주지 않으면 설정(limits.post_check)
     if v is not None:
         o["post_check"] = str(v).lower() == "true"
@@ -1841,7 +1845,7 @@ RULES = [
                  "판정의 조건(받는 쪽 검사도 같다): 목적지가 이 함수의 지역 char 배열이거나 이 파일의 static char 배열이고, 크기를 숫자로 알며, "
                  "memcpy·send 같은 바이트 단위 함수에 쓰이지 않고, 쓸 내용의 최대 길이 + NUL 이 그 배열에 들어간다(원본이 리터럴이거나 크기를 아는 "
                  "char 배열, 형식의 최대 길이를 정할 수 있음). 보안 함수의 이름은 옛 이름 뒤에 _s 만 붙인 것이고(strcpy -> strcpy_s, _itoa -> _itoa_s), "
-                 "크기 인자는 sizeof(목적지) 다. '바꾸지 않는다(HOLD)'인 호출, 근거가 없는 호출(입력의 최대 길이나 값의 범위를 모름)은 바꾸지 않고 "
+                 "크기 인자는 [근거]가 적은 것이다(보통 sizeof(목적지)). '바꾸지 않는다(HOLD)'인 호출, 근거가 없는 호출(입력의 최대 길이나 값의 범위를 모름)은 바꾸지 않고 "
                  "HOLD: 사유 를 쓴다. NO_CHANGE 는 고칠 필요가 없을 때만 쓴다. strncpy·strncat, 반환값을 쓰는 호출, fopen·localtime·strtok·getenv·sscanf "
                  "처럼 문장의 구조가 달라지는 것은 바꾸지 않는다. (바꾸지 않은 줄의 경고는 프로젝트 설정으로 꺼진다)"},
     {"id": "R-T3-WINSOCK-REST", "tier": "T3", "category": "Windows API", "llm": True, "soft": True, "detector": "winsock_rest",
@@ -2703,7 +2707,7 @@ def _lit_max_len(bodies, codec, fmt, args=None, size_of=None):
                         base = max(len(lit), p or 0) + (1 if (v < 0 or "+" in (flags or "") or " " in (flags or "")) and conv in "di" else 0)
                         n += max(int(width) if width else 0, base)
                         continue
-                if conv == "s" and p is None and ln not in ("l", "w", "ll") and size_of and re.fullmatch(r"[A-Za-z_]\w*", arg):
+                if conv == "s" and p is None and ln not in ("l", "w", "ll") and size_of and arg:
                     sz = size_of(arg)                         # (0.14.4) 크기를 아는 char 배열: 그 크기-1 자까지
                     if sz:
                         n += max(int(width) if width else 0, sz - 1)
@@ -2754,7 +2758,7 @@ def _scrt_need(name, arg_texts, codec, size_of=None):
         lits = _c_literals(arg_texts[0]) if arg_texts else None
         if lits is None:
             a0 = (arg_texts[0] if arg_texts else "").strip()
-            sz = size_of(a0) if (size_of and re.fullmatch(r"[A-Za-z_]\w*", a0)) else None
+            sz = size_of(a0) if (size_of and a0) else None
             if sz:
                 return 0, sz - 1, ""
             return 0, None, "복사할 원본이 문자열 리터럴이 아니라 길이를 알 수 없음(원본 %s 는 크기를 아는 char 배열도 아니다)" % (a0[:30] or "?")
@@ -2923,11 +2927,16 @@ def _scrt_site(d, blocks, big, m):
         if rc > 0 and re.search(r"\b%s\b" % re.escape(dest), d.code[rm.end():rc]):
             return "raw", {}
     def local_size(nm):                                       # (0.14.4) 같은 함수의 지역 char 1차원 배열의 바이트
+        if not re.fullmatch(r"[A-Za-z_]\w*", nm or ""):
+            return None
         rr = find_decl(d.struct, m.start(), nm, big)
         if not rr or rr["kind"] != "local" or not rr.get("certain") or not rr.get("is_array"):
             return None
         mm = re.search(r"\b%s\s*((?:\[[^\]]*\])+)" % re.escape(nm), rr["text"])
         if not mm or mm.group(1).count("[") != 1 or not re.match(r"^(?:(?:static|const)\s+)*(?:char|CHAR)\b", rr["text"]):
+            return None
+        fb0 = blocks[fi]
+        if _scrt_raw_hit(d.struct, fb0["open"], fb0["close"], [nm], "src"):   # (0.14.5) 끝에 0 없이 채울 수 있는 원본은 길이를 모른다
             return None
         return _scrt_size(mm.group(1)[1:-1], d)
     mn, mx, why = _scrt_need(name, [d.text[a:b] for a, b in parts[1:]], d.codec, local_size)     # (0.14.3) 최소가 아니라 최대 길이로 판정한다
@@ -3022,6 +3031,8 @@ def _crt_rest_hold(doc, m):
         if key == "small":                                     # 최소 길이도 안 들어간다: 원래 코드의 넘침
             return ("보류(원래 코드가 넘침 의심): %s 이 쓸 내용의 최소 %d바이트와 NUL 이 배열 %d바이트에 들어가지 않는다. 사람이 확인해야 함"
                     % (name, info.get("need", 0), info.get("size", 0)))
+        if key == "maybe" and scrt_track(_DET["ctx"]):          # (0.14.5) 추적을 켰다: 원본을 따라가 볼 수 있으므로 보낸다
+            return ""
         if key == "maybe":                                     # 최대 길이를 증명하지 못함: sLLM 이 바꿔도 받는 쪽 검사가 같은 까닭으로 보류한다
             return ("보류(안전성 미입증): %s: %s. 원래 호출을 그대로 둔다(같은 까닭으로 sLLM 의 변환도 증명할 수 없어 보내지 않음)"
                     % (name, info.get("why") or "쓸 내용의 최대 길이와 NUL 이 배열에 들어간다고 증명하지 못함"))
@@ -3616,19 +3627,33 @@ _ATTR_RE = re.compile(r'\b(\w+)\s*=\s*"([^"]*)"')
 _FILE_RE = re.compile(r'<File\b[^>]*\bRelativePath\s*=\s*"([^"]*)"')
 
 
+def _xml_unent(v):
+    """(0.14.5) XML 속성 값의 문자 참조를 푼다(&quot; &amp; &lt; &gt; &apos; &#10; &#x0D;). VS2008 은 따옴표를 &quot; 로 저장한다"""
+    v = re.sub(r"&#x([0-9A-Fa-f]+);", lambda m: chr(int(m.group(1), 16)), v)
+    v = re.sub(r"&#(\d+);", lambda m: chr(int(m.group(1))), v)
+    return v.replace("&quot;", '"').replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+
+
+def _xml_attrs(text):
+    """속성 글에서 {이름: 문자 참조를 푼 값}"""
+    return {k: _xml_unent(v) for k, v in _ATTR_RE.findall(text)}
+
+
 def parse_vcproj(text):
     """VS2008 .vcproj 에서 구성별 설정과 소스 목록을 뽑는다(정규식 기반)."""
     configs = []
     for m in _CFG_RE.finditer(text):
         block = m.group(1)
         head = block.split(">", 1)[0]
-        attrs = dict(_ATTR_RE.findall(head))
+        attrs = _xml_attrs(head)
         cfg = {"name": attrs.get("Name", ""), "charset": attrs.get("CharacterSet", ""),
-               "use_mfc": attrs.get("UseOfMFC", ""), "includes": [], "defines": [], "runtime": "", "libs": [], "cl": {}}
+               "use_mfc": attrs.get("UseOfMFC", ""), "includes": [], "defines": [], "runtime": "", "libs": [], "cl": {},
+               "sheets": [x.strip() for x in re.split(r"[;,]", attrs.get("InheritedPropertySheets", "")) if x.strip()]}   # (0.14.5) 속성 시트
         for tool in re.findall(r"<Tool\b([^>]*)>", block, re.S):
-            ta = dict(_ATTR_RE.findall(tool))
+            ta = _xml_attrs(tool)
             if ta.get("Name") == "VCCLCompilerTool":
-                cfg["includes"] = [x.strip() for x in re.split(r"[;,]", ta.get("AdditionalIncludeDirectories", "")) if x.strip()]
+                cfg["includes"] = [x.strip().strip('"').strip() for x in re.split(r"[;,]", ta.get("AdditionalIncludeDirectories", ""))
+                                   if x.strip().strip('"').strip()]
                 cfg["defines"] = [x.strip() for x in ta.get("PreprocessorDefinitions", "").split(";") if x.strip()]
                 cfg["runtime"] = ta.get("RuntimeLibrary", "")
                 cfg["cl"] = {k: ta[k] for k in ("WarnAsError", "TreatWChar_tAsBuiltInType", "ForceConformanceInForLoopScope",
@@ -3638,7 +3663,7 @@ def parse_vcproj(text):
             elif ta.get("Name") in ("VCLinkerTool", "VCLibrarianTool"):
                 cfg["libs"] += [x for x in ta.get("AdditionalDependencies", "").split() if x]
         configs.append(cfg)
-    files = [norm_rel(f).lstrip("./") for f in _FILE_RE.findall(text)]
+    files = [norm_rel(_xml_unent(f)).lstrip("./") for f in _FILE_RE.findall(text)]
     return {"configs": configs, "files": files}
 
 
@@ -3671,6 +3696,8 @@ def parse_vcxproj(text):
 
     for m in re.finditer(r"<ProjectConfiguration\s+Include=\"([^\"]+)\"", text):
         cfg_of(m.group(1))
+    sheets = [_xml_unent(x) for x in re.findall(r"<Import\s+Project=\"([^\"]+\.props)\"", text)
+              if not re.search(r"\$\((?:VCTargetsPath|UserRootDir|MSBuildExtensionsPath)", x)]   # (0.14.5) 사용자가 만든 속성 시트만
     if not cfgs:
         cfg_of("")
     for kind, attrs, body in _VCX_GROUP_RE.findall(text):
@@ -3694,7 +3721,7 @@ def parse_vcxproj(text):
                 b = cl.group(1)
                 v = _vcx_tag(b, "AdditionalIncludeDirectories")
                 if v is not None:
-                    c["includes"] = [x.strip() for x in v.split(";") if x.strip() and "%(" not in x]
+                    c["includes"] = [x.strip().strip('"').strip() for x in v.split(";") if x.strip().strip('"').strip() and "%(" not in x]
                 v = _vcx_tag(b, "PreprocessorDefinitions")
                 if v is not None:
                     c["defines"] = [x.strip() for x in v.split(";") if x.strip() and "%(" not in x]
@@ -3719,7 +3746,175 @@ def parse_vcxproj(text):
                 if v:
                     c["libs"] += [x.strip() for x in v.split(";") if x.strip() and "%(" not in x]
     files = [norm_rel(f).lstrip("./") for f in _VCX_ITEM_RE.findall(text)]
+    for c in cfgs.values():
+        c.setdefault("sheets", list(sheets))
     return {"configs": list(cfgs.values()), "files": files}
+
+
+def _decode_text(data):
+    """속성 시트 같은 글 파일의 바이트를 글로(utf-8, utf-16, cp949 순서). 못 읽으면 None"""
+    r = decode_bytes(data) if data else None
+    return r[0] if r else None
+
+
+def _read_any(ctx, rel):
+    """패키지 기준 경로(패키지 밖이면 .. 로 시작)의 파일을 읽는다. 스냅샷에 있으면 스냅샷, 없으면 원본(읽기만). 못 읽으면 None"""
+    for p in ([ctx.snap(rel)] if not rel.startswith("..") else []) + [os.path.normpath(os.path.join(ctx.package, *rel.split("/")))]:
+        try:
+            if os.path.isfile(p):
+                return _decode_text(read_bytes(p))
+        except OSError:
+            pass
+    return None
+
+
+_INC_BUILTIN = {"ProjectDir": "<P>", "InputDir": "<P>", "MSBuildProjectDirectory": "<P>", "SolutionDir": "<S>",
+                "MSBuildThisFileDirectory": "<T>"}
+
+
+def _inc_expand(ctx, raw, pdir, slns, macros, this_dir):
+    """(0.14.5) include 폴더 글 하나를 패키지 기준 폴더(들)로 푼다. 돌려주는 값: (패키지 기준 폴더 목록, 패키지 밖의 절대 폴더 목록, 풀지 못한 까닭)
+    $(ProjectDir) 는 프로젝트 폴더, $(SolutionDir) 는 그 프로젝트를 싣는 .sln 의 폴더(못 찾으면 프로젝트 폴더와 패키지 루트 둘 다),
+    $(MSBuildThisFileDirectory) 는 그 글이 적힌 파일(속성 시트)의 폴더, 사용자 매크로는 속성 시트에서 읽은 값으로 푼다.
+    상대 경로는 프로젝트 폴더 기준이다(속성 시트에 적힌 상대 경로는 속성 시트의 폴더 기준도 함께 본다)."""
+    v = raw.strip().strip('"').strip()
+    for _ in range(6):                                         # 사용자 매크로(값에 다른 매크로가 들 수 있다)
+        nv = re.sub(r"\$\((\w+)\)", lambda m: macros[m.group(1)] if m.group(1) in macros and m.group(1) not in _INC_BUILTIN else m.group(0), v)
+        if nv == v:
+            break
+        v = nv
+    v = re.sub(r"\$\((\w+)\)[\\/]?", lambda m: (_INC_BUILTIN[m.group(1)] + "/") if m.group(1) in _INC_BUILTIN else m.group(0), v)
+    if "$(" in v or "%(" in v:
+        return [], [], "풀지 못한 매크로 %s" % ", ".join(sorted(set(re.findall(r"[$%]\(\w*\)?", v))))[:80]
+    v = v.replace("\\", "/").strip()
+    if not v or v.strip("/") == ".":
+        v = "."
+    if re.match(r"^(?:[A-Za-z]:|/(?!<))", v) and not v.startswith("<"):
+        return [], [v], ""                                     # 절대 경로(패키지 밖)
+    bases = [pdir] if this_dir is None or this_dir == pdir else [pdir, this_dir]
+    for tag, alts in (("<P>/", [pdir]), ("<S>/", list(slns) or [pdir, ""]), ("<T>/", [this_dir if this_dir is not None else pdir])):
+        if v.startswith(tag):
+            v, bases = v[len(tag):] or ".", alts
+            break
+    rel, out_abs = [], []
+    for base in bases:
+        d = posixpath.normpath(posixpath.join(base or ".", v))
+        d = "" if d == "." else d
+        if d.startswith(".."):                                 # 패키지 밖(..\..\Common): 원본 기준의 절대 폴더
+            ab = os.path.normpath(os.path.join(ctx.package, *d.split("/")))
+            if ab not in out_abs:
+                out_abs.append(ab)
+        elif d not in rel:
+            rel.append(d)
+    return rel, out_abs, ""
+
+
+def _read_sheet(ctx, rel, slns, pdir, macros, seen, depth=0):
+    """(0.14.5) 속성 시트(.vsprops, .props) 하나의 include 폴더 글과 사용자 매크로. 가져오는 시트도 3단계까지 읽는다.
+    돌려주는 값: [(include 글, 그 시트의 폴더)]. macros 에 사용자 매크로를 더한다(먼저 읽은 값이 남는다)"""
+    if depth > 3 or rel.lower() in seen:
+        return []
+    seen.add(rel.lower())
+    text = _read_any(ctx, rel)
+    if text is None:
+        return [("\0못 읽음:" + rel, "")]
+    sdir, out = posixpath.dirname(rel), []
+    for m in re.finditer(r"<UserMacro\b([^>]*)>", text):            # .vsprops
+        a = _xml_attrs(m.group(1))
+        if a.get("Name") and a["Name"] not in macros:
+            macros[a["Name"]] = a.get("Value", "")
+    for g in re.finditer(r"<PropertyGroup\b[^>]*Label=\"UserMacros\"[^>]*>(.*?)</PropertyGroup>", text, re.S):   # .props
+        for m in re.finditer(r"<(\w+)>([^<]*)</\1>", g.group(1)):
+            if m.group(1) not in macros:
+                macros[m.group(1)] = _xml_unent(m.group(2)).strip()
+    kids = []
+    for m in re.finditer(r"<(?:VisualStudioPropertySheet|Tool)\b([^>]*)>", text):
+        a = _xml_attrs(m.group(1))
+        if a.get("InheritedPropertySheets"):
+            kids += [x.strip() for x in re.split(r"[;,]", a["InheritedPropertySheets"]) if x.strip()]
+        if a.get("Name") == "VCCLCompilerTool" and a.get("AdditionalIncludeDirectories"):
+            out += [(x, sdir) for x in re.split(r"[;,]", a["AdditionalIncludeDirectories"]) if x.strip().strip('"')]
+    for m in re.finditer(r"<AdditionalIncludeDirectories>(.*?)</AdditionalIncludeDirectories>", text, re.S):
+        out += [(x, sdir) for x in _xml_unent(m.group(1)).split(";") if x.strip().strip('"') and "%(" not in x]
+    kids += [_xml_unent(x) for x in re.findall(r"<Import\s+Project=\"([^\"]+\.props)\"", text)]
+    for k in kids:                                             # 가져오는 시트는 이 시트의 폴더 기준(없으면 프로젝트 폴더 기준)
+        for c in _sheet_cands(ctx, k, sdir, pdir, slns, macros):
+            got = _read_sheet(ctx, c, slns, pdir, macros, seen, depth + 1)
+            if not (got and got[0][0].startswith("\0")):
+                out += got
+                break
+        else:
+            out.append(("\0못 읽음:" + k, ""))
+    return out
+
+
+def _sheet_cands(ctx, ref, first_dir, pdir, slns, macros):
+    """속성 시트를 가리키는 글(ref)의 패키지 기준 경로 후보(first_dir 기준 먼저). 패키지 밖이면 .. 로 시작한다"""
+    k = ref.strip().strip('"').replace("\\", "/")
+    rr, ab, why = _inc_expand(ctx, posixpath.dirname(k) or ".", pdir, slns, macros, first_dir)
+    base = posixpath.basename(k)
+    out = []
+    if not re.search(r"\$\(|^(?:[A-Za-z]:|/)", k):                 # 상대 경로: first_dir 기준을 먼저
+        d0 = posixpath.normpath(posixpath.join(first_dir or ".", k))
+        out.append("" if d0 == "." else d0)
+    out += [posixpath.normpath(posixpath.join(x or ".", base)) for x in rr]
+    out += [norm_rel(os.path.relpath(os.path.join(x, base), ctx.package)) for x in ab]
+    return list(OrderedDict.fromkeys(out))
+
+
+def _sln_dirs(ctx):
+    """(0.14.5) 프로젝트 파일(소문자 패키지 기준 경로) -> 그 프로젝트를 싣는 .sln 의 폴더 목록"""
+    m = getattr(ctx, "_sln_of", None)
+    if m is None:
+        m = ctx._sln_of = {}
+        for r in ctx.store.q("SELECT path FROM files WHERE lower(path) LIKE '%.sln'"):
+            text = _read_any(ctx, r["path"]) or ""
+            sd = posixpath.dirname(norm_rel(r["path"]))
+            for pm in re.finditer(r'^Project\([^)]*\)\s*=\s*"[^"]*"\s*,\s*"([^"]+\.(?:vcproj|vcxproj))"', text, re.M):
+                p = posixpath.normpath(posixpath.join(sd or ".", pm.group(1).replace("\\", "/"))).lower()
+                if sd not in m.setdefault(p, []):
+                    m[p].append(sd)
+    return m
+
+
+def resolve_project_includes(ctx, projects):
+    """(0.14.5) 프로젝트마다 구성의 include 폴더를 패키지 기준 폴더(inc_rel)와 패키지 밖의 절대 폴더(inc_abs)로 푼다.
+    속성 시트의 include 폴더도 더하고, 고른 구성의 것 다음에 다른 구성의 것을 붙인다(헤더를 찾기 위한 검사이므로 넓게 본다).
+    풀지 못한 글은 inc_skip 에 (글, 까닭)으로 남긴다(project_settings.md 와 trace C31)."""
+    slns_of = _sln_dirs(ctx)
+    for pf, proj in projects.items():
+        pdir = posixpath.dirname(norm_rel(pf))
+        slns = slns_of.get(norm_rel(pf).lower()) or []
+        cfgs = proj.get("configs") or []
+        for c in cfgs:
+            macros, seen, raws = {}, set(), [(x, None) for x in c.get("includes") or []]
+            for sh in c.get("sheets") or []:
+                for cand in _sheet_cands(ctx, sh, pdir, pdir, slns, macros):
+                    got = _read_sheet(ctx, cand, slns, pdir, macros, seen)
+                    if not (got and got[0][0].startswith("\0")):
+                        raws += got
+                        break
+                else:
+                    raws.append(("\0못 읽음:" + sh, ""))
+            rel, ab, skip = [], [], []
+            for raw, this_dir in raws:
+                if raw.startswith("\0"):
+                    skip.append((raw[1:], "속성 시트를 읽지 못함"))
+                    continue
+                rr, aa, why = _inc_expand(ctx, raw, pdir, slns, macros, this_dir)
+                if why:
+                    skip.append((raw.strip(), why))
+                rel += [x for x in rr if x not in rel]
+                ab += [x for x in aa if x not in ab]
+            c["inc_rel"], c["inc_abs"], c["inc_skip"], c["sln_dirs"] = rel, ab, skip, slns
+        for c in cfgs:                                         # 다른 구성의 폴더를 뒤에 붙인다
+            for o in cfgs:
+                if o is not c:
+                    c["inc_rel"] += [x for x in o["inc_rel"] if x not in c["inc_rel"]]
+                    c["inc_abs"] += [x for x in o["inc_abs"] if x not in c["inc_abs"]]
+        for c in cfgs[:1]:
+            LOG1.trace("C31", "include폴더 %s 솔루션=%s 시트=%s 풀린=%s 밖=%s 못풂=%s" % (pf, slns, c.get("sheets"), _tv(c["inc_rel"], 400),
+                                                                              _tv(c["inc_abs"], 200), _tv(c["inc_skip"], 300)))
 
 
 def pick_config(proj):
@@ -3773,18 +3968,32 @@ def project_checks(projects):
     return list(found.values())
 
 
-def cl_flags_for(env, cfg, proj_dir, alt_dir=None, extra_dirs=()):
+def cl_flags_for(env, cfg, proj_dir, alt_dir=None, extra_dirs=(), roots=None):
     """프로젝트 구성에서 cl 옵션을 만든다.
     alt_dir: 원본 패키지에서의 프로젝트 폴더. 상대 include 경로를 스냅샷 기준으로 넣은 뒤 원본 기준의 폴더도 더한다(0.10.3).
              스냅샷에는 패키지 폴더 밖의 헤더(..\\..\\Common\\Inc)와 복사하지 않은 파일이 없기 때문이다. 원본은 읽기만 한다.
-    extra_dirs: 끝에 더할 폴더(원본에서의 소스 폴더. "../x.h" 꼴의 include 를 찾는다)."""
+    extra_dirs: 끝에 더할 폴더(원본에서의 소스 폴더. "../x.h" 꼴의 include 를 찾는다).
+    roots: (0.14.5) (검사할 트리의 루트, 원본 패키지의 루트). 구성에 푼 폴더(inc_rel, inc_abs)가 있으면 그것을 두 루트에 붙여 쓴다."""
     flags = []
     if env["cpp_standard"]:
         flags.append("/std:" + env["cpp_standard"])
     if env["conformance"] == "on":
         flags.append("/permissive-")
+    use_rel = bool(cfg and roots and "inc_rel" in cfg)
+    if use_rel:                                                # (0.14.5) 패키지 기준으로 푼 폴더
+        for rd in cfg["inc_rel"]:
+            a = os.path.normpath(os.path.join(roots[0], *rd.split("/"))) if rd else roots[0]
+            if ("/I" + a) not in flags:
+                flags.append("/I" + a)
+            if roots[1]:
+                b = os.path.normpath(os.path.join(roots[1], *rd.split("/"))) if rd else roots[1]
+                if os.path.isdir(b) and ("/I" + b) not in flags:
+                    flags.append("/I" + b)
+        for ab in cfg.get("inc_abs") or []:
+            if ("/I" + ab) not in flags:
+                flags.append("/I" + ab)
     if cfg:
-        for inc in cfg["includes"]:
+        for inc in ([] if use_rel else cfg["includes"]):
             inc = re.sub(r"\$\((?:ProjectDir|SolutionDir|InputDir)\)", "", inc).strip('"')
             if "$(" in inc:
                 continue
@@ -4234,6 +4443,10 @@ def write_preflight_report(ctx, path):
                     md_escape("; ".join(cfg["includes"]) or "-"), md_escape(" ".join(cfg["libs"]) or "-")))
             else:
                 L.append("| `%s` | - | - | - | - | - | - |" % pf)
+    skips = [(pf, c["name"], raw, why) for pf in proj_files for c in (projects.get(pf, {}).get("configs") or []) for raw, why in c.get("inc_skip") or []]
+    if skips:                                                  # (0.14.5) 컴파일 검사에서 쓰지 못한 include 폴더
+        L += ["", "풀지 못한 include 폴더(컴파일 검사의 /I 에서 빠진다. 헤더를 찾지 못하면 여기를 먼저 본다):", ""]
+        L += _table(["프로젝트", "구성", "적힌 글", "까닭"], list(OrderedDict.fromkeys(skips)))
     L += ["", "## 3. include 헤더의 출처 (4.7)", "", "| 출처 | 개수 | 목록 |", "|---|---|---|"]
     for k in ("내부", "표준/Windows", "MFC", "ATL", "외부 후보"):
         names = hdr[k]
@@ -4284,6 +4497,11 @@ def s1_inventory(ctx):
                     projects[rel] = parse_vcproj(d.text) if rel.lower().endswith(".vcproj") else parse_vcxproj(d.text)
                 except Exception as e:
                     LOG1.warn("프로젝트 파일 해석 실패: %s (%s)" % (rel, e))
+                    continue
+                try:
+                    resolve_project_includes(ctx, {rel: projects[rel]})   # (0.14.5) include 폴더를 패키지 기준으로 푼다(속성 시트, $(SolutionDir))
+                except Exception as e:
+                    LOG1.warn("프로젝트의 include 폴더를 풀지 못함: %s (%s). 적힌 글 그대로 씁니다" % (rel, e))
             continue
         d = get_doc(ctx, rel)
         n_src += 1
@@ -5052,6 +5270,9 @@ def _inc_dirs(ctx, rel):
         proj = (ctx.store.get_meta("projects", {}) or {}).get(pf) or {}
         pdir, dirs = posixpath.dirname(norm_rel(pf)), []
         for cfg in proj.get("configs") or []:
+            if "inc_rel" in cfg:                               # (0.14.5) 패키지 기준으로 푼 폴더
+                dirs += [x for x in cfg["inc_rel"] if x not in dirs]
+                continue
             for raw in cfg.get("includes") or []:
                 inc = re.sub(r"\$\((?:ProjectDir|SolutionDir|InputDir)\)", "", norm_rel(raw)).strip('" ')
                 if not inc or "$(" in inc or re.match(r"^(?:[A-Za-z]:|/)", inc):
@@ -7128,7 +7349,7 @@ def _layout_probe(ctx, rel, text, checks):
     try:
         orig_proj = os.path.join(ctx.package, *pdir.split("/")) if pdir else ctx.package
         orig_src = os.path.dirname(os.path.join(ctx.package, *rel.split("/")))
-        flags = cl_flags_for(ctx.env, cfg, os.path.join(root, *pdir.split("/")) if pdir else root, orig_proj, (orig_src,))
+        flags = cl_flags_for(ctx.env, cfg, os.path.join(root, *pdir.split("/")) if pdir else root, orig_proj, (orig_src,), roots=(root, ctx.package))
         key = _cc_key(ctx, root, rel, flags, plan["arch"])     # (0.14.1) 배치 검사도 같은 입력(검사 파일의 글 포함)이면 기록을 다시 쓴다
         if key:
             key = sha256_bytes(("layout\n%s\n%s" % (key, sha256_bytes(probe_text.encode("utf-8")))).encode("utf-8"))
@@ -9304,6 +9525,12 @@ def _stage_extra(ctx):
     """단계 집계에 붙이는 설명 줄: 지금 단계, 보안 CRT 경고 줄 가운데 코드가 그대로 남은 줄 수(설정으로 경고만 끈 것)."""
     lvl, out = compat_level(ctx), []
     out.append("지금 단계는 --compat-llm %d 이다(1 기계적 변경만 / 2 선언을 읽는 기계적 변환까지 / 3 sLLM 수정까지)" % lvl)
+    tr = scrt_track(ctx)
+    if tr:                                                     # (0.14.5) 보안 함수 보류 조건의 추적
+        got = ctx.store.get_meta("scrt_track_ok", {}) or {}
+        out.append("보안 함수 보류 조건을 따라가 봤다(--scrt-track %s). 따라가 받은 변환: %s" % (
+            ",".join("%s=true" % k for k in SCRT_TRACK if k in tr),
+            ", ".join("%s(위험도 %s) %d" % (k, SCRT_TRACK[k][0], got.get(k, 0)) for k in SCRT_TRACK if k in tr)))
     cf = ctx.store.get_meta("scrt_stat", None) or {}
     if cf.get("seen"):
         n_no = sum((cf.get("why") or {}).values())
@@ -9356,10 +9583,47 @@ def _stage_report_lines(ctx):
          t["left"]) for _k, name, t in stages])
     notes = [(name.split(" ")[0], kind, n, rid, note, "%s:%d" % (path or "-", line))
              for _k, name, t in stages for kind, n, rid, note, path, line in sorted(t["notes"], key=lambda x: -x[1])]
-    if notes:
-        L += ["", "미수정과 오류의 비고(건수가 많은 것부터 %d개):" % min(len(notes), 30), ""]
-        L += _table(["처리 단계", "구분", "건수", "규칙", "비고", "처음 위치"], notes[:30])
+    if notes:                                                  # (0.14.5) 모두 보인다(곳마다의 목록은 out/unchanged_list.md)
+        L += ["", "미수정과 오류의 비고(건수가 많은 것부터 %d개 모두. 곳마다의 전체 목록은 `out/unchanged_list.md`):" % len(notes), ""]
+        L += _table(["처리 단계", "구분", "건수", "규칙", "비고", "처음 위치"], notes)
     return L
+
+
+def _left_row(r):
+    """(0.14.5) 이슈 행이 미수정(또는 대상 없음)인가. _tally_rows 의 미수정 판정과 같다"""
+    if r["title"] in _ASK_UNRESOLVED_TITLES:
+        return "대상 없음"
+    note, status = (r["note"] or "").strip(), r["status"]
+    if status in ("fixed", "absorbed"):
+        return ""
+    if status == "skipped" and not note.startswith("보내지 않음"):
+        return ""
+    return "대기" if status == "pending" else "미수정"
+
+
+def write_unchanged_list(ctx):
+    """(0.14.5) 미수정·대상 없음의 곳마다의 전체 목록(out/unchanged_list.md). 보고서의 비고 표는 같은 사유를 묶은 것이다"""
+    st, rows = ctx.store, []
+    for r in st.q("SELECT id, path, line, rule_id, tier, llm, status, title, note, detail, source FROM issues ORDER BY source DESC, path, line, id"):
+        kind = _left_row(r)
+        if not kind:
+            continue
+        if r["source"] == "request":
+            where = "요청 " + (r["rule_id"] or "")
+        else:
+            rule = ctx.rule_by_id.get(r["rule_id"]) or {}
+            k = "설정" if r["tier"] == "T0" else ("3" if int(r["llm"] or 0) else "수동") if r["tier"] == "T3" else (
+                "2" if int((rule.get("when") or {}).get("compat", 0) or 0) == 2 else "1")
+            where = _STAGE_NAMES[k].split(" ")[0]
+        rows.append((where, kind, r["rule_id"] or "-", "%s:%d" % (r["path"] or "-", int(r["line"] or 0)), r["status"],
+                     " ".join((r["note"] or "(비고 없음)").split()), " ".join((r["detail"] or "").split())[:160]))
+    L = ["# 미수정 목록(곳마다)", "", "- 고치지 않았거나(미수정, 보류) 대상을 찾지 못한 곳의 전체 목록이다. 사유(비고)가 원인이다.",
+         "- 같은 사유를 묶은 표는 report.md 4절, 보류의 처리 방법은 manual_review.md 에 있다.", "",
+         "모두 %d곳." % len(rows), ""]
+    L += _table(["처리 단계·요청", "구분", "규칙", "위치", "상태", "사유", "원래 줄"], rows) if rows else ["- 없음"]
+    os.makedirs(ctx.p("out"), exist_ok=True)
+    write_text(ctx.p("out", "unchanged_list.md"), "\n".join(L) + "\n")
+    return len(rows)
 
 
 def _ask_trace_report_lines(ctx):
@@ -9386,10 +9650,10 @@ def _ask_trace_report_lines(ctx):
             rows.append((rec["id"], r["id"], r["type"], names or "-",
                          t["targets"], t["rule_fixed"], "%d(%d/%d)" % (t["llm_req"], t["tasks"], t["calls"]), t["llm_fixed"],
                          t["left"] + t["unresolved"], (r.get("result") or "-")[:300] + extra))
-            notes += [(r["id"], kind, n, note, "%s:%d" % (path or "-", line)) for kind, n, _rid, note, path, line in sorted(t["notes"], key=lambda x: -x[1])[:6]]
+            notes += [(r["id"], kind, n, note, "%s:%d" % (path or "-", line)) for kind, n, _rid, note, path, line in sorted(t["notes"], key=lambda x: -x[1])]
     L += _table(["요청", "의도", "종류", "이름", "대상", "규칙 수정", "sLLM 수정 요청(작업/호출)", "sLLM 수정", "미수정", "처리 경로와 결과"], rows)
     if notes:
-        L += ["", "미수정과 오류의 비고(의도마다 건수가 많은 것부터 6개):", ""] + _table(["의도", "구분", "건수", "비고", "처음 위치"], notes[:60])
+        L += ["", "미수정과 오류의 비고(의도마다 모두. 곳마다의 목록은 `out/unchanged_list.md`):", ""] + _table(["의도", "구분", "건수", "비고", "처음 위치"], notes)
     return L
 
 
@@ -10280,6 +10544,487 @@ _SCRT_LLM_OK = {"strcpy_s": 0, "strcat_s": 0, "sprintf_s": 0, "vsprintf_s": 0, "
                 "_itoa_s": 1, "_ltoa_s": 1, "_ultoa_s": 1, "_i64toa_s": 1, "_ui64toa_s": 1}
 
 
+SCRT_TRACK = OrderedDict([
+    ("global", ("낮음", "다른 파일에서도 보이는 전역 char 배열. 패키지 전체에서 바이트 단위 쓰임이 없으면 받는다")),
+    ("elem2d", ("낮음", "2차원 char 배열의 한 줄 a[i]. 안쪽 크기로 보고 크기 인자는 sizeof(a[i])")),
+    ("member", ("중간", "구조체·클래스의 필드(x.f, p->f, this->f, m_f). 타입의 정의에서 필드 크기를 읽고, 그 타입·필드가 패키지 어디서든 바이트 단위로 쓰이면 보류")),
+    ("pointer", ("중간", "지역 포인터. 값을 넣는 곳이 한 곳(배열, new char[N], malloc(N))이고 옮기지 않으면 그 크기. 크기 인자는 sizeof(배열) 또는 N")),
+    ("param", ("높음", "함수 인자. 패키지에서 그 함수를 부르는 곳을 모두 찾아 넘기는 버퍼의 가장 작은 크기. 크기 인자는 그 숫자. 패키지 밖에서 부르면 틀린다")),
+])
+_SCRT_RAW_IN = ("memcpy", "memmove", "CopyMemory", "MoveMemory", "recv", "recvfrom", "fread", "ReadFile", "_read", "read", "strncpy",
+                "_mbsnbcpy", "memccpy", "_memccpy")   # 원본 버퍼를 끝에 0 없이 채울 수 있는 함수(원본의 길이를 모른다고 본다)
+
+
+def parse_scrt_track(v):
+    """(0.14.5) --scrt-track 의 글을 {종류: bool} 로. all, none, 종류, 종류=true|false 를 쉼표로 잇는다"""
+    out = {k: False for k in SCRT_TRACK}
+    for part in [x.strip() for x in str(v).split(",") if x.strip()]:
+        k, _, val = part.partition("=")
+        k, val = k.strip().lower(), (val.strip().lower() or "true")
+        if val not in ("true", "false", "1", "0", "yes", "no"):
+            raise UserInputError("--scrt-track 의 값은 true 또는 false 입니다: %s" % part)
+        on = val in ("true", "1", "yes")
+        if k in ("all", "none"):
+            for x in out:
+                out[x] = on if k == "all" else False
+        elif k in out:
+            out[k] = on
+        else:
+            raise UserInputError("--scrt-track 의 종류는 %s, all, none 가운데 하나입니다: %s" % (", ".join(SCRT_TRACK), k))
+    return out
+
+
+def scrt_track(ctx):
+    """(0.14.5) 켠 추적 종류의 집합. 명령줄(또는 처음 실행의 값), 설정 limits.scrt_track, 모두 꺼짐 순서"""
+    if ctx is None:
+        return frozenset()
+    v = (ctx.opts or {}).get("scrt_track")
+    if v is None:
+        v = ((ctx.cfg or {}).get("limits") or {}).get("scrt_track") or {}
+    if isinstance(v, str):
+        try:
+            v = parse_scrt_track(v)
+        except Exception:
+            v = {}
+    return frozenset(k for k, on in (v or {}).items() if on and str(on).lower() not in ("false", "0", "no") and k in SCRT_TRACK)
+
+
+def _scrt_track_hint(k):
+    """보류 사유 끝에 붙이는 추적 안내"""
+    return " (따라가 볼 수 있다: --scrt-track %s=true, 위험도 %s)" % (k, SCRT_TRACK[k][0]) if k in SCRT_TRACK else ""
+
+
+def _idx_safe(x):
+    """첨자 식이 값을 바꾸지 않는가(++, --, =, 함수 호출이 없다)"""
+    return not re.search(r"\+\+|--|(?<![=!<>])=(?!=)|[A-Za-z_]\w*\s*\(", x or "")
+
+
+def _scrt_rawrx(mode):
+    """mode 별 바이트 단위 함수의 정규식. dest: 버퍼를 바이트로 쓰거나 견주는 함수, src: 버퍼를 끝에 0 없이 채울 수 있는 함수"""
+    if mode == "dest":
+        return _scrt_raw_re()
+    ctx = _DET["ctx"]
+    rx = getattr(ctx, "_scrt_raw_in", None) if ctx is not None else None
+    if rx is None:
+        rx = re.compile(r"(?<![\w.>:])(?:%s)\s*\(" % "|".join(re.escape(x) for x in _SCRT_RAW_IN))
+        if ctx is not None:
+            ctx._scrt_raw_in = rx
+    return rx
+
+
+def _scrt_raw_hit(s, lo, hi, names, mode):
+    """s[lo:hi] 의 바이트 단위 호출 가운데 인자에 names 의 이름이 든 것의 함수 이름(없으면 "")"""
+    if not names:
+        return ""
+    nrx = re.compile(r"(?<![\w])(?:%s)\b" % "|".join(re.escape(n) for n in names))
+    for rm in _scrt_rawrx(mode).finditer(s, lo, hi):
+        rc = _paren_close(s, rm.end() - 1)
+        if rc > 0 and nrx.search(s, rm.end(), rc):
+            return s[rm.start():rm.end()].rstrip("( \t")
+    return ""
+
+
+def _scrt_src_files(ctx):
+    return [r["path"] for r in ctx.store.q("SELECT path FROM files WHERE kind='source' AND status IN ('대상','읽기전용','범위제외') ORDER BY path")]
+
+
+def _scrt_raw_pkg(ctx, names, mode):
+    """패키지 전체에서 names 가 바이트 단위 호출의 인자에 쓰이는 첫 곳 (파일, 함수) 또는 None"""
+    key = (tuple(names), mode)
+    cache = ctx.__dict__.setdefault("_scrt_rawpkg", {})
+    if key in cache:
+        return cache[key]
+    hit = None
+    for rel in _scrt_src_files(ctx):
+        d = get_doc(ctx, rel)
+        if not d.ok or not any(n in d.struct for n in names):
+            continue
+        h = _scrt_raw_hit(d.struct, 0, len(d.struct), names, mode)
+        if h:
+            hit = (rel, h)
+            break
+    cache[key] = hit
+    return hit
+
+
+def _decl_type(text, name):
+    """선언 글에서 name 의 타입 이름(한정자와 struct·class 를 뺀 마지막 낱말). 못 읽으면 \"\""""
+    m = re.search(r"(?<![\w])%s\b" % re.escape(name), text or "")
+    if not m:
+        return ""
+    toks = [t.split("::")[-1] for t in re.findall(r"[A-Za-z_]\w*(?:::\w+)*", text[:m.start()])]
+    toks = [t for t in toks if t not in ("const", "volatile", "static", "struct", "class", "union", "unsigned", "signed", "extern",
+                                         "mutable", "register", "typename", "inline")]
+    return toks[-1] if toks else ""
+
+
+def _scrt_type_raw(ctx, tname, fld, mode):
+    """(member) 패키지 어디서든 타입 tname(또는 그 필드 fld)이 바이트 단위로 쓰이는 첫 곳 (파일, 함수, 글) 또는 None.
+    sizeof(타입), 필드 접근(.fld, ->fld), 그 타입으로 선언된 변수(x, &x, sizeof(x), *p)가 인자에 들면 쓰인다고 본다"""
+    key = (tname, fld, mode)
+    cache = ctx.__dict__.setdefault("_scrt_typeraw", {})
+    if key in cache:
+        return cache[key]
+    hit = None
+    for rel in _scrt_src_files(ctx):
+        d = get_doc(ctx, rel)
+        if not d.ok or (tname not in d.struct and fld not in d.struct):
+            continue
+        blocks, st = d.get_blocks(), d.struct
+        for rm in _scrt_rawrx(mode).finditer(st):
+            rc = _paren_close(st, rm.end() - 1)
+            if rc < 0:
+                continue
+            args = st[rm.end():rc]
+            if re.search(r"\b%s\b" % re.escape(tname), args) or re.search(r"(?:\.|->)\s*%s\b" % re.escape(fld), args):
+                hit = (rel, st[rm.start():rm.end()].rstrip("( "), " ".join(args.split())[:60])
+                break
+            for nm in set(re.findall(r"(?<![\w.>])([A-Za-z_]\w*)", args)):
+                if nm in _CPP_WORDS or nm in ("sizeof",):
+                    continue
+                try:
+                    r = lookup_decl(ctx, rel, st, rm.start(), nm, d.inits or ())
+                except Exception:
+                    r = None
+                if r and r.get("kind") not in (None, "outside", "candidates") and _decl_type(r.get("text") or "", nm) == tname:
+                    hit = (rel, st[rm.start():rm.end()].rstrip("( "), " ".join(args.split())[:60])
+                    break
+            if hit:
+                break
+        if hit:
+            break
+    cache[key] = hit
+    return hit
+
+
+def _scrt_moves(s1, lo, hi, p):
+    """포인터 p 를 옮기거나(p++, p += n) 주소를 넘기는(&p) 곳의 글(없으면 "")"""
+    m = re.search(r"(?:\+\+|--)\s*%s\b|(?<![\w.>])%s\s*(?:\+\+|--|[+\-]=)|&\s*%s\b" % ((re.escape(p),) * 3), s1[lo:hi])
+    return " ".join(m.group(0).split()) if m else ""
+
+
+def _scrt_buf(ctx, rel, s1, blocks, big, pos, expr, track, mode, depth=0):
+    """(0.14.5) 보안 함수의 목적지(mode dest) 또는 원본(mode src) 식 하나가 크기를 아는 char 버퍼인가.
+    돌려주는 값: {"bytes": 바이트 또는 None, "why": 모르는 까닭, "hint": 켜면 따라가 볼 수 있는 추적 종류, "kind", "decl",
+                  "size_expr": 크기 인자로 써야 할 글, "cat": 따라간 추적 종류, "base": 뒤의 쓰임을 찾을 이름}
+    기본(추적 없음)은 0.14.4 와 같다: 지역 배열과 이 파일의 static 배열만. track 에 든 종류만 따라간다."""
+    R = {"bytes": None, "why": "", "hint": "", "kind": "", "decl": "", "size_expr": "", "cat": "", "base": ""}
+    e = " ".join((expr or "").split())
+    d = get_doc(ctx, rel)
+    fi = block_at(blocks, pos, kinds=("func",))
+    flo, fhi = (blocks[fi]["open"], blocks[fi]["close"]) if fi >= 0 else (0, len(s1))
+
+    def fail(why, hint=""):
+        R.update(why=why, hint=hint if hint and hint not in track else "")
+        return R
+
+    def char1(text, name, dims_want=1):
+        dm = re.search(r"(?<![\w])%s\s*((?:\[[^\]]*\])+)" % re.escape(name), text or "")
+        if not dm or dm.group(1).count("[") != dims_want or not re.search(r"\b(?:char|CHAR|TCHAR)\b", text[:dm.start()]):
+            return None
+        return re.findall(r"\[([^\]]*)\]", dm.group(1))
+
+    def raw_check(names, local_only):
+        h = _scrt_raw_hit(s1, flo, fhi, names, mode) if local_only else ""
+        if not h and not local_only:
+            h = _scrt_raw_hit(s1, 0, len(s1), names, mode)
+        return h
+
+    def raw_why(h):
+        return ("%s 가 바이트 단위 함수에도 쓰인다(%s. 끝에 0 이 없는 고정 길이 자료일 수 있다)" if mode == "dest" else
+                "%s 를 끝에 0 없이 채울 수 있는 함수가 있다(%s. 원본의 길이를 모른다)") % (e, h)
+
+    # (가) 이름 하나
+    if re.fullmatch(r"[A-Za-z_]\w*", e):
+        R["base"] = e
+        r = lookup_decl(ctx, rel, s1, pos, e, big)
+        kind = (r or {}).get("kind")
+        R["kind"], R["decl"] = kind or "", " ".join(str((r or {}).get("text") or "").split())[:160]
+        if not r or kind in ("candidates", "outside", None):
+            return fail("%s 의 선언을 확인하지 못했다" % e)
+        text = r.get("text") or ""
+        if kind == "param":
+            if "param" not in track or depth > 0:
+                return fail("%s 가 함수 인자다(호출한 쪽의 버퍼 크기를 모른다)" % e, "param" if depth == 0 else "")
+            return _scrt_param(ctx, rel, s1, blocks, big, pos, e, track, mode, R, fail, flo, fhi)
+        if r.get("is_pointer"):
+            if kind != "local" or "pointer" not in track or depth > 1:
+                return fail("%s 가 포인터다(가리키는 버퍼의 크기를 모른다)" % e, "pointer" if kind == "local" else "")
+            return _scrt_alias(ctx, rel, s1, blocks, big, pos, e, track, mode, R, fail, flo, fhi, depth)
+        if not r.get("is_array") or r.get("certain") is False:
+            return fail("%s 가 배열이 아니다" % e)
+        dims = char1(text, e)
+        if not dims:
+            return fail("%s 가 char 1차원 배열임을 확인하지 못했다" % e, "elem2d" if char1(text, e, 2) else "")
+        size = _scrt_size(dims[0], d, ctx)
+        if not size or size <= 0:
+            return fail("%s 의 배열 크기(%s)를 숫자로 확인하지 못했다" % (e, dims[0].strip()[:30]))
+        if kind == "global" and not re.match(r"^\s*(?:(?:const|volatile)\s+)*static\b", text):
+            if "global" not in track:
+                return fail("%s 가 다른 파일에서도 쓸 수 있는 전역 배열이다(다른 파일의 쓰임을 확인하지 못함)" % e, "global")
+            pk = _scrt_raw_pkg(ctx, [e], mode)
+            if pk:
+                return fail(raw_why("%s(%s)" % (pk[1], pk[0])))
+            R["cat"] = "global"
+        elif kind == "member":
+            if "member" not in track:
+                return fail("%s 가 구조체·클래스의 멤버다(고정 길이 필드일 수 있다)" % e, "member")
+            cm = re.search(r"클래스 (\w+) 의 멤버", text)
+            pk = _scrt_type_raw(ctx, cm.group(1) if cm else "", e, mode) if cm else None
+            if pk:
+                return fail(raw_why("%s(%s: %s)" % (pk[1], pk[0], pk[2])))
+            R["cat"] = "member"
+        h = raw_check([e], kind == "local")
+        if h:
+            return fail(raw_why(h))
+        R.update(bytes=size, size_expr="sizeof(%s)" % e)
+        return R
+    # (나) 2차원 배열의 한 줄 a[i]
+    m = re.fullmatch(r"([A-Za-z_]\w*)\s*\[([^\[\]]+)\]", e)
+    if m:
+        nm, idx = m.group(1), m.group(2)
+        R["base"] = nm
+        if "elem2d" not in track:
+            return fail("목적지 %s 가 배열의 한 원소다(2차원 배열의 한 줄)" % e, "elem2d")
+        if not _idx_safe(idx):
+            return fail("%s 의 첨자가 값을 바꾼다" % e)
+        r = lookup_decl(ctx, rel, s1, pos, nm, big)
+        kind = (r or {}).get("kind")
+        R["kind"], R["decl"] = kind or "", " ".join(str((r or {}).get("text") or "").split())[:160]
+        text = (r or {}).get("text") or ""
+        dims = char1(text, nm, 2) if r and kind in ("local", "global", "member") else None
+        if not dims:
+            return fail("%s 가 크기를 아는 2차원 char 배열임을 확인하지 못했다" % nm)
+        if kind == "global" and not re.match(r"^\s*(?:(?:const|volatile)\s+)*static\b", text) and "global" not in track:
+            return fail("%s 가 다른 파일에서도 쓸 수 있는 전역 배열이다" % nm, "global")
+        if kind == "member" and "member" not in track:
+            return fail("%s 가 구조체·클래스의 멤버다" % nm, "member")
+        size = _scrt_size(dims[1], d, ctx)
+        if not size or size <= 0:
+            return fail("%s 의 안쪽 크기(%s)를 숫자로 확인하지 못했다" % (nm, dims[1].strip()[:30]))
+        h = raw_check([nm], kind == "local") or ((_scrt_raw_pkg(ctx, [nm], mode) or ("", ""))[1] if kind == "global" else "")
+        if h:
+            return fail(raw_why(h))
+        R.update(bytes=size, size_expr="sizeof(%s)" % e, cat="elem2d")
+        return R
+    # (다) 필드 x.f, p->f, this->f, a[i].f
+    m = re.fullmatch(r"(this|[A-Za-z_]\w*)\s*(\[[^\[\]]+\])?\s*(\.|->)\s*([A-Za-z_]\w*)", e)
+    if m:
+        obj, idx, op, fld = m.groups()
+        R["base"] = fld
+        if "member" not in track:
+            return fail("목적지 %s 가 구조체·클래스의 필드다(고정 길이 필드일 수 있다)" % e, "member")
+        if idx and not _idx_safe(idx[1:-1]):
+            return fail("%s 의 첨자가 값을 바꾼다" % e)
+        if obj == "this":
+            hs, _fl = _block_head(s1, blocks[fi]["open"]) if fi >= 0 else (0, False)
+            fn = _func_name(s1[hs:blocks[fi]["open"]])[0] if fi >= 0 else ""
+            tname = fn.split("::")[-2] if fn.count("::") >= 1 else ""
+            R["kind"] = "member"
+        else:
+            r = lookup_decl(ctx, rel, s1, pos, obj, big)
+            if not r or r.get("kind") in (None, "outside", "candidates"):
+                return fail("%s 의 선언을 확인하지 못했다" % obj)
+            tname = _decl_type(r.get("text") or "", obj)
+            R["kind"], R["decl"] = "field", " ".join(str(r.get("text") or "").split())[:120]
+        hits = []
+        for h in _class_index(ctx).get(tname) or []:
+            if (h[0], h[1]) not in [(q[0], q[1]) for q in hits]:
+                hits.append(h)
+        if not hits:
+            return fail("%s 의 타입 %s 의 정의를 찾지 못했다" % (obj, tname or "?"))
+        if len(hits) > 1:
+            idxs, _basis = _pick_by_file(ctx, rel, [h[0] for h in hits])
+            texts = {" ".join(get_doc(ctx, hits[i][0]).struct[hits[i][1]:hits[i][2]].split()) for i in idxs}
+            if len(texts) > 1:
+                return fail("타입 %s 의 정의가 %d곳이고 어느 것인지 정하지 못했다" % (tname, len(hits)))
+            hits = [hits[idxs[0]]]
+        crel, a, b, hh = hits[0]
+        cd = get_doc(ctx, crel)
+        if re.search(r"\bunion\b", cd.struct[hh:a]):
+            return fail("타입 %s 가 union 이다(필드가 다른 필드와 겹친다)" % tname)
+        mrx = re.compile(r"(?:^|(?<=[;{}]))\s*((?:(?:mutable|const|unsigned|signed|struct|volatile)\s+)*[A-Za-z_][\w:<>, \t\*&]*?[\s\*&]%s"
+                         r"\s*(?:\[[^\]]*\])*\s*(?:=[^;]*)?;)" % re.escape(fld), re.M)     # 한 줄에 쓴 구조체(struct A { char f[8]; int n; })도
+        mm = mrx.search(cd.struct, a + 1, b)
+        if not mm:
+            return fail("타입 %s 에서 필드 %s 의 선언을 찾지 못했다" % (tname, fld))
+        ftxt = " ".join(mm.group(1).split())
+        R["decl"] = "%s (타입 %s, %s)" % (ftxt[:120], tname, crel)
+        dims = char1(ftxt, fld)
+        if not dims:
+            return fail("필드 %s.%s 가 char 1차원 배열임을 확인하지 못했다" % (tname, fld))
+        size = _scrt_size(dims[0], cd, ctx)
+        if not size or size <= 0:
+            return fail("필드 %s.%s 의 크기(%s)를 숫자로 확인하지 못했다" % (tname, fld, dims[0].strip()[:30]))
+        h = raw_check([obj] if obj != "this" else [fld], True)
+        if h:
+            return fail(raw_why(h))
+        pk = _scrt_type_raw(ctx, tname, fld, mode)
+        if pk:
+            return fail(raw_why("%s(%s: %s)" % (pk[1], pk[0], pk[2])))
+        R.update(bytes=size, size_expr="sizeof(%s)" % e, cat="member")
+        return R
+    hint = "member" if re.search(r"\.|->", e) else ""
+    return fail("목적지 %s 가 이름 하나가 아니다(버퍼의 중간 위치나 식)" % e[:40], hint)
+
+
+def _scrt_alias(ctx, rel, s1, blocks, big, pos, p, track, mode, R, fail, flo, fhi, depth):
+    """(pointer) 지역 포인터 p 가 가리키는 버퍼의 크기. 값을 넣는 곳이 함수에 한 곳이고, 그곳이 이 호출을 감싼 블록 안이며 앞에 있고,
+    p 를 옮기거나 주소를 넘기지 않아야 한다. 넣는 값: 크기를 아는 배열, new char[N], malloc(N)"""
+    mv = _scrt_moves(s1, flo, fhi, p)
+    if mv:
+        return fail("포인터 %s 를 옮기거나 주소를 넘기는 곳이 있다(%s)" % (p, mv))
+    asg = [m for m in re.finditer(r"(?<![\w.>*])%s\s*=(?!=)" % re.escape(p), s1[flo:fhi])]
+    if len(asg) != 1:
+        return fail("포인터 %s 에 값을 넣는 곳이 %d곳이다(한 곳이어야 따라간다)" % (p, len(asg)))
+    at = flo + asg[0].start()
+    bi = block_at(blocks, at)
+    if at >= pos or (bi >= 0 and not (blocks[bi]["open"] < pos < blocks[bi]["close"])):
+        return fail("포인터 %s 에 값을 넣는 곳이 이 호출보다 뒤이거나 다른 블록이다" % p)
+    j, depth_p, end = flo + asg[0].end(), 0, -1
+    while j < fhi:
+        ch = s1[j]
+        if ch in "([{":
+            depth_p += 1
+        elif ch in ")]}":
+            depth_p -= 1
+        elif ch in ",;" and depth_p == 0:
+            end = j
+            break
+        j += 1
+    rhs = " ".join(s1[flo + asg[0].end():end].split()) if end > 0 else ""
+    rhs = re.sub(r"^\(\s*(?:unsigned\s+)?(?:char|CHAR|TCHAR|LPSTR|LPTSTR)\s*\*?\s*\)\s*", "", rhs)
+    d = get_doc(ctx, rel)
+    m = re.fullmatch(r"new\s+(?:char|CHAR|TCHAR)\s*\[\s*([^\[\]]+?)\s*\]", rhs) or re.fullmatch(r"(?:malloc|_alloca|alloca)\s*\(\s*([^()]+?)\s*\)", rhs)
+    R["base"], R["kind"], R["cat"] = p, "local", "pointer"
+    if m:
+        n = _scrt_size(m.group(1), d, ctx)
+        if not n or n <= 0:
+            return fail("포인터 %s 에 할당한 크기(%s)를 숫자로 확인하지 못했다" % (p, m.group(1)[:30]))
+        R["decl"] = "%s = %s" % (p, rhs[:80])
+        h = _scrt_raw_hit(s1, flo, fhi, [p], mode)
+        if h:
+            return fail("%s 가 바이트 단위 함수에도 쓰인다(%s)" % (p, h))
+        R.update(bytes=n, size_expr=m.group(1).strip())
+        return R
+    if re.fullmatch(r"[A-Za-z_]\w*", rhs):
+        sub = _scrt_buf(ctx, rel, s1, blocks, big, at, rhs, track - {"param"}, mode, depth + 1)
+        if not sub["bytes"] or not sub["size_expr"].startswith("sizeof("):
+            return fail("포인터 %s 가 가리키는 %s: %s" % (p, rhs, sub["why"] or "크기를 모른다"))
+        h = _scrt_raw_hit(s1, flo, fhi, [p], mode)
+        if h:
+            return fail("%s 가 바이트 단위 함수에도 쓰인다(%s)" % (p, h))
+        R.update(bytes=sub["bytes"], size_expr=sub["size_expr"], decl="%s = %s (%s)" % (p, rhs, sub["decl"][:80]))
+        return R
+    return fail("포인터 %s 에 넣는 값(%s)의 크기를 모른다(배열, new char[N], malloc(N) 만 따라간다)" % (p, rhs[:40] or "?"))
+
+
+def _scrt_param(ctx, rel, s1, blocks, big, pos, p, track, mode, R, fail, flo, fhi):
+    """(param) 함수 인자 p 의 버퍼 크기: 패키지에서 그 함수를 부르는 곳을 모두 찾아, 그 자리에 넘기는 버퍼의 크기를 따라간다.
+    dest 는 가장 작은 크기, src 는 가장 큰 크기(리터럴은 그 길이 + 1). 함수 이름이 하나뿐이고, 주소를 쓰지 않고(함수 포인터),
+    매크로·.def·dllexport·WINAPI/CALLBACK 이 아니며, p 를 옮기지 않아야 한다. 부르는 곳이 없거나 40곳을 넘으면 따라가지 않는다"""
+    R["base"], R["kind"], R["cat"] = p, "param", "param"
+    fi = block_at(blocks, pos, kinds=("func",))
+    if fi < 0:
+        return fail("함수 인자 %s 의 함수를 찾지 못했다" % p)
+    op_brace = blocks[fi]["open"]
+    hs, _fl = _block_head(s1, op_brace)
+    head = s1[hs:op_brace]
+    fname, npos = _func_name(head)
+    if not fname:
+        return fail("함수 인자 %s 의 함수 이름을 읽지 못했다" % p)
+    short, cls = fname.split("::")[-1], (fname.split("::")[-2] if "::" in fname else "")
+    po = s1.find("(", hs + npos + len(fname))
+    pc = _paren_close(s1, po) if po >= 0 else -1
+    params = [" ".join(s1[a:b].split()) for a, b in _split_top(s1, po + 1, pc)] if pc > 0 else []
+    idx = next((k for k, t in enumerate(params) if re.search(r"(?<![\w])%s\s*(?:\[[^\]]*\])?\s*(?:=.*)?$" % re.escape(p), t)), -1)
+    if idx < 0:
+        return fail("함수 %s 의 인자 목록에서 %s 를 찾지 못했다" % (fname, p))
+    ptxt = params[idx]
+    R["decl"] = "%s (함수 %s 의 %d번째 인자)" % (ptxt, fname, idx + 1)
+    if not (re.search(r"\b(?:char|CHAR|TCHAR)\b", ptxt) and ("*" in ptxt or "[" in ptxt)) and not re.search(r"\bLP(?:T)?STR\b", ptxt):
+        return fail("인자 %s 가 char 포인터(배열)가 아니다" % p)
+    if re.search(r"dllexport|\bWINAPI\b|\bCALLBACK\b|\bAPIENTRY\b|extern\s+\"C\"", head):
+        return fail("함수 %s 를 패키지 밖에서 부를 수 있다(dllexport, WINAPI, CALLBACK)" % fname)
+    if mode == "dest":
+        mm = re.search(r"(?<![\w.>*])%s\s*=(?!=)" % re.escape(p), s1[flo:fhi])
+        mv = _scrt_moves(s1, flo, fhi, p) or (" ".join(mm.group(0).split()) if mm else "")
+        if mv:
+            return fail("함수 안에서 인자 %s 를 옮기거나 다시 넣는다(%s)" % (p, mv))
+    n_def = [r for r in ctx.store.q("SELECT name FROM functions WHERE name=? OR name LIKE ? ESCAPE '\\'",
+                                    (short, "%::" + short.replace("_", "\\_").replace("%", "\\%")))
+             if r["name"] == short or r["name"].endswith("::" + short)]
+    if len(n_def) != 1:
+        return fail("이름이 %s 인 함수가 패키지에 %d개다(부르는 곳을 가리지 못한다)" % (short, len(n_def)))
+    for r in ctx.store.q("SELECT path FROM files WHERE lower(path) LIKE '%.def'"):
+        if re.search(r"\b%s\b" % re.escape(short), _read_any(ctx, r["path"]) or ""):
+            return fail("함수 %s 가 .def(%s)에 있다(패키지 밖에서 부른다)" % (short, r["path"]))
+    sizes, ncall = [], 0
+    for crel in _scrt_src_files(ctx):
+        cd = get_doc(ctx, crel)
+        if not cd.ok or short not in cd.text:
+            continue
+        if re.search(r"(?m)^[ \t]*#[ \t]*define\b.*\b%s\b" % re.escape(short), cd.text):
+            return fail("함수 %s 를 매크로(%s)가 부른다" % (short, crel))
+        cb, cs = cd.get_blocks(), cd.struct
+        for m in re.finditer(r"(?<![\w#~])%s\b" % re.escape(short), cs):
+            cfi = block_at(cb, m.start(), kinds=("func",))
+            if cfi < 0:
+                continue                                       # 선언, 정의의 머리, 클래스 본문
+            k = m.end()
+            while k < len(cs) and cs[k].isspace():
+                k += 1
+            b0 = m.start() - 1
+            while b0 >= 0 and cs[b0].isspace():
+                b0 -= 1
+            before = cs[max(0, b0 - 1):b0 + 1]
+            if before == "::":
+                q = re.search(r"([A-Za-z_]\w*)\s*::\s*$", cs[:m.start()])
+                if not cls or (q and q.group(1) != cls):
+                    continue                                   # 다른 클래스(이름공간)의 같은 이름
+            elif (before.endswith(".") or before == "->") and not cls:
+                continue                                       # 다른 객체의 메서드
+            if k >= len(cs) or cs[k] != "(":
+                return fail("함수 %s 의 주소를 쓰는 곳이 있다(%s:%d. 함수 포인터로 부를 수 있다)" % (short, crel, cd.line_of(m.start())))
+            cl = _paren_close(cs, k)
+            args = _split_top(cs, k + 1, cl) if cl > 0 else []
+            if len(args) <= idx:
+                return fail("함수 %s 를 인자가 모자라게 부르는 곳이 있다(%s:%d)" % (short, crel, cd.line_of(m.start())))
+            ncall += 1
+            if ncall > 40:
+                return fail("함수 %s 를 부르는 곳이 40곳을 넘는다" % short)
+            atext = " ".join(cd.text[args[idx][0]:args[idx][1]].split())
+            lits = _c_literals(atext) if mode == "src" else None
+            if lits is not None:
+                ln = _lit_max_len(lits, cd.codec, False)
+                if ln is None:
+                    return fail("%s:%d 에서 넘기는 리터럴의 길이를 정하지 못했다" % (crel, cd.line_of(m.start())))
+                sizes.append(ln + 1)
+                continue
+            sub = _scrt_buf(ctx, crel, cs, cb, cd.inits or (), m.start(), atext, track - {"param"}, mode, 1)
+            if not sub["bytes"]:
+                return fail("%s:%d 에서 넘기는 %s: %s" % (crel, cd.line_of(m.start()), atext[:40], sub["why"] or "크기를 모른다"))
+            sizes.append(sub["bytes"])
+    if not sizes:
+        return fail("함수 %s 를 부르는 곳을 패키지에서 찾지 못했다" % fname)
+    h = _scrt_raw_hit(s1, flo, fhi, [p], mode)
+    if h:
+        return fail("%s 가 바이트 단위 함수에도 쓰인다(%s)" % (p, h))
+    size = min(sizes) if mode == "dest" else max(sizes)
+    R.update(bytes=size, size_expr=str(size), decl=R["decl"] + "; 부르는 곳 %d곳, 넘기는 버퍼 %s바이트" % (ncall, "/".join(str(x) for x in sorted(set(sizes)))))
+    return R
+
+
+def _scrt_src_bytes(ctx, rel, s1, blocks, big, pos, expr, track):
+    """원본 식의 바이트(그 안의 문자열은 바이트-1 자까지). 모르면 None. 목적지와 같은 추적 종류를 쓴다"""
+    try:
+        sub = _scrt_buf(ctx, rel, s1, blocks, big, pos, expr, track, "src")
+    except Exception:
+        return None
+    return sub["bytes"]
+
+
+
 def _char_arr_bytes(ctx, rel, struct1, pos, name, big):
     """(0.14.4) 그 자리에서 보이는 name 이 크기를 아는 char 1차원 배열이면 그 바이트(지역·멤버·전역. 함수 인자와 포인터는 None)"""
     try:
@@ -10300,39 +11045,24 @@ def _char_arr_bytes(ctx, rel, struct1, pos, name, big):
 def _scrt_judge(ctx, rel, aux, big, pos, fname, dest, rest, r=None):
     """(0.14.4) 보안 CRT 호출 하나(옛 호출이든 sLLM 이 바꾼 호출이든)를 바꿔도 동작이 같다고 증명되는가.
     [근거](물음)와 받는 쪽 검사(_scrt_llm_proof)가 이 함수 하나로 판정한다(지침과 검사가 어긋나지 않게).
-    rest: 목적지 다음의 인자 글(크기 인자는 뺀 것). 돌려주는 값: (받지 않는 사유 또는 "", 근거 dict)"""
+    (0.14.5) 목적지와 원본은 _scrt_buf 로 본다. --scrt-track 으로 켠 종류(전역, 2차원, 필드, 포인터, 함수 인자)는 따라가 크기를 증명한다.
+    rest: 목적지 다음의 인자 글(크기 인자는 뺀 것). 돌려주는 값: (받지 않는 사유 또는 "", 근거 dict. size_expr 는 써야 할 크기 인자)"""
     H = "보류(안전성 미입증): "                                 # 증명하지 못한 것은 다시 물어도 증명되지 않는다: 받지 않고 보류
     s1, blocks = aux["struct1"], aux.get("blocks1") or []
+    track = scrt_track(ctx)
     f = {"dest": dest, "fname": fname}
-    if r is None:
-        try:
-            r = lookup_decl(ctx, rel, s1, pos, dest, big)
-        except Exception as ex:
-            return "보류(검사를 하지 못함): %s 의 선언을 찾다 실패(%s)" % (dest, ex), f
-    kind = (r or {}).get("kind")
-    f["kind"], f["decl"] = kind, " ".join(str((r or {}).get("text") or "").split())[:160]
-    if not r or kind not in ("local", "global"):
-        return H + "%s: 대상 %s 가 %s 다(지역 배열과 이 파일 안의 static 배열만 크기와 쓰임을 확인할 수 있다)" % (
-            fname, dest, {"param": "함수 인자(호출한 쪽의 버퍼 크기를 모른다)", "member": "구조체·클래스의 멤버(고정 길이 필드일 수 있다)"}.get(kind, "확인하지 못한 이름")), f
-    if r.get("is_pointer") or not r.get("is_array"):
-        return H + "%s: 대상 %s 가 배열이 아니다(포인터면 가리키는 버퍼의 크기를 모른다)" % (fname, dest), f
-    if kind == "global" and not re.match(r"^\s*(?:(?:const|volatile)\s+)*static\b", r.get("text") or ""):
-        return H + "%s: 대상 %s 가 다른 파일에서도 쓸 수 있는 전역 배열이다(다른 파일의 바이트 단위 쓰임을 확인하지 못함)" % (fname, dest), f
-    dm = re.search(r"\b%s\s*((?:\[[^\]]*\])+)" % re.escape(dest), r.get("text") or "")
-    if not dm or dm.group(1).count("[") != 1 or not re.search(r"\b(?:char|CHAR|TCHAR)\b", (r.get("text") or "")[:dm.start()]):
-        return H + "%s: 대상 %s 가 char 1차원 배열임을 확인하지 못했다" % (fname, dest), f
-    d = get_doc(ctx, rel)
-    size = _scrt_size(dm.group(1)[1:-1], d, ctx)
-    f["size"] = size
-    if not size or size <= 0:
-        return H + "%s: 대상 %s 의 배열 크기(%s)를 숫자로 확인하지 못했다" % (fname, dest, dm.group(1)[1:-1].strip()[:30]), f
-    lo, hi = 0, len(s1)
-    if kind == "local":
-        fi = block_at(blocks, pos, kinds=("func",))
-        if fi >= 0:
-            lo, hi = blocks[fi]["open"], blocks[fi]["close"]
-    uses, lsx = [], _line_starts(s1)
-    for um in re.finditer(r"\b%s\b" % re.escape(dest), s1[pos:hi]):   # 뒤의 쓰임(근거로 보여 준다)
+    try:
+        R = _scrt_buf(ctx, rel, s1, blocks, big, pos, dest, track, "dest")
+    except Exception as ex:
+        return "보류(검사를 하지 못함): %s 를 따라가다 실패(%s: %s)" % (dest, type(ex).__name__, ex), f
+    f.update(kind=R["kind"], decl=R["decl"], size=R["bytes"], size_expr=R["size_expr"], cat=R["cat"], hint=R["hint"])
+    if not R["bytes"]:
+        return H + "%s: 대상 %s" % (fname, R["why"]) + _scrt_track_hint(R["hint"]), f
+    size, d = R["bytes"], get_doc(ctx, rel)
+    fi = block_at(blocks, pos, kinds=("func",))
+    hi = blocks[fi]["close"] if fi >= 0 else len(s1)
+    uses, lsx, base = [], _line_starts(s1), R["base"] or dest
+    for um in re.finditer(r"\b%s\b" % re.escape(base), s1[pos:hi]):   # 뒤의 쓰임(근거로 보여 준다)
         a = s1.rfind("\n", 0, pos + um.start()) + 1
         b = s1.find("\n", pos + um.start())
         line = bisect.bisect_right(lsx, a)
@@ -10342,24 +11072,34 @@ def _scrt_judge(ctx, rel, aux, big, pos, fname, dest, rest, r=None):
         if len(uses) >= 4:
             break
     f["uses"] = uses
-    for rm in _scrt_raw_re().finditer(s1, lo, hi):
-        rc = _paren_close(s1, rm.end() - 1)
-        if rc > 0 and re.search(r"\b%s\b" % re.escape(dest), s1[rm.end():rc]):
-            f["raw"] = s1[rm.start():rm.end()].rstrip("( ")
-            return H + "%s: 대상 %s 가 바이트 단위 함수에도 쓰인다(%s. 끝에 0 이 없는 고정 길이 자료일 수 있다)" % (fname, dest, f["raw"]), f
-    mn, mx, why = _scrt_need(fname, rest, d.codec, lambda nm: _char_arr_bytes(ctx, rel, s1, pos, nm, big))
+    src_info = {}
+
+    def size_of(ex):
+        v = _scrt_src_bytes(ctx, rel, s1, blocks, big, pos, ex, track)
+        if v is None and ex.strip() not in src_info:
+            try:
+                src_info[ex.strip()] = _scrt_buf(ctx, rel, s1, blocks, big, pos, ex, track, "src")
+            except Exception:
+                pass
+        return v
+    mn, mx, why = _scrt_need(fname, rest, d.codec, size_of)
     f.update(mn=mn, mx=mx, why=why)
-    base = fname[:-2] if fname.endswith("_s") else fname
-    if base in ("strcpy",) and rest and not _c_literals(rest[0]):
+    base_fn = fname[:-2] if fname.endswith("_s") else fname
+    if base_fn in ("strcpy",) and rest and not _c_literals(rest[0]):
         a0 = rest[0].strip()
-        sz0 = _char_arr_bytes(ctx, rel, s1, pos, a0, big) if re.fullmatch(r"[A-Za-z_]\w*", a0) else None
-        f["src"] = ("%s: 크기 %d 인 char 배열(최대 %d자)" % (a0, sz0, sz0 - 1)) if sz0 else ("%s: 길이를 모름(포인터, 함수 인자, 크기를 모르는 배열, 식)" % a0[:40])
+        sz0 = size_of(a0)
+        si = src_info.get(" ".join(a0.split())) or src_info.get(a0) or {}
+        f["src"] = ("%s: 크기 %d 인 char 배열(최대 %d자)" % (a0, sz0, sz0 - 1)) if sz0 else (
+            "%s: 길이를 모름(%s)" % (a0[:40], (si.get("why") or "포인터, 함수 인자, 크기를 모르는 배열, 식")[:120]))
+        if not sz0 and si.get("hint"):
+            f["src_hint"] = si["hint"]
     if mn is not None and mn + 1 > size:
-        return "보류(원래 코드가 넘침 의심): %s: 쓸 내용의 최소 %d바이트와 NUL 도 배열 %s(%d바이트)에 들어가지 않는다" % (fname, mn, dest, size), f
+        return "보류(원래 코드가 넘침 의심): %s: 쓸 내용의 최소 %d바이트와 NUL 도 %s(%d바이트)에 들어가지 않는다" % (fname, mn, dest, size), f
     if mx is None:
-        return H + "%s: %s" % (fname, why), f
+        hint = f.get("src_hint") or next((v.get("hint") for v in src_info.values() if v.get("hint")), "")
+        return H + "%s: %s" % (fname, why) + _scrt_track_hint(hint), f
     if mx + 1 > size:
-        return H + "%s: 쓸 내용의 최대 %d바이트와 NUL 이 배열 %s(%d바이트)에 들어가지 않을 수 있다" % (fname, mx, dest, size), f
+        return H + "%s: 쓸 내용의 최대 %d바이트와 NUL 이 %s(%d바이트)에 들어가지 않을 수 있다" % (fname, mx, dest, size), f
     return "", f
 
 
@@ -10400,19 +11140,18 @@ def _scrt_evidence(ctx, rel, aux, big, text1, ls1, members, vline_of, holds=None
                 continue
             dest = text1[parts[k][0]:parts[k][1]].strip()
             head = "- %s%s" % (("%d번째 줄 " % vl) if vl else "", call)
-            if not re.fullmatch(r"[A-Za-z_]\w*", dest):
-                out.append(head + ": 바꾸지 않는다(HOLD). 목적지가 이름 하나가 아니다(필드나 버퍼의 중간 위치)")
-                why_line.append("보류(안전성 미입증): %s: 목적지 %s 가 이름 하나가 아니다(멤버 필드나 버퍼의 중간 위치. 크기와 끝의 0 을 확인하지 못함)" % (name, dest[:40]))
-                continue
             try:
                 why, f = _scrt_judge(ctx, rel, aux, big, m.start(), name, dest, [text1[x:y] for x, y in parts[k + 1:]])
             except Exception as ex:
                 why, f = "보류(검사를 하지 못함): %s" % type(ex).__name__, {}
             facts = []
             if f.get("decl"):
-                facts.append("목적지 %s = %s(%s%s)" % (dest, f["decl"][:90], {"local": "지역", "global": "전역", "param": "함수 인자",
-                                                                               "member": "멤버"}.get(f.get("kind"), f.get("kind") or "?"),
+                facts.append("목적지 %s = %s(%s%s)" % (dest, f["decl"][:110], {"local": "지역", "global": "전역", "param": "함수 인자",
+                                                                               "member": "멤버", "field": "필드"}.get(f.get("kind"), f.get("kind") or "?"),
                                                     (", %d바이트" % f["size"]) if f.get("size") else ""))
+            if f.get("cat"):
+                facts.append(("따라가 확인함(--scrt-track %s, 위험도 %s)" if not why else "따라가 봤으나 증명하지 못함(--scrt-track %s, 위험도 %s)")
+                             % (f["cat"], SCRT_TRACK[f["cat"]][0]))
             if f.get("src"):
                 facts.append("원본 " + f["src"])
             if f.get("mx") is not None:
@@ -10421,7 +11160,7 @@ def _scrt_evidence(ctx, rel, aux, big, text1, ls1, members, vline_of, holds=None
                 facts.append(f["why"])
             if f.get("uses"):
                 facts.append("뒤의 쓰임: " + " / ".join("%s" % u[1][:70] for u in f["uses"][:3]))
-            verdict = "바꿀 수 있다(크기 인자는 sizeof(%s))" % dest if not why else "바꾸지 않는다(HOLD). " + why.split(": ", 1)[-1]
+            verdict = "바꿀 수 있다(크기 인자는 %s)" % (f.get("size_expr") or "sizeof(%s)" % dest) if not why else "바꾸지 않는다(HOLD). " + why.split(": ", 1)[-1]
             out.append("%s: %s. 근거: %s" % (head, verdict, "; ".join(facts) or "-"))
             if why:
                 why_line.append(why if why.startswith("보류(") else "보류(안전성 미입증): " + why)
@@ -10442,6 +11181,21 @@ def _scrt_llm_proof(ctx, t, aux, e, m, new, k, args, raw_args, dest, r):
     돌려주는 값: 받지 않는 사유(증명되면 "")"""
     rest = [x for q, x in enumerate(raw_args or []) if q > k + 1]
     why, f = _scrt_judge(ctx, t["path"], aux, (t.get("plan") or {}).get("big") or (), e["start"], new, dest, rest, r)   # (0.14.4) [근거]와 같은 판정
+    if not why:                                                # (0.14.5) 크기 인자가 판정의 것과 같은가
+        want, got = " ".join((f.get("size_expr") or "sizeof(%s)" % dest).split()), " ".join((args[k + 1] if len(args) > k + 1 else "").split())
+        nz = lambda x: re.sub(r"\s+", "", x)
+        ok = nz(got) == nz(want) or (want.startswith("sizeof(") and nz(got) == nz("_countof(" + want[7:]))
+        if not ok and not want.startswith("sizeof("):
+            ok = _scrt_size(got, get_doc(ctx, t["path"]), ctx) == f.get("size")
+        if not ok:
+            why = "%s: 크기 인자는 %s 여야 한다(%s 를 썼다)" % (new, want, got[:30])
+        elif f.get("cat"):
+            stat = ctx.__dict__.setdefault("_scrt_track_ok", {})
+            stat[f["cat"]] = stat.get(f["cat"], 0) + 1
+            try:
+                ctx.store.set_meta("scrt_track_ok", stat)
+            except Exception:
+                pass
     LOG6.trace("C46", "sLLM검사 %s %s(%s) 판정=%s 근거=%s" % (t["path"], new, dest, why or "받음", _tv(f, 300)))
     return why
 
@@ -10507,6 +11261,18 @@ def _secure_convert_check(ctx, t, edits):
                 why.append("%s: 인자의 수가 맞지 않는다" % new)
                 continue
             dest, size = args[k], args[k + 1]
+            track = scrt_track(ctx)                            # (0.14.5) 추적을 켜면 꼴 검사는 판정 함수가 맡는다
+            if track and not (re.match(r"^[A-Za-z_]\w*$", dest) and re.match(r"^(?:sizeof|_countof)\s*\(\s*%s\s*\)$" % re.escape(dest), size)):
+                j = cl + 1
+                while j < len(after) and after[j].isspace():
+                    j += 1
+                if j >= len(after) or after[j] != ";" or not _is_plain_stmt(after, m.start()):
+                    why.append("%s: 반환값을 쓰거나 다른 식 안에 있는 호출이다(보안 함수는 반환 타입과 실패 처리가 다르다)" % new)
+                    continue
+                proof = _scrt_llm_proof(ctx, t, aux, e, m, new, k, args, raw_args, " ".join(dest.split()), None)
+                if proof:
+                    why.append(proof)
+                continue
             if not re.match(r"^[A-Za-z_]\w*$", dest):
                 why.append("%s: 대상(%s)이 이름 하나가 아니다. 구조체의 필드나 버퍼의 중간 위치는 끝에 0 이 들어갈 자리가 없을 수 있다" % (new, dest[:30]))
                 continue
@@ -10557,7 +11323,9 @@ def _blocked_header_lines(ctx):
         if any(k == "backup" for _p, k, _s in hit):
             what = "백업으로 보여 뺀 파일이다(%s). 쓰는 파일이면 --backups keep 으로 돌리거나 이름을 바꾼다" % next(p for p, k, _s in hit if k == "backup")
         elif hit:
-            what = "패키지 안에 있다(%s). 프로젝트의 include 경로가 이 폴더를 가리키지 않거나, 경로에 풀지 못한 매크로($(...))가 있다" % hit[0][0]
+            what = ("패키지 안에 같은 이름이 %d곳 있다(%s%s). 컴파일한 파일의 폴더와 프로젝트의 include 폴더(/I) 가운데 어디에도 이 파일이 없다. "
+                    "/I 목록은 logs/trace.log 의 C30(cl 명령), 풀지 못한 include 폴더는 project_settings.md 에 있다"
+                    % (len(hit), ", ".join(p for p, _k, _s in hit[:5]), " 외" if len(hit) > 5 else ""))
         elif base.endswith(("_i.h", "_h.h", "_p.h", ".tlh", ".tli")):
             what = "빌드할 때 만들어지는 파일로 보인다(MIDL, #import). 한 번 빌드한 뒤의 폴더에서 돌리면 찾는다"
         else:
@@ -14735,6 +15503,10 @@ def _handle_response(ctx, t, ok, content, kind=""):
         byi = _drop_why_by_issue(t, dropped)                    # (0.14.3) 곳마다 사유를 나눈다
         mem = [i for _l, i in t["plan"]["members"]]
         held = [i for i in mem if byi.get(i["id"]) and all(_is_hold_reason(w) for w in byi[i["id"]])]
+        for i in mem:                                           # (0.14.5) 블록이 없는 줄이라도 도구가 [근거]에서 보류로 판정했으면 보류
+            if i not in held and i["id"] in (t.get("scrt_hold") or {}):   # 모델이 틀린 꼴로 바꿨어도 도구의 판정이 앞선다
+                byi[i["id"]] = [t["scrt_hold"][i["id"]]]
+                held.append(i)
         soft_rest = not int(ctx.cfg["limits"].get("soft_retry", 0) or 0) and all(
             i["source"] != "request" and (ctx.rule_by_id.get(i["rule_id"]) or {}).get("soft") for i in mem if i not in held)
         if held and soft_rest:                                  # 다시 물어도 증명되지 않는 곳과 설정으로 해결되는 곳뿐: 다시 묻지 않는다
@@ -14754,6 +15526,9 @@ def _handle_response(ctx, t, ok, content, kind=""):
             mem = [i for _l, i in t["plan"]["members"]]
             if all(i["source"] != "request" and (ctx.rule_by_id.get(i["rule_id"]) or {}).get("soft") for i in mem):
                 for i in mem:                                  # (0.11.4) 규칙의 줄만: 설정으로 해결(수동 검토 목록에서 따로 적는다)
+                    if i["id"] in (t.get("scrt_hold") or {}):   # (0.14.5) 도구가 [근거]에서 보류로 판정한 줄은 보류
+                        st.x("UPDATE issues SET status='manual', note=? WHERE id=?", (_hold_note(ctx, i, [t["scrt_hold"][i["id"]]]), i["id"]))
+                        continue
                     st.x("UPDATE issues SET status='skipped', note=? WHERE id=?",
                          (("설정으로 해결: sLLM 의 제안을 받지 않았다(%s). 이 줄의 경고는 project_settings.md 의 설정(%s)으로 끈다"
                            % (msg, SOFT_SETTING.get(i["rule_id"], "프로젝트 설정")))[:600], i["id"]))
@@ -15016,14 +15791,19 @@ def _compile_flags(ctx, rel):
     own = _project_of(ctx).get(norm_rel(rel).lower())          # (0.10.8) 이 파일을 실은 프로젝트(항목 경로를 패키지의 파일에 맞춰 찾은 것)
     if own in projects:
         return pick_config(projects[own]), os.path.dirname(own)
-    for pf, proj in projects.items():
+    near = -1
+    for pf, proj in sorted(projects.items()):
         pdir = os.path.dirname(pf)
         files = {norm_rel(os.path.normpath(os.path.join(pdir, f))).lower() for f in proj.get("files", [])}
         if rel.lower() in files:
             best, best_dir = proj, pdir
             break
-        if best is None:
-            best, best_dir = proj, pdir
+        n = _dir_near(norm_rel(pdir), posixpath.dirname(norm_rel(rel)))   # (0.14.5) 첫 프로젝트가 아니라 폴더가 가장 가까운 프로젝트
+        if n > near:
+            best, best_dir, near = proj, pdir, n
+    else:
+        if best is not None:
+            LOGB.trace("C32", "프로젝트없음 %s -> 가장 가까운 프로젝트 폴더 %s(같은 단계 %d)" % (rel, best_dir or "(루트)", near))
     cfg = pick_config(best) if best else None
     return cfg, best_dir
 
@@ -15224,7 +16004,7 @@ def _compile_run1(ctx, plan, cfg, pdir, cache_key, tag):
         root = ctx.p(*base)
         orig_proj = os.path.join(ctx.package, *pdir.split("/")) if pdir else ctx.package
         orig_src = os.path.dirname(os.path.join(ctx.package, *rel.split("/")))
-        flags = cl_flags_for(ctx.env, cfg, os.path.join(root, *pdir.split("/")) if pdir else root, orig_proj, (orig_src,))
+        flags = cl_flags_for(ctx.env, cfg, os.path.join(root, *pdir.split("/")) if pdir else root, orig_proj, (orig_src,), roots=(root, ctx.package))
         src = os.path.join(root, *rel.split("/"))
         key = _cc_key(ctx, root, rel, flags, plan["arch"])     # (0.14.0) 같은 입력(도구, 옵션, 소스와 닿는 헤더의 내용)이면 같은 결과
         hit = _cc_get(ctx, key)
@@ -15931,6 +16711,10 @@ def s9_report(ctx):
         (r["rule_id"], r["tier"], r["n"], r["fixed"] or 0, r["absorbed"] or 0, r["manual"] or 0) for r in rstat])
     R += ["", "단계별 상태:", ""] + _table(["단계", "상태", "건수"], [(r["tier"], r["status"], r["n"]) for r in istat])
     R += _safe_lines(ctx, "보고서의 처리 단계별 집계", _stage_report_lines, ctx)
+    try:
+        write_unchanged_list(ctx)                              # (0.14.5) 곳마다의 미수정 목록
+    except Exception as e:
+        LOG9.warn("미수정 목록(out/unchanged_list.md)을 쓰지 못함: %s" % e)
     _est = {"verified": "verified(컴파일 통과)", "static_ok": "static_ok(정적 검사만, 컴파일 미수행)"}
     R += ["", "## 5. 수정 레코드", ""] + (_table(["출처", "상태", "건수"], [(r["origin"], _est.get(r["status"], r["status"]), r["n"]) for r in estat])
                                        if estat else ["없음."])
@@ -18259,6 +19043,10 @@ def build_parser():
                         "propagate: 사이드이펙트가 난 곳(호출, 선언, 정의)까지 sLLM 이 함께 고친다. --only 범위 밖 파일도 영향받는 줄만 고친다. "
                         "하나라도 못 고치면 처음 수정까지 모두 되돌린다. "
                         "패키지 밖에서 쓰는 선언(dllexport, extern \"C\", .def), 같은 이름이 여러 곳인 것, 고칠 수 없는 파일은 전파하지 않고 막는다")
+    r.add_argument("--scrt-track", dest="scrt_track", default=None, metavar="종류=true|false,...",
+                   help="보안 함수(strcpy_s 등) 변환에서 바로 보류하던 조건을 따라가 볼지. 종류: global(낮음) elem2d(낮음) member(중간) pointer(중간) "
+                        "param(높음), all, none. 예: member=true,param=false 또는 member,pointer. 기본은 모두 false(바로 보류). "
+                        "켠 종류는 선언·정의·호출을 따라가 크기와 바이트 단위 쓰임을 확인하고, 증명되면 받는다")
     r.add_argument("--post-check", dest="post_check", choices=["false", "true"], default=None,
                    help="수정 뒤 검사. 컴파일 검사를 할 수 없는 파일(컴파일러 없음, 원본이 헤더를 못 엶, 헤더 파일)의 수정 범위 모두를 sLLM 이 재검토한다. "
                         "false(기본): 하지 않는다. 컴파일할 수 있는 파일은 옵션과 관계없이 병합 결과를 미리 컴파일한다. "
