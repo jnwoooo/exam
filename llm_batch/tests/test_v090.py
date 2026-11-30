@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+os.environ["VUPDATE_PREJUDGE"] = "0"   # (0.14.6) 이 시험은 sLLM 에 보낸 보안 함수 줄을 받는 쪽 검사가 판정하는 것을 본다(미리 판정은 test_v144·v146)
 
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
@@ -505,8 +506,8 @@ code, text = cli(*BASE, "--package", pkg, "--llm-endpoint", m.url, "--ask", "모
 m.close()
 plan = json.loads(out_of(os.path.join(work, "s2c"), "ask_plan.json") or "{}")
 i0 = ((plan.get("asks") or [{}])[0].get("intents") or [{}])[0]
-check("요청문: 이름 없이 구문만 받으면 그 구문의 머리 줄이 대상이 되고, 모델이 고치지 않으면 그대로 둠",
-      i0.get("sites") == 2 and code == 0 and any("if (a > 3) {" in p and "if (i == 2)" in p for p in m.prompts if "BEGIN CODE" in p))
+check("요청문: 이름 없이 구문만 받으면 그 구문의 머리 줄이 대상이 되고, 모델이 사유 없이 고치지 않으면(두 번) 코드는 그대로 두고 '요청 미충족'으로 남김(0.14.6)",
+      i0.get("sites") == 2 and code == 1 and "요청 미충족" in out_of(os.path.join(work, "s2c"), "manual_review.md") and any("if (a > 3) {" in p and "if (i == 2)" in p for p in m.prompts if "BEGIN CODE" in p))
 
 cfgk = os.path.join(work, "check_over.json")
 with open(cfgk, "w", encoding="utf-8") as fh:

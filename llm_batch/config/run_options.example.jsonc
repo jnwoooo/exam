@@ -1,0 +1,161 @@
+// vupdate 0.14.6 의 run 옵션 예시. Invoke-VupdateJson.ps1 -Options 이 파일 로 실행한다.
+// 꼴: "옵션": 값. 줄 전체가 // 로 시작하는 줄은 설명이다(PowerShell 이 읽기 전에 뺀다. 값 뒤에 // 를 붙이지 않는다).
+// null 이나 "" 는 주지 않은 것이다. 켬/끔 옵션은 true/false. 여러 번 주는 옵션(ask, only, exclude, disable-rule)은 ["…", "…"].
+// 경로의 역슬래시는 두 번(\\) 쓰거나 / 를 쓴다. 요청문(ask)은 실제 요청 글을 그대로 적는다.
+{
+  // --console-encoding
+  //   콘솔 출력 인코딩(예: utf-8). 생략하면 시스템 기본값
+  //   (run 앞에 붙는 공통 옵션)
+  "console-encoding": null,
+  // --verbose (켬/끔: true 면 켠다)
+  //   콘솔에도 상세(DEBUG) 로그 출력
+  //   (run 앞에 붙는 공통 옵션)
+  "verbose": false,
+  // --package
+  //   대상 패키지 폴더
+  "package": "D:/src/PKG_A",
+  // --from-vs
+  //   원본 VS 제품 연도(예: 2008)
+  "from-vs": "2008",
+  // --to-vs
+  //   대상 VS 제품 연도(예: 2022)
+  "to-vs": "2022",
+  // --cpp-standard
+  //   C++ 언어 표준(c++14, c++17, c++20). 기본 c++14
+  "cpp-standard": null,
+  // --platform
+  //   대상 플랫폼(keep, x86, x64). 기본 keep. x64 면 64비트 규칙이 켜진다
+  "platform": null,
+  // --conformance
+  //   준수 모드 /permissive- (off, on). 기본 off
+  "conformance": null,
+  // --charset
+  //   문자셋(keep, mbcs, unicode). 기본 keep
+  "charset": null,
+  // --deprecated
+  //   사용 중단 경고 처리(suppress: 설정으로 끈다, fix: 코드를 고친다). 기본 suppress
+  "deprecated": null,
+  // --from-os
+  //   원본 OS(선택). 예: "Windows 7"
+  "from-os": null,
+  // --to-os
+  //   대상 OS(선택). 예: "Windows 11". 주면 sLLM 요청의 [환경]과 보고서에 들어가고, 낮은 WINVER 를 이 OS 의 값으로 올린다
+  "to-os": null,
+  // --from-db
+  //   원본 DB(선택). 예: "Oracle 11g". SQL Server 는 판(2008, 2008R2, 2012 … 2025)을 주면 판별 규칙이 켜진다
+  "from-db": null,
+  // --to-db
+  //   대상 DB(선택). 예: "Oracle 19c". 주면 sLLM 요청의 [환경]과 보고서에 들어간다. 규칙의 조건(when 의 db)으로도 쓸 수 있다
+  "to-db": null,
+  // --request
+  //   요청사항(파일 경로 또는 config/requests 안의 이름)
+  "request": null,
+  // --ask (여러 개: 배열)
+  //   요청문. 정해진 형식 없이 하려는 일을 글로 적는다(예: "WriteLog 호출에 줄 번호 인자를 추가하고 g_data 배열을 구조체로 바꾼다"). 글을 그대로 sLLM 에 보내 의도별로 나누고, 
+  //   그 결과로 코드에서 대상을 찾아 의도별로 수정 요청을 보낸다. 분석 결과는 out/ask_plan.json 에 남는다. 여러 번 줄 수 있다(각각 따로 분석한다)
+  "ask": ["WriteLog 호출에 줄 번호 인자(__LINE__)를 추가한다", "g_data 배열을 구조체 배열로 바꾼다"],
+  // --ask-file
+  //   요청문 파일. 파일 전체를 요청 하나로 본다(# 으로 시작하는 줄은 뺀다)
+  "ask-file": null,
+  // --from-cpp-standard
+  //   원본 쪽 C++ 언어 표준(예: c++17). 주면 원본에서 이미 겪은 언어 표준 규칙을 끈다
+  "from-cpp-standard": null,
+  // --exceptions
+  //   예외 파일(끌 규칙, 제외할 파일과 줄, 고유 매크로). 예: config/EXAMPLE_exceptions.json
+  "exceptions": null,
+  // --disable-rule (여러 개: 배열)
+  //   이 규칙을 끈다. 여러 번 주거나 쉼표로 잇는다
+  "disable-rule": null,
+  // --only (여러 개: 배열)
+  //   처리할 파일 범위. 패키지 기준 경로의 와일드카드. 여러 번 또는 쉼표로. 예: Src/Net/*
+  "only": null,
+  // --exclude (여러 개: 배열)
+  //   처리에서 뺄 파일 범위. 예: ThirdParty/*
+  "exclude": null,
+  // --ask-match
+  //   요청문의 이름을 코드에서 찾는 범위. 1(기본): 정확히 같은 이름만. 2: 대소문자만 다른 이름까지(tc -> TC). 3: 그 낱말이 든 모든 이름까지(tc -> szTc, m_nTc, MES_
+  //   TC. 낱말 검색도 함수 이름에서 모든 이름으로 넓어진다). 4: 그 글자가 들어 있는 모든 이름까지. 넓힐수록 관계없는 이름이 섞인다. 무엇이 잡혔는지 out/ask_trace.md 에서 본다
+  "ask-match": null,
+  // --impact
+  //   수정의 영향도. 수정 전후의 선언(함수 머리, 전역 변수, 매크로, 구조체)을 견주어 인터페이스 변경을 판정한다. report(기본): 받고 out/impact.md 에 목록만 낸다. limit: 
+  //   사이드이펙트(다른 곳이 쓰는 선언의 변경)를 만드는 sLLM 수정은 넣지 않는다. 선언을 바꾸지 않는 방법으로 다시 묻고, 안 되면 고치지 않고 수동 검토와 보고서에 남긴다. propagate: 사
+  //   이드이펙트가 난 곳(호출, 선언, 정의)까지 sLLM 이 함께 고친다. --only 범위 밖 파일도 영향받는 줄만 고친다. 하나라도 못 고치면 처음 수정까지 모두 되돌린다. 패키지 밖에서 쓰는 선언
+  //   (dllexport, extern "C", .def), 같은 이름이 여러 곳인 것, 고칠 수 없는 파일은 전파하지 않고 막는다
+  //   고를 수 있는 값: report, limit, propagate
+  "impact": null,
+  // --scrt-track
+  //   보안 함수(strcpy_s 등) 변환에서 바로 보류하던 조건을 따라가 볼지. 종류: global(낮음) elem2d(낮음) member(중간) pointer(중간) param(높음), all, no
+  //   ne. 예: member=true,param=false 또는 member,pointer. 기본은 모두 false(바로 보류). 켠 종류는 선언·정의·호출을 따라가 크기와 바이트 단위 쓰임을 확인하고
+  //   , 증명되면 받는다
+  "scrt-track": null,
+  // --post-check
+  //   수정 뒤 검사. 컴파일 검사를 할 수 없는 파일(컴파일러 없음, 원본이 헤더를 못 엶, 헤더 파일)의 수정 범위 모두를 sLLM 이 재검토한다. false(기본): 하지 않는다. 컴파일할 수 있는 
+  //   파일은 옵션과 관계없이 병합 결과를 미리 컴파일한다. 검사에서 걸린 sLLM 수정은 옵션과 관계없이 오류를 붙여 한 번 더 고치게 하고, 또 걸리면 빼고 수동 검토로 둔다
+  //   고를 수 있는 값: false, true
+  "post-check": null,
+  // --force-fix
+  //   모델이 요청한 정의(NEED_CONTEXT)를 도구가 찾지 못했을 때. false(기본): 수동 검토로 둔다. true: 정의가 없다고 알리고 그 이름의 타입·크기·필드에 기대지 않는 수정만 하라고
+  //    다시 묻는다. 그 이름에 sizeof·필드 접근·캐스팅을 새로 붙인 수정은 받지 않고, 받은 수정은 '근거 없이 강제 수정'으로 표시한다. 구조 분석과 보안 CRT 변환의 근거 검사는 바꾸지 않는
+  //   다
+  //   고를 수 있는 값: false, true
+  "force-fix": null,
+  // --backups
+  //   백업으로 보이는 폴더와 파일(bak, backup, 백업, 복사본, old 폴더, _old·날짜를 붙인 사본 등)의 처리. skip(기본): 처리 대상에서 빼고 out/backup_excluded.
+  //   md 에 목록을 낸다. keep: 빼지 않는다
+  //   고를 수 있는 값: skip, keep
+  "backups": null,
+  // --server-config
+  //   서버 설정 파일. 기본 config/server.json
+  "server-config": null,
+  // --rules
+  //   추가 규칙 파일. 기본 config/rules.json
+  "rules": null,
+  // --llm-endpoint
+  //   sLLM 주소. 없으면 환경변수 VUPDATE_LLM_ENDPOINT, 그다음 서버 설정의 값
+  "llm-endpoint": null,
+  // --max-parallel
+  //   sLLM 동시 요청 수. 서버 설정의 허용 동시 수(llm.max_parallel) 이하로만 적용된다
+  "max-parallel": null,
+  // --max-calls
+  //   이번 실행에서 sLLM 에 보낼 호출 수의 상한. 다 쓰면 남은 작업을 대기로 두고 끝낸다(종료 코드 4). 남은 것은 out/retry_list.md 의 F1 로 오르고 --retry 로 보낸다
+  "max-calls": null,
+  // --out
+  //   실행 폴더를 만들 위치. 기본 ./runs
+  "out": null,
+  // --dry-run (켬/끔: true 면 켠다)
+  //   탐지까지만 수행(S0~S2)하고 보고
+  "dry-run": false,
+  // --retry
+  //   (0.14.0) 끝난 실행 폴더. 그 실행의 out/retry_list.md 에서 '- 다시: 예'로 고른 실패 주제만 sLLM 에 다시 묻는다. 결과는 새 실행 폴더(기준 폴더 이름_r1, _r2
+  //    …)에 나온다. 패키지, 환경값, 요청, 옵션은 기준 실행의 값을 쓴다(바꿀 수 있는 것: --max-calls, --max-parallel, --compile-parallel, --llm-end
+  //   point. --impact, --force-fix 는 다시 묻는 곳에만 쓴다(설정 때문에 막힌 F6 주제). 스냅샷은 원본 패키지에서 다시 만든다(원본이 바뀌었으면 재처리하지 않는다))
+  "retry": null,
+  // --retry-list
+  //   고친 재처리 목록 파일. 기본은 --retry 폴더의 out/retry_list.md
+  "retry-list": null,
+  // --no-compile (켬/끔: true 면 켠다)
+  //   컴파일 검사를 하지 않음
+  "no-compile": false,
+  // --no-llm (켬/끔: true 면 켠다)
+  //   sLLM 을 쓰지 않는다. 규칙 수정만 하고 sLLM 대상은 수동 검토로 보낸다(요청문도 분석하지 못한다)
+  "no-llm": false,
+  // --db-compat
+  //   (0.14.6) DB(SQL Server 2008~2025) 규칙의 처리 깊이. 1: 설정·수동 목록만, 2: 1 + 기계적 변환(연결 문자열의 SNAC 드라이버 이름), 3: 2 + 남은 것을 s
+  //   LLM 에(없어진 T-SQL 구문 등). 주지 않으면 --compat-llm 을 따른다. --from-db, --to-db 에 SQL Server 판을 줄 때만 켜진다
+  "db-compat": null,
+  // --compat-llm
+  //   환경 호환성 항목의 처리 깊이. 위 단계는 아래 단계의 일을 모두 한다. 1(기본): 기계적 변경만 한다(규칙의 수정과 설정 처리). 규칙이 고치지 못한 것은 수동 검토 목록에 올린다. 2: 1 에
+  //    더해, 선언을 읽어 판정하는 기계적 변환까지 한다(같은 함수의 char 지역 배열에 쓰는 strcpy, strcat, sprintf 를 보안 CRT 함수로. sLLM 을 쓰지 않는다). 3: 2 
+  //   에 더해, 기계적 변경 뒤에 남은 항목을 sLLM 의 판단에 맡긴다(고치지 않으면 컴파일되지 않는 것: 없어진 gets, x64 의 SetWindowLong 등. 그리고 남은 사용 중단 경고 줄: 
+  //   보안 CRT, Winsock). 3 은 호출이 늘 수 있으니 --max-calls 와 함께 쓴다
+  "compat-llm": "3",
+  // --compile-parallel
+  //   컴파일 검사 동시 수. 0 은 CPU 수에 맞춤(기본)
+  "compile-parallel": null,
+  // --vs-path
+  //   Visual Studio 설치 폴더 직접 지정(자동 탐지가 틀릴 때). 환경변수 VUPDATE_VS_PATH 도 된다
+  "vs-path": null,
+  // --sdk-path
+  //   Windows SDK 폴더 직접 지정(예: ...\Windows Kits\10 또는 그 아래의 판 폴더). 환경변수 VUPDATE_SDK_PATH 도 된다
+  "sdk-path": null
+}

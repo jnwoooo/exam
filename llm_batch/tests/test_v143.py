@@ -378,6 +378,7 @@ void A1(const char* s)
 }
 """
 pkg = make_pkg("V143", (("Src/C.cpp", SRC),))
+os.environ["VUPDATE_PREJUDGE"] = "0"                       # (0.14.6) 이 시험은 보낸 줄을 받는 쪽 검사가 판정하는지 본다(미리 판정을 끈다)
 m = Mock(to_s)
 r = run("b", pkg, m, compat_llm=3, no_compile=True)
 m.close()

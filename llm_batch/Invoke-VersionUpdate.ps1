@@ -20,6 +20,9 @@
   .\Invoke-VersionUpdate.ps1 -Package D:\src\PKG_A -FromVs 2008 -ToVs 2022 -FromOs "Windows 7" -ToOs "Windows 11" -FromDb "Oracle 11g" -ToDb "Oracle 19c"
   (OS 와 DB 의 원본/대상. 선택이다. sLLM 요청의 [환경]과 보고서에 들어가고, 낮은 WINVER 를 대상 OS 의 값으로 올린다)
 .EXAMPLE
+  .\Invoke-VersionUpdate.ps1 -Package D:\src\PKG_A -FromVs 2008 -ToVs 2022 -FromDb 2008 -ToDb 2025 -DbCompat 3
+  (SQL Server 판의 규칙. 1 설정·수동 목록, 2 기계적 변환, 3 남은 것을 sLLM 에. 옵션 전체를 JSON 으로 주려면 Invoke-VupdateJson.ps1)
+.EXAMPLE
   .\Invoke-VersionUpdate.ps1 -Package D:\src\PKG_A -FromVs 2008 -ToVs 2022 -Backups keep
   (백업으로 보이는 폴더와 파일도 처리한다. 주지 않으면 skip: 빼고 out\backup_excluded.md 에 목록을 낸다)
 .EXAMPLE
@@ -49,6 +52,8 @@ param(
     [string]$ToOs,
     [string]$FromDb,
     [string]$ToDb,
+    [string]$DbCompat,
+    [string]$ScrtTrack,
     [string]$Request,
     [string[]]$Ask,
     [string]$AskFile,
@@ -117,6 +122,8 @@ if ($AskMatch)    { $a += @("--ask-match", $AskMatch) }
 if ($ForceFix)    { $a += @("--force-fix", $ForceFix) }
 if ($Impact)      { $a += @("--impact", $Impact) }
 if ($PostCheck)   { $a += @("--post-check", $PostCheck) }
+if ($ScrtTrack)   { $a += @("--scrt-track", $ScrtTrack) }
+if ($DbCompat)    { $a += @("--db-compat", $DbCompat) }
 if ($LlmEndpoint) { $a += @("--llm-endpoint", $LlmEndpoint) }
 if ($MaxParallel -gt 0) { $a += @("--max-parallel", "$MaxParallel") }
 if ($CompileParallel -ge 0) { $a += @("--compile-parallel", "$CompileParallel") }

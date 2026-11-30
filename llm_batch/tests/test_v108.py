@@ -513,7 +513,9 @@ int main()
 """
 pk2 = make_pkg("DUP", (("mes/MesDef.h", MES_H), ("mes/MesProc.cpp", MES_CPP), ("plc/PlcDef.h", PLC_H), ("plc/PlcProc.cpp", PLC_CPP), ("etc/Other.cpp", ETC_CPP)))
 mock = Mock(lambda user: "NO_CHANGE")
+os.environ["VUPDATE_PREJUDGE"] = "0"                       # (0.14.6) 필드 목적지 줄도 보내야 [참고: 선언]을 볼 수 있다
 r2 = run("dup", pk2, mock, request=request("req2.json", [{"id": "REQ-BUF", "type": "buffer_fields", "cast": "add", "method": "local_copy"}]))
+os.environ.pop("VUPDATE_PREJUDGE", None)
 mock.close()
 mes, plc, etc, scan2 = changed(r2, "mes/MesProc.cpp"), changed(r2, "plc/PlcProc.cpp"), changed(r2, "etc/Other.cpp"), r2["scan"]
 check("같은 이름의 정의: 이름을 버리지 않고 파일마다 고른다고 로그에 남김", "같은 이름의 정의가 여러 곳에 있는 이름" in r2["log"] and "TC_BODY 2곳" in r2["log"])

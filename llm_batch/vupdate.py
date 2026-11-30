@@ -142,7 +142,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.14.5"
+VERSION = "0.14.6"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -454,6 +454,8 @@ DEFAULT_SERVER = {
         "ask_max_candidates": 600,   # 요청문: 낱말로 고른 후보 이름의 최대 수(많이 쓰인 순서로 자른다)
         "ask_check_over": 8,         # 요청문: 낱말로 고른 후보가 이 수를 넘으면 sLLM 에 번호로 추리게 한다. 0 이면 묻지 않고 전부 대상으로 한다
         "scrt_track": {"global": False, "elem2d": False, "member": False, "pointer": False, "param": False},   # (0.14.5) 보안 함수 보류 조건의 추적. --scrt-track
+        "llm_prejudge": True,        # (0.14.6) 도구가 [근거]로 이미 판정한 보안 함수 줄(보류, 고칠 대상 아님)은 sLLM 에 보내지 않는다
+        "db_odbc_driver": "ODBC Driver 17 for SQL Server",   # (0.14.6) R-T2-DB-ODBC-SNAC 가 SNAC 대신 넣는 드라이버(17 은 암호화 기본값이 SNAC 와 같다)
         "impact_mode": "report",     # (0.11.0) 수정의 영향도: report(받고 목록만) / limit(바깥에 영향을 주는 sLLM 수정을 막음) / propagate(영향받는 곳까지 고침). --impact
         "post_check": False,         # (0.11.0) 빌드로 확인할 수 없는 파일의 수정을 sLLM 이 재검토한다. --post-check
         "force_fix": False,          # (0.11.0) 모델이 요청한 정의를 찾지 못했을 때: False 면 수동 검토로, True 면 그 이름에 기대지 않는 수정만 하라고 다시 묻는다(--force-fix)
@@ -617,7 +619,14 @@ def build_env(args):
         "os": {"from": _env_text(args, "from_os"), "to": _env_text(args, "to_os")},
         "compat": compat_level_of(getattr(args, "compat_llm", None)),     # 환경 호환성 항목의 처리 깊이(1, 2, 3). 규칙의 조건(when 의 compat)에 쓴다
         "db": {"from": _env_text(args, "from_db"), "to": _env_text(args, "to_db")},
+        "db_compat": compat_level_of(getattr(args, "db_compat", None), None),   # (0.14.6) DB 규칙의 처리 깊이. 주지 않으면 --compat-llm 을 따른다
     }
+    fv, tv = mssql_ver(env["db"]["from"]), mssql_ver(env["db"]["to"])
+    if fv is not None and tv is not None and tv < fv:
+        raise UserInputError("대상 DB 판이 원본보다 앞섭니다: %s -> %s" % (env["db"]["from"], env["db"]["to"]))
+    if (env["db"]["from"] or env["db"]["to"]) and (fv is None) != (tv is None) and re.search(r"(?i)sql\s*server|^\s*20\d\d", "%s %s" % (env["db"]["from"], env["db"]["to"])):
+        LOGC.warn("DB 판을 SQL Server 판으로 읽지 못한 쪽이 있습니다(%s -> %s). SQL Server 판의 규칙은 켜지지 않습니다. 예: --from-db 2008 --to-db 2025"
+                  % (env["db"]["from"] or "-", env["db"]["to"] or "-"))
     if std in ("c++20", "c++latest") and env["conformance"] == "off":
         env["conformance"] = "on"
         LOGC.warn("언어 표준 %s 은(는) 준수 모드(/permissive-)를 함께 켠다(VS2019 16.11 부터). 준수 모드를 켠 것으로 처리한다. "
@@ -2067,8 +2076,39 @@ RULES = [
     {"id": "R-T3-DB-SQLNCLI", "tier": "T3", "category": "DB", "collapse": True, "detector": "tech",
      "title": "[DB] SQL Server 의 구 공급자(SQLOLEDB, SQL Server Native Client) 사용. MSOLEDBSQL 이나 ODBC Driver for SQL Server 로 바꾼다. "
               "새 드라이버(OLE DB 19, ODBC 18)는 암호화가 기본이라 연결 문자열에 Encrypt, TrustServerCertificate 를 정해야 한다",
-     "include": r"(?i)^sqlncli\.h$", "strings": r"(?i)SQLNCLI\d*|SQL Server Native Client|Provider\s*=\s*SQLOLEDB|Driver\s*=\s*\{SQL Server\}",
+     "include": r"(?i)^sqlncli\.h$", "strings": r"(?i)SQLNCLI\d*|Provider\s*=\s*SQLOLEDB|Driver\s*=\s*\{SQL Server\}",
      "ref": "MS 문서: SQL Server Native Client 는 SQL Server 2022 와 SSMS 19 에서 빠졌다"},
+    {"id": "R-T3-DB-SNAC-ODBC", "tier": "T3", "category": "DB", "collapse": True, "detector": "tech", "when": {"unless": "R-T2-DB-ODBC-SNAC"},
+     "title": "[DB] ODBC 연결 문자열에 SQL Server Native Client 드라이버(SNAC). SQL Server 2022 부터 설치에서 빠졌다. "
+              "ODBC Driver 17(암호화 기본값이 같다) 또는 18(암호화가 기본)로 바꾼다",
+     "strings": r"(?i)SQL Server Native Client \d+\.\d+|\{SQL Native Client\}"},
+    # ---- (0.14.6) SQL Server 판(2008~2025)의 변경. --from-db/--to-db 에 SQL Server 판을 줄 때만 켜진다(db_since). ------------------
+    # 처리 깊이(--db-compat, 기본은 --compat-llm): 1 설정·수동 목록, 2 기계적 변환, 3 남은 것을 sLLM 에. T-SQL 은 C++ 문자열 리터럴 안을 본다.
+    # 근거: MS 문서 'Discontinued Database Engine Functionality in SQL Server 2012', 'Discontinued … in SQL Server'(2014·2016),
+    #       SQL Server 2019 의 잘림 오류 2628(호환성 수준 150), SQL Server 2022 의 SNAC 제거, ODBC Driver 18 의 암호화 기본값(Encrypt=Yes)
+    {"id": "R-T2-DB-ODBC-SNAC", "tier": "T2", "category": "DB", "review": True, "detector": "str_replace", "when": {"db_since": 2022, "db_compat": 2},
+     "title": "[DB] ODBC 연결 문자열의 SNAC 드라이버 이름을 ODBC Driver 17 for SQL Server 로(SQL Server 2022 부터 SNAC 가 빠졌다)",
+     "strings": r"(?i)(?<=Driver=)\s*\{?\s*(SQL Server Native Client \d+\.\d+|SQL Native Client)\s*\}?|(?<=Driver =)\s*\{?\s*(SQL Server Native Client \d+\.\d+|SQL Native Client)\s*\}?",
+     "repl": "{ODBC Driver 17 for SQL Server}", "repl_cfg": "db_odbc_driver_braced",
+     "setting": "실행 PC 에 ODBC Driver 17 for SQL Server 를 설치한다(설정 limits.db_odbc_driver 로 다른 드라이버를 고를 수 있다. 18 은 암호화가 기본이라 "
+                "Encrypt, TrustServerCertificate 를 정해야 한다)"},
+    {"id": "R-T0-DB-ENCRYPT", "tier": "T0", "category": "DB", "collapse": True, "detector": "tech", "when": {"db_since": 2022, "db_standing": True},
+     "title": "[DB] SQL Server 연결 문자열. 새 드라이버(ODBC 18, OLE DB 19)와 SQL Server 2022·2025 의 TDS 8.0 은 암호화가 기본이다",
+     "strings": r"(?i)\b(?:Driver|Provider)\s*=",
+     "setting": "연결 문자열의 Encrypt(Optional/Mandatory/Strict)와 TrustServerCertificate 를 서버의 인증서에 맞춰 정한다. ODBC Driver 17 은 "
+                "암호화 안 함이 기본이다. SQL Server 2025 는 연결된 서버·복제·로그 전달도 암호화를 강제하는 변경이 있다(MS 문서 'Breaking changes … 2025')"},
+    {"id": "R-T3-DB-COMPUTE", "tier": "T3", "category": "DB", "collapse": True, "detector": "tech", "when": {"db_since": 2012},
+     "title": "[DB] COMPUTE / COMPUTE BY 는 SQL Server 2012 부터 없다. ROLLUP 이나 별도 쿼리로 바꾸고, 추가 결과 집합을 읽는 C++ 코드도 고친다",
+     "strings": r"(?i)\bCOMPUTE\s+(?:SUM|AVG|COUNT|MAX|MIN|STDEVP?|VARP?)\s*\("},
+    {"id": "R-T3-DB-SQLDMO", "tier": "T3", "category": "DB", "collapse": True, "detector": "tech", "when": {"db_since": 2012},
+     "title": "[DB] SQL-DMO 사용. SQL Server 2012 부터 없다. T-SQL 이나 SMO 로 다시 써야 한다",
+     "include": r"(?i)sqldmo", "strings": r"(?i)\bSQLDMO\.\w+"},
+    {"id": "R-T3-DB-COMPAT80", "tier": "T3", "category": "DB", "collapse": True, "detector": "tech", "when": {"db_since": 2012},
+     "title": "[DB] 호환성 수준 80 을 쓴다. SQL Server 2012 부터 80 이 없다(최소 90, 2014 부터 100)",
+     "strings": r"(?i)COMPATIBILITY_LEVEL\s*=\s*80\b|sp_dbcmptlevel[^;]*,\s*80\b"},
+    {"id": "R-T3-DB-COMPAT90", "tier": "T3", "category": "DB", "collapse": True, "detector": "tech", "when": {"db_since": 2014},
+     "title": "[DB] 호환성 수준 90 을 쓴다. SQL Server 2014 부터 최소가 100 이다",
+     "strings": r"(?i)COMPATIBILITY_LEVEL\s*=\s*90\b|sp_dbcmptlevel[^;]*,\s*90\b"},
     {"id": "R-T3-DB-DBLIB", "tier": "T3", "category": "DB", "collapse": True, "detector": "tech",
      "title": "[DB] DB-Library 사용(SQL Server 의 구 API). 지금의 SQL Server 에는 없다. ODBC 나 OLE DB 로 다시 써야 한다",
      "include": r"(?i)^(?:sqlfront|sqldb)\.h$", "code": r"\b(?:dbopen|dblogin|dbsqlexec|dbnextrow)\s*\("},
@@ -2171,6 +2211,29 @@ def std_rank(std):
     return STD_ORDER.index(std) if std in STD_ORDER else -1
 
 
+MSSQL_VERS = OrderedDict([("2008", 2008.0), ("2008R2", 2008.5), ("2012", 2012.0), ("2014", 2014.0), ("2016", 2016.0), ("2017", 2017.0),
+                          ("2019", 2019.0), ("2022", 2022.0), ("2025", 2025.0)])
+
+
+def mssql_ver(text):
+    """(0.14.6) DB 글을 SQL Server 판(2008, 2008.5=2008R2, 2012 … 2025)으로. 다른 DB(Oracle 등)거나 판이 없으면 None"""
+    low = " ".join(str(text or "").lower().split())
+    if not low or re.search(r"oracle|tibero|db2|informix|postgre|mysql|maria|sybase|altibase|cubrid|sqlite", low):
+        return None
+    m = re.search(r"(?<!\d)(2008\s*r2|2008|2012|2014|2016|2017|2019|2022|2025)(?!\d)", low)
+    if not m:
+        return None
+    k = m.group(1).replace(" ", "").upper()
+    return MSSQL_VERS.get(k)
+
+
+def _mssql_txt(v):
+    return "2008R2" if v == 2008.5 else str(int(v))
+
+
+_RULE_INDEX = {}
+
+
 def rule_state(rule, env):
     """규칙이 이 환경값에서 켜지는지와 그 이유. 돌려주는 값: (켜짐 여부, 이유)
     조건은 모두 만족해야 켜진다. 버전 구간(since)은 VS 제품 연도로 비교한다."""
@@ -2193,6 +2256,28 @@ def rule_state(rule, env):
         return False, "deprecated 처리 방침 %s 에서만 해당(지금 %s)" % (w["deprecated"], env["policy"]["deprecated_warnings"])
     if "compat" in w and int(env.get("compat") or 1) < int(w["compat"]):       # 환경 호환성 항목의 처리 깊이(--compat-llm)
         return False, "--compat-llm %d 이상에서만 해당(지금 %d)" % (int(w["compat"]), int(env.get("compat") or 1))
+    if "db_since" in w or "db_compat" in w or "db_compat_max" in w:   # (0.14.6) SQL Server 판의 구간과 DB 규칙의 처리 깊이
+        a = env.get("db") or {}
+        f, t2 = mssql_ver(a.get("from")), mssql_ver(a.get("to"))
+        if f is None or t2 is None:
+            return False, "DB 판(SQL Server 2008~2025)을 --from-db, --to-db 로 주었을 때만 해당(지금 %s)" % (env_axis_text(a) or "미지정")
+        if "db_since" in w:
+            y = float(w["db_since"])
+            if t2 < y:
+                return False, "대상 SQL Server %s 에는 아직 없는 문제(SQL Server %s 부터)" % (_mssql_txt(t2), _mssql_txt(y))
+            if f >= y and not w.get("db_standing"):
+                return False, "원본 SQL Server %s 에서 이미 겪은 문제(SQL Server %s 부터)" % (_mssql_txt(f), _mssql_txt(y))
+        lv = int(env.get("db_compat") or env.get("compat") or 1)
+        if "db_compat" in w and lv < int(w["db_compat"]):
+            return False, "--db-compat %d 이상에서만 해당(지금 %d)" % (int(w["db_compat"]), lv)
+        if "db_compat_max" in w and lv > int(w["db_compat_max"]):
+            return False, "--db-compat %d 이하에서만 해당(지금 %d. 더 깊은 단계의 규칙이 맡는다)" % (int(w["db_compat_max"]), lv)
+    if "unless" in w:                              # (0.14.6) 다른 규칙이 켜지면 꺼진다(같은 곳을 그 규칙이 맡는다)
+        if not _RULE_INDEX:
+            _RULE_INDEX.update({r["id"]: r for r in RULES})
+        other = _RULE_INDEX.get(w["unless"])
+        if other is not None and rule_state(other, env)[0]:
+            return False, "규칙 %s 이(가) 같은 곳을 맡는다" % w["unless"]
     for key, label in ENV_AXES:                    # OS, DB 조건: 값(원본 -> 대상)에 그 낱말이 있을 때 / 원본과 대상이 다를 때
         a = env.get(key) or {}
         have = env_axis_text(a)
@@ -2218,6 +2303,12 @@ def rule_when_text(rule):
             parts.append(label + str(w[key]))
     if "compat" in w:
         parts.append("--compat-llm>=%s" % w["compat"])
+    if "db_since" in w:
+        parts.append("SQL Server %s부터%s" % (_mssql_txt(float(w["db_since"])), "(원본이 그 뒤여도)" if w.get("db_standing") else ""))
+    if "db_compat" in w:
+        parts.append("--db-compat>=%s" % w["db_compat"])
+    if "db_compat_max" in w:
+        parts.append("--db-compat<=%s" % w["db_compat_max"])
     for key, label in ENV_AXES:
         if key in w:
             parts.append("%s~%s" % (label, w[key]))
@@ -2264,6 +2355,12 @@ RULE_TESTS = {
                  " char g[40];\n sprintf(g, \"%f\", x);\n sprintf(g, \"%s\", s);\n}", "hits": 0},
         {"code": "struct M { char seq[6]; };\nvoid f(M* m, char* p, int n) {\n char q[6];\n sprintf(m->seq, \"%06d\", n);\n strcpy(p, \"a\");\n"
                  " sprintf(q, \"%06d\", n);\n strncpy(q, p, 6);\n memcpy(p, q, 6);\n}", "hits": 0}],
+    "R-T2-DB-ODBC-SNAC": [{"code": 'const char* c = "Driver={SQL Server Native Client 10.0};Server=a;";', "hits": 1,
+                           "after": 'const char* c = "Driver={ODBC Driver 17 for SQL Server};Server=a;";'},
+                          {"code": 'const char* c = "Provider=SQLNCLI10;";', "hits": 0}],
+    "R-T3-DB-OUTERJOIN": [{"code": 'q = "SELECT a FROM t1, t2 WHERE t1.k *= t2.k";', "hits": 1}, {"code": "x *= 2;", "hits": 0}],
+    "R-T3-DB-RAISERROR": [{"code": "q = \"RAISERROR 50001 'bad'\";", "hits": 1}, {"code": "q = \"RAISERROR('bad', 16, 1)\";", "hits": 0}],
+    "R-T3-DB-TRUNC2628": [{"code": "if (nErr == 8152) Fail();", "hits": 1}, {"code": "int n = 81520;", "hits": 0}],
     "R-T1-CRT-NONSTDC": [{"code": "char* p = strdup(s);", "hits": 1, "after": "char* p = _strdup(s);"},
                          {"code": "char* p = _strdup(s); q = obj.strdup(s);", "hits": 0}],
     "R-T1-TR1-NAMESPACE": [{"code": "std::tr1::shared_ptr<int> p;", "hits": 1, "after": "std::shared_ptr<int> p;"},
@@ -2504,6 +2601,24 @@ def _det_dyn_except_spec(rule, doc, env=None):
 
 
 _INCLUDE_LINE_RE = re.compile(r"^[ \t]*(#)[ \t]*(?:include|import)[ \t]*[<\"]([^>\"\n]+)[>\"]", re.M)
+
+
+def _det_str_replace(rule, doc, env=None):
+    """(0.14.6) 문자열 리터럴 안의 글을 바꾸는 기계적 규칙. strings 의 group(기본 0)을 repl 로 바꾼다.
+    repl_cfg 가 있으면 설정 limits 의 그 값을 쓴다(예: 바꿀 ODBC 드라이버 이름)"""
+    rx, g = _rx(rule["strings"]), int(rule.get("group", 0) or 0)
+    repl = rule.get("repl", "")
+    ctx = _DET["ctx"]
+    if ctx is not None and rule.get("repl_cfg") == "db_odbc_driver_braced":
+        drv = str((ctx.cfg.get("limits") or {}).get("db_odbc_driver") or "").strip().strip("{}")
+        repl = "{%s}" % drv if drv else repl
+    hits = []
+    for a, b in doc.strings:
+        for m in rx.finditer(doc.text, a, b):
+            x, y = m.span(g)
+            if x < y:
+                hits.append({"start": x, "end": y, "detail": " ".join(doc.text[a:b].split())[:120], "after": repl})
+    return hits
 
 
 def _det_tech(rule, doc, env=None):
@@ -2927,6 +3042,12 @@ def _scrt_site(d, blocks, big, m):
         if rc > 0 and re.search(r"\b%s\b" % re.escape(dest), d.code[rm.end():rc]):
             return "raw", {}
     def local_size(nm):                                       # (0.14.4) 같은 함수의 지역 char 1차원 배열의 바이트
+        ctx = _DET["ctx"]
+        if ctx is not None and d.rel:                          # (0.14.6) 탐지 단계: 받는 쪽 검사와 같은 판정 함수(멤버·전역·2차원 원본도)
+            try:
+                return _scrt_src_bytes(ctx, d.rel, d.struct, blocks, big, m.start(), nm, scrt_track(ctx))
+            except Exception:
+                return None
         if not re.fullmatch(r"[A-Za-z_]\w*", nm or ""):
             return None
         rr = find_decl(d.struct, m.start(), nm, big)
@@ -3053,7 +3174,7 @@ def _det_winsock_rest(rule, doc, env=None):
     return hits
 
 
-_DETECTORS = {"crt_rest": _det_crt_rest, "winsock_rest": _det_winsock_rest, "scrt_local": _det_scrt_local, "tech": _det_tech, "literal_ident": _det_literal_ident, "snprintf_macro": _det_snprintf_macro,
+_DETECTORS = {"str_replace": _det_str_replace, "crt_rest": _det_crt_rest, "winsock_rest": _det_winsock_rest, "scrt_local": _det_scrt_local, "tech": _det_tech, "literal_ident": _det_literal_ident, "snprintf_macro": _det_snprintf_macro,
               "stdint_typedef": _det_stdint_typedef, "narrowing_char_init": _det_narrowing_char_init,
               "guarded_decl": _det_guarded_decl, "guard_macro": _det_guard_macro, "winver_old": _det_winver_old,
               "dyn_except_spec": _det_dyn_except_spec}
@@ -3087,6 +3208,16 @@ def rule_hits(rule, doc, env=None):
 # 수정: 규칙을 더하면 여기의 해당 줄을 '규칙'으로 바꾸고 규칙 ID 를 적는다.
 # ----------------------------------------------------------------------------
 KNOWN_CHANGES = [
+    # (0.14.6) SQL Server(--from-db/--to-db 에 판을 줄 때). 기준 칸은 SQL Server 판이다
+    ("SQL2012", "DB", "비 ANSI 외부 조인, 옛 RAISERROR, FASTFIRSTROW, sp_dboption, DATABASEPROPERTY 제거", "규칙",
+     "R-T3-DB-OUTERJOIN, R-T3-DB-RAISERROR, R-T3-DB-FASTFIRSTROW, R-T3-DB-DBOPTION, R-T3-DB-DBPROPERTY", "--db-compat 3 이면 sLLM, 그보다 낮으면 수동"),
+    ("SQL2012", "DB", "(위의 수동 짝) --db-compat 2 이하에서 수동 목록에 올린다", "규칙",
+     "R-T3-DB-OUTERJOIN-M, R-T3-DB-RAISERROR-M, R-T3-DB-FASTFIRSTROW-M, R-T3-DB-DBOPTION-M, R-T3-DB-DBPROPERTY-M", "수동"),
+    ("SQL2012", "DB", "COMPUTE, SQL-DMO, 호환성 수준 80 제거", "규칙", "R-T3-DB-COMPUTE, R-T3-DB-SQLDMO, R-T3-DB-COMPAT80", "수동"),
+    ("SQL2014", "DB", "호환성 수준 90 제거(최소 100)", "규칙", "R-T3-DB-COMPAT90", "수동"),
+    ("SQL2019", "DB", "문자열 잘림 오류 8152 -> 2628(호환성 수준 150)", "규칙", "R-T3-DB-TRUNC2628, R-T3-DB-TRUNC2628-M", "--db-compat 3 이면 sLLM, 그보다 낮으면 수동"),
+    ("SQL2022", "DB", "SQL Server Native Client 제거, 새 드라이버의 암호화 기본값", "규칙", "R-T2-DB-ODBC-SNAC, R-T0-DB-ENCRYPT, R-T3-DB-SQLNCLI, R-T3-DB-SNAC-ODBC",
+     "ODBC 연결 문자열의 SNAC 이름은 --db-compat 2 부터 기계적으로 바꾼다"),
     # (기준, 분류, 변경 항목, 처리 방식, 규칙 ID 또는 오류 코드, 비고)
     ("2005", "CRT", "보안 CRT 함수 사용 중단 경고(C4996)", "설정", "R-T0-CRT-SECURE, R-T2-CRT-SECURE-LOCAL, R-T3-CRT-SECURE-REST",
      "설정으로 경고를 끈다. --compat-llm 2 이상이면 지역 char 배열에 쓰는 호출만 규칙으로 바꾸고, 3 이면 남은 호출을 sLLM 의 판단에 맡긴다"),
@@ -3169,6 +3300,56 @@ KNOWN_CHANGES = [
     ("제품", "HMI", "없어진 구성 요소(NetDDE, GLAUX, WinHelp)와 x64 에서 쓸 수 없는 VB6 컨트롤", "규칙",
      "R-T3-HMI-NETDDE, R-T3-HMI-GLAUX, R-T3-HMI-WINHELP, R-T3-HMI-VB6-OCX", "탐지만"),
 ]
+
+
+_DB_LLM_SPECS = [   # (0.14.6) (ID 꼬리, SQL Server 판, 제목, 문자열 정규식 또는 None, 본문 정규식 또는 None, 지침)
+    ("OUTERJOIN", 2012, "비 ANSI 외부 조인(*=, =*). SQL Server 2012 부터 없다(호환성 수준 90 이상에서 오류)",
+     r"(?is)\b(?:WHERE|AND|OR)\b[^;]*?[\w\])]\s*(?:\*=|=\*)\s*[\w@(]", None,
+     "비 ANSI 외부 조인 *= 는 LEFT OUTER JOIN, =* 는 RIGHT OUTER JOIN 으로 FROM 절에 쓴다. 외부 조인의 조건은 ON 에, 나머지 조건은 WHERE 에 둔다"
+     "(조건의 자리에 따라 결과가 달라진다). SQL 이 여러 문자열 리터럴로 나뉘어 있으면 이어 붙인 결과가 올바른 SQL 이 되게 고친다. "
+     "조인의 짝이나 조건의 뜻이 조각만으로 확실하지 않으면 HOLD: 사유 를 쓴다"),
+    ("RAISERROR", 2012, "옛 꼴 RAISERROR 번호 '글'. SQL Server 2012 부터 없다",
+     r"(?i)\bRAISERROR\s+\d+\s+N?'", None,
+     "옛 꼴 RAISERROR n 'msg' 는 오류 번호 n 으로 오류를 낸다. 새 꼴은 RAISERROR(n, 심각도, 상태) 또는 RAISERROR(N'msg', 16, 1) 이다. "
+     "글을 주는 새 꼴은 오류 번호가 50000 이 되어, C++ 쪽이 오류 번호 n 을 보면 동작이 달라진다. 오류 번호를 C++ 에서 보는지 조각에서 확인되지 않으면 "
+     "HOLD: 사유 를 쓴다"),
+    ("FASTFIRSTROW", 2012, "테이블 힌트 FASTFIRSTROW. SQL Server 2012 부터 없다(OPTION (FAST 1))",
+     r"(?i)\bFASTFIRSTROW\b", None,
+     "WITH (FASTFIRSTROW) 힌트를 빼고 그 문장 끝에 OPTION (FAST 1) 을 붙인다. 같은 WITH 에 다른 힌트가 있으면 그 힌트는 남긴다. "
+     "문장 끝이 조각에서 보이지 않으면 HOLD: 사유 를 쓴다"),
+    ("DBOPTION", 2012, "sp_dboption. SQL Server 2012 부터 없다(ALTER DATABASE … SET)",
+     r"(?i)\bsp_dboption\b", None,
+     "sp_dboption 'db', '옵션', 'true|false' 를 ALTER DATABASE db SET … 로 바꾼다. 옵션의 이름이 다르다: 'read only' -> READ_ONLY / READ_WRITE, "
+     "'single user' -> SINGLE_USER / MULTI_USER, 'trunc. log on chkpt.' -> RECOVERY SIMPLE, 'autoshrink' -> AUTO_SHRINK ON/OFF. "
+     "표에 없는 옵션이거나 값이 변수면 HOLD: 사유 를 쓴다"),
+    ("DBPROPERTY", 2012, "DATABASEPROPERTY. SQL Server 2012 부터 없다(DATABASEPROPERTYEX)",
+     r"(?i)\bDATABASEPROPERTY\s*\(", None,
+     "DATABASEPROPERTY(이름, 속성) 을 DATABASEPROPERTYEX(이름, 속성) 로 바꾼다. 결과가 sql_variant 이므로 결과를 정수로 받는 곳은 "
+     "CAST(… AS int) 로 감싼다. 속성 이름이 DATABASEPROPERTYEX 에 없으면(IsDetached 등) HOLD: 사유 를 쓴다"),
+    ("TRUNC2628", 2019, "문자열 잘림 오류 번호 8152 를 본다. SQL Server 2019(호환성 수준 150)부터 2628 로 바뀐다",
+     None, r"(?<![\w.])8152(?![\w.])",
+     "SQL Server 2019 의 호환성 수준 150 부터 '문자열 또는 이진 데이터가 잘림' 오류 번호가 8152 에서 2628 로 바뀐다. 오류 번호를 8152 와 견주는 곳은 "
+     "2628 도 같은 뜻으로 처리하게 고친다(예: n == 8152 -> (n == 8152 || n == 2628), case 8152: 다음 줄에 case 2628:). 8152 가 오류 번호가 아니면 NO_CHANGE"),
+]
+
+
+def _db_llm_rules():
+    """(0.14.6) DB 의 sLLM 규칙과 그 수동 짝. --db-compat 3 이면 sLLM 에(지침), 그보다 낮으면 수동 목록에 올린다"""
+    out = []
+    for tail, ver, title, srx, crx, guide in _DB_LLM_SPECS:
+        base = {"category": "DB", "detector": "tech", "title": "[DB] " + title}
+        if srx:
+            base["strings"] = srx
+        if crx:
+            base["code"] = crx
+        out.append(dict(base, id="R-T3-DB-%s" % tail, tier="T3", llm=True, when={"db_since": ver, "db_compat": 3},
+                        guidance="SQL Server %s 이후의 변경이다(대상 판은 [환경]의 DB). %s" % (_mssql_txt(float(ver)), guide)))
+        out.append(dict(base, id="R-T3-DB-%s-M" % tail, tier="T3", collapse=True, when={"db_since": ver, "db_compat_max": 2},
+                        title=base["title"] + ". --db-compat 3 이면 sLLM 이 고친다"))
+    return out
+
+
+RULES += _db_llm_rules()
 
 
 def coverage_rows(rules):
@@ -9505,12 +9686,14 @@ def _ask_tally(ctx, iid):
     return _tally_rows(ctx, rows)
 
 
-def _stage_tally(ctx):
+def _stage_tally(ctx, db=False):
     """환경 호환성 규칙의 이슈를 처리 단계별로 센다. 돌려주는 값: [(단계 키, 단계 이름, 집계)] (이슈가 없는 단계는 뺀다)
     단계: 설정(T0) / 1(글자 꼴만 보는 규칙) / 2(when.compat 이 2 인 규칙) / 3(T3 가운데 sLLM 에 맡기는 것) / 수동(T3 가운데 맡기지 않는 것)"""
     buckets = OrderedDict((k, []) for k in _STAGE_NAMES)
     for r in ctx.store.q("SELECT id, path, line, rule_id, tier, llm, status, title, note FROM issues WHERE source<>'request' ORDER BY path, line, id"):
         rule = ctx.rule_by_id.get(r["rule_id"]) or {}
+        if (rule.get("category") == "DB") != bool(db):        # (0.14.6) DB 규칙은 따로 센다
+            continue
         if r["tier"] == "T0":
             k = "설정"
         elif r["tier"] == "T3":
@@ -9525,6 +9708,10 @@ def _stage_extra(ctx):
     """단계 집계에 붙이는 설명 줄: 지금 단계, 보안 CRT 경고 줄 가운데 코드가 그대로 남은 줄 수(설정으로 경고만 끈 것)."""
     lvl, out = compat_level(ctx), []
     out.append("지금 단계는 --compat-llm %d 이다(1 기계적 변경만 / 2 선언을 읽는 기계적 변환까지 / 3 sLLM 수정까지)" % lvl)
+    pj = ctx.store.get_meta("prejudge_stat", {}) or {}
+    if pj:                                                     # (0.14.6) 도구가 이미 판정해 보내지 않은 줄
+        out.append("보안 함수 줄 가운데 %d곳은 도구가 [근거]로 이미 판정해 sLLM 에 보내지 않았다(보류 %d, 고칠 대상 아님 %d)"
+                   % (pj.get("hold", 0) + pj.get("nochange", 0), pj.get("hold", 0), pj.get("nochange", 0)))
     tr = scrt_track(ctx)
     if tr:                                                     # (0.14.5) 보안 함수 보류 조건의 추적
         got = ctx.store.get_meta("scrt_track_ok", {}) or {}
@@ -9583,6 +9770,15 @@ def _stage_report_lines(ctx):
          t["left"]) for _k, name, t in stages])
     notes = [(name.split(" ")[0], kind, n, rid, note, "%s:%d" % (path or "-", line))
              for _k, name, t in stages for kind, n, rid, note, path, line in sorted(t["notes"], key=lambda x: -x[1])]
+    dbs = _stage_tally(ctx, db=True)                           # (0.14.6) DB 규칙(SQL Server 판)의 단계별 집계
+    if dbs:
+        a = ctx.env.get("db") or {}
+        L += ["", "### DB 규칙의 처리 단계별 집계(--db-compat %d, %s)" % (int(ctx.env.get("db_compat") or ctx.env.get("compat") or 1), env_axis_text(a) or "-"), ""]
+        L += _table(["처리 단계", "대상", "규칙 수정", "sLLM 수정 요청", "보낸 것(작업/호출)", "sLLM 수정", "설정으로 처리", "미수정"], [
+            (name, t["targets"], t["rule_fixed"], t["llm_req"], "%d(%d/%d)" % (t["llm_sent"], t["tasks"], t["calls"]), t["llm_fixed"], t["absorbed"],
+             t["left"]) for _k, name, t in dbs])
+        notes += [(name.split(" ")[0] + "(DB)", kind, n, rid, note, "%s:%d" % (path or "-", line))
+                  for _k, name, t in dbs for kind, n, rid, note, path, line in sorted(t["notes"], key=lambda x: -x[1])]
     if notes:                                                  # (0.14.5) 모두 보인다(곳마다의 목록은 out/unchanged_list.md)
         L += ["", "미수정과 오류의 비고(건수가 많은 것부터 %d개 모두. 곳마다의 전체 목록은 `out/unchanged_list.md`):" % len(notes), ""]
         L += _table(["처리 단계", "구분", "건수", "규칙", "비고", "처음 위치"], notes)
@@ -10067,7 +10263,7 @@ SYSTEM_PROMPT = """당신은 C++ 레거시 코드를 새 컴파일러 환경에 
 =======
 바꾼 내용
 >>>>>>> REPLACE
-(나) 수정이 필요 없으면 NO_CHANGE 한 줄만 쓴다.
+(나) 수정이 필요 없으면 NO_CHANGE 한 줄만 쓴다. 요청문의 대상이면 NO_CHANGE: 이미 요청대로인 까닭 을 한 줄로 쓴다.
 (다) 판단에 필요한 정의가 없으면 NEED_CONTEXT: 심볼이름 한 줄만 쓴다.
 (라) 고쳐야 하지만 바꿔도 동작이 같다는 근거(입력의 최대 길이, 값의 범위 등)가 없으면 HOLD: 사유 한 줄을 쓴다.
     고친 블록과 함께 쓰면 블록이 없는 대상 줄은 보류로 남는다. NO_CHANGE 는 고칠 필요가 없을 때만 쓴다.
@@ -10276,6 +10472,60 @@ def find_symbol_snippet(ctx, name, rel=None):
         p, pos = hits[idx[0]]
         note = " (같은 이름의 정의 %d곳 가운데 %s)" % (len(hits), basis or "처음 것. 이 파일에서 보이는 것인지 확인하지 못함")
     return "// %s%s\n%s" % (p, note, get_doc(ctx, p).text[pos:pos + 1200])
+
+
+_NOT_FIXABLE = ("이 함수로 바꾸면 동작이나 문장의 구조가 달라진다", "반환값을 쓰거나", "포인터의 sizeof", "배열임을 확인하지 못했다",
+                "이름 하나가 아니다", "겹지정")
+
+
+def _fixable_why(w):
+    """(0.14.6) 다시 물으면 고칠 수 있는 기각 사유인가(인자 순서, 크기 인자, 인자의 수, 형식 등). 보류와 '고칠 대상 아님'은 아니다"""
+    return bool(w) and not _is_hold_reason(w) and not any(x in w for x in _NOT_FIXABLE)
+
+
+def _llm_log_name(t, what):
+    """(0.14.6) sLLM 물음·답 로그의 파일 이름. 작업, 보낸 차례, 시도, 대상 파일(/ 는 __), 조각의 줄 범위를 넣는다
+    (예: task0003_s01_a1_Src__Key.cpp_L12-40_prompt.txt). 이름이 너무 길면 파일 경로의 앞을 줄인다"""
+    p = re.sub(r"[^\w.\-]+", "_", (t.get("path") or "x").replace("/", "__").replace("\\", "__"))
+    if len(p) > 80:
+        p = "~" + p[-79:]
+    return "task%04d_s%02d_a%d_%s_L%d-%d_%s.txt" % (t["id"], t.get("sends", 1), t["attempts"], p, int(t.get("la") or 0), int(t.get("lb") or 0), what)
+
+
+def write_llm_index(ctx):
+    """(0.14.6) out/llm_index.md: sLLM 호출마다 대상 파일·줄·규칙·판정·로그 파일·받은 수정을 한 줄로. diff 의 줄에서 그 수정을 만든 물음을 찾는다"""
+    st = ctx.store
+    tasks = {r["id"]: r for r in st.q("SELECT * FROM tasks")}
+    issues = {r["id"]: r for r in st.q("SELECT id, rule_id, line FROM issues")}
+    edits = [r for r in st.q("SELECT path, start, end, after, before, origin, ref, status, issue_ids FROM edits WHERE origin IN ('llm','impact','request') ORDER BY path, start")]
+    rows = []
+    for c in st.q("SELECT * FROM llm_calls ORDER BY id"):
+        t = tasks.get(c["task_id"])
+        if not t:
+            continue
+        ids = _ids_of(t["issue_ids"])
+        rules = ", ".join(sorted({issues[i]["rule_id"] for i in ids if i in issues}))[:80]
+        got = []
+        for e in edits:
+            if e["path"] != t["path"] or not (_ids_of(e["issue_ids"]) & ids):
+                continue
+            try:
+                d = get_doc(ctx, e["path"])
+                ln = d.line_of(e["start"])
+            except Exception:
+                ln = 0
+            got.append("%d줄 %s" % (ln, e["status"]))
+        rows.append((c["task_id"], t["path"], "%d~%d" % (t["start_line"] or 0, t["end_line"] or 0), rules, c["attempt"],
+                     "성공" if c["ok"] else "실패", (c["note"] or "")[:120], c["prompt_file"] or "-", c["response_file"] or "-",
+                     "; ".join(OrderedDict.fromkeys(got))[:160] or "-"))
+    L = ["# sLLM 호출 목록", "",
+         "- 호출마다 대상 파일·줄(조각)·규칙·판정과 로그 파일을 잇는다. 로그는 `logs/llm/` 에 있다. 파일 이름에 작업 번호, 보낸 차례(s), 시도(a), 파일, 줄이 들어 있다.",
+         "- '받은 수정'은 그 작업의 이슈에 묶인 수정의 원본 줄과 상태다(applied, verified 등). diff 의 줄과 맞춰 본다.", "",
+         "모두 %d번." % len(rows), ""]
+    L += _table(["작업", "파일", "조각 줄", "규칙", "시도", "결과", "판정·사유", "물음 파일", "답 파일", "받은 수정"], rows) if rows else ["- 없음"]
+    os.makedirs(ctx.p("out"), exist_ok=True)
+    write_text(ctx.p("out", "llm_index.md"), "\n".join(L) + "\n")
+    return len(rows)
 
 
 def _need_decl_snippet(ctx, t, name):
@@ -10621,6 +10871,15 @@ def _scrt_raw_hit(s, lo, hi, names, mode):
         rc = _paren_close(s, rm.end() - 1)
         if rc > 0 and nrx.search(s, rm.end(), rc):
             return s[rm.start():rm.end()].rstrip("( \t")
+    if mode == "src":                                          # (0.14.6) 0 이 아닌 값으로 채움: 끝에 0 이 없는 고정 길이 자료일 수 있다
+        for fm in re.finditer(r"(?<![\w.>:])(memset|FillMemory)\s*\(", s[lo:hi]):
+            op = lo + fm.end() - 1
+            rc = _paren_close(s, op)
+            parts = [" ".join(s[x:y].split()) for x, y in _split_top(s, op + 1, rc)] if rc > 0 else []
+            if len(parts) >= 3 and nrx.search(parts[0]):
+                fill = parts[1] if fm.group(1) == "memset" else parts[2]
+                if fill not in ("0", "0x00", "0x0", "NULL", "0L"):
+                    return "%s(%s, %s, …)" % (fm.group(1), parts[0][:30], fill[:20])
     return ""
 
 
@@ -11016,9 +11275,11 @@ def _scrt_param(ctx, rel, s1, blocks, big, pos, p, track, mode, R, fail, flo, fh
 
 
 def _scrt_src_bytes(ctx, rel, s1, blocks, big, pos, expr, track):
-    """원본 식의 바이트(그 안의 문자열은 바이트-1 자까지). 모르면 None. 목적지와 같은 추적 종류를 쓴다"""
+    """원본 식의 바이트(그 안의 문자열은 바이트-1 자까지). 모르면 None.
+    (0.14.6) 원본은 읽기만 하므로 전역·멤버·2차원 배열은 기본으로 따라간다(끝에 0 없이 채우는 쓰임은 패키지 전체에서 본다).
+    포인터와 함수 인자는 --scrt-track 으로 켠 때만"""
     try:
-        sub = _scrt_buf(ctx, rel, s1, blocks, big, pos, expr, track, "src")
+        sub = _scrt_buf(ctx, rel, s1, blocks, big, pos, expr, frozenset(track) | {"global", "member", "elem2d"}, "src")
     except Exception:
         return None
     return sub["bytes"]
@@ -11109,7 +11370,7 @@ def d_text_slice(aux, a, b):
     return t1[a:b if b >= 0 else len(t1)]
 
 
-def _scrt_evidence(ctx, rel, aux, big, text1, ls1, members, vline_of, holds=None):
+def _scrt_evidence(ctx, rel, aux, big, text1, ls1, members, vline_of, holds=None, kinds=None):
     """(0.14.4) [근거: 보안 함수로 바꿀 수 있는지] 보안 CRT 대상 줄마다 목적지·원본·형식의 최대 길이·뒤의 쓰임과 도구의 판정.
     받는 쪽 검사(_scrt_judge)와 같은 계산이다. 판정이 '바꾸지 않음'인 호출은 모델이 바꿔도 받지 않는다.
     holds(dict)를 주면 줄의 호출이 모두 '바꾸지 않음'인 이슈의 보류 사유를 넣는다(모델이 NO_CHANGE 로 답해도 '수정 불필요'로 적지 않게)"""
@@ -11118,7 +11379,7 @@ def _scrt_evidence(ctx, rel, aux, big, text1, ls1, members, vline_of, holds=None
     for line, i in members:
         if i["rule_id"] != "R-T3-CRT-SECURE-REST":
             continue
-        n0, why_line, ok_line = len(out), [], False
+        n0, why_line, ok_line, conv_line, nochg_line = len(out), [], False, False, False
         a = ls1[line - 1]
         b = ls1[line] if line < len(ls1) else len(text1)
         for m in rx.finditer(s1, a, b):
@@ -11134,9 +11395,17 @@ def _scrt_evidence(ctx, rel, aux, big, text1, ls1, members, vline_of, holds=None
             if k is None:
                 out.append("- %s%s: 고칠 대상이 아니다(NO_CHANGE). %s 는 보안 함수로 바꾸면 동작이나 문장의 구조가 달라진다(경고는 설정으로 꺼진다)"
                            % (("%d번째 줄 " % vl) if vl else "", call, name))
-                ok_line = True                                   # 근거 부족이 아니라 고칠 대상이 아님: 보류로 적지 않는다
+                ok_line = nochg_line = True                      # 근거 부족이 아니라 고칠 대상이 아님: 보류로 적지 않는다
                 continue
             if len(parts) < k + 1:
+                continue
+            j = cl + 1                                           # (0.14.6) 반환값을 쓰는 호출은 받는 쪽 검사가 받지 않는다: 고칠 대상이 아님
+            while j < len(s1) and s1[j].isspace():
+                j += 1
+            if j >= len(s1) or s1[j] != ";" or not _is_plain_stmt(s1, m.start()):
+                out.append("- %s%s: 고칠 대상이 아니다(NO_CHANGE). 반환값을 쓰거나 다른 식 안에 있는 호출이다(보안 함수는 반환 형식과 실패 처리가 다르다)"
+                           % (("%d번째 줄 " % vl) if vl else "", call))
+                nochg_line = True
                 continue
             dest = text1[parts[k][0]:parts[k][1]].strip()
             head = "- %s%s" % (("%d번째 줄 " % vl) if vl else "", call)
@@ -11165,9 +11434,13 @@ def _scrt_evidence(ctx, rel, aux, big, text1, ls1, members, vline_of, holds=None
             if why:
                 why_line.append(why if why.startswith("보류(") else "보류(안전성 미입증): " + why)
             else:
-                ok_line = True
+                ok_line = conv_line = True
+        if nochg_line:
+            ok_line = True
         if holds is not None and why_line and not ok_line and len(out) > n0:
             holds[i["id"]] = why_line[0]
+        if kinds is not None and len(out) > n0:                # (0.14.6) 줄마다 판정: convert(바꿀 호출이 있음) / hold / nochange
+            kinds[i["id"]] = ("convert", "") if conv_line else (("hold", why_line[0]) if why_line else ("nochange", ""))
     return out
 
 
@@ -11885,6 +12158,43 @@ def _register_tasks(ctx, new, groups=None, gid=0, done_n=0):
     return gid if multi else 0
 
 
+def _scrt_prejudge(ctx, rel, text1, ls1, big, located):
+    """(0.14.6) R-T3-CRT-SECURE-REST 줄을 보내기 전에 [근거]와 같은 판정을 한다. 바꿀 호출이 없는 줄은 sLLM 에 보내지 않는다:
+    보류(HOLD)는 보류로, '고칠 대상 아님'(보안 함수 꼴이 없음, 반환값을 씀)은 설정으로 해결로 적는다. 돌려주는 값: 보낼 (줄, 이슈) 목록"""
+    cand = [(ln, i) for ln, i in located if i["rule_id"] == "R-T3-CRT-SECURE-REST"]
+    if not cand or os.environ.get("VUPDATE_PREJUDGE") == "0" or not ctx.cfg["limits"].get("llm_prejudge", True):
+        return located                                         # 끄기: 설정 limits.llm_prejudge=false 또는 환경변수 VUPDATE_PREJUDGE=0
+    st = ctx.store
+    struct1 = mask_preprocessor(mask_code(text1)[0])
+    aux = {"ctx": ctx, "struct1": struct1, "blocks1": block_tree(_apply_brace_macros(struct1))[0], "text1": text1}
+    kinds = {}
+    try:
+        _scrt_evidence(ctx, rel, aux, big, text1, ls1, cand, {}, None, kinds)
+    except Exception as e:
+        LOG6.warn("%s: 보안 함수 줄을 미리 판정하지 못함(%s). 모두 sLLM 에 보냅니다" % (rel, e))
+        return located
+    keep, n_hold, n_nc = [], 0, 0
+    for ln, i in located:
+        k = kinds.get(i["id"])
+        if not k or k[0] == "convert":
+            keep.append((ln, i))
+        elif k[0] == "hold":
+            st.x("UPDATE issues SET status='manual', note=? WHERE id=?", (_hold_note(ctx, i, [k[1]]), i["id"]))
+            n_hold += 1
+        else:
+            st.x("UPDATE issues SET status='skipped', note=? WHERE id=?",
+                 ("설정으로 해결: 도구가 [근거]로 판정함(보안 함수 꼴이 없거나 반환값을 쓰는 호출). sLLM 에 보내지 않음. 이 줄의 경고는 project_settings.md 의 "
+                  "설정(%s)으로 끈다" % SOFT_SETTING.get(i["rule_id"], "프로젝트 설정"), i["id"]))
+            n_nc += 1
+    if n_hold or n_nc:
+        LOG6.info("%s: 보안 함수 줄 %d곳은 도구가 이미 판정해 sLLM 에 보내지 않음(보류 %d, 고칠 대상 아님 %d)" % (rel, n_hold + n_nc, n_hold, n_nc))
+        LOG6.trace("C49", "미리판정 %s 보류=%d 대상아님=%d 보냄=%d" % (rel, n_hold, n_nc, len(keep)))
+        stat = st.get_meta("prejudge_stat", {}) or {}
+        stat["hold"], stat["nochange"] = stat.get("hold", 0) + n_hold, stat.get("nochange", 0) + n_nc
+        st.set_meta("prejudge_stat", stat)
+    return keep
+
+
 def plan_tasks(ctx, only_ids=None):
     """T3(llm) 이슈를 파일별로 모아, 가까운 것끼리 한 작업으로 묶고 프롬프트에 넣을 조각을 만든다.
     only_ids 를 주면 그 이슈만 계획한다(0.11.0: 영향 전파의 이슈)."""
@@ -11927,6 +12237,7 @@ def plan_tasks(ctx, only_ids=None):
             if vE:
                 p = _view_pos_in(p, vE)                        # (0.14.2) 기준 실행이 고친 줄 안이면 그 고친 줄을 대상 줄로 둔다
             located.append((bisect.bisect_right(ls1, p), i))
+        located = _scrt_prejudge(ctx, rel, text1, ls1, big, located)   # (0.14.6) 도구가 이미 판정한 보안 함수 줄은 보내지 않는다
         clusters = []
         for line, i in located:
             if clusters and line - clusters[-1][-1][0] <= lim["cluster_gap_lines"]:
@@ -14322,9 +14633,9 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
     st, llm = ctx.store, ctx.cfg["llm"]
     n_off = 0
     if compat_level(ctx) < 3:                     # 1, 2단계: 환경 호환성 항목은 기계적 변경까지만 한다. 규칙의 sLLM 대상은 보내지 않는다
-        n_off = st.one("SELECT COUNT(*) FROM issues WHERE source='rule' AND tier='T3' AND llm=1 AND status='open'") or 0
-        if n_off:
-            st.x("UPDATE issues SET status='manual', note=? WHERE source='rule' AND tier='T3' AND llm=1 AND status='open'",
+        n_off = st.one("SELECT COUNT(*) FROM issues WHERE source='rule' AND tier='T3' AND llm=1 AND status='open' AND rule_id NOT LIKE 'R-T3-DB-%'") or 0
+        if n_off:                                  # (0.14.6) DB 규칙은 --db-compat 이 정한다(규칙의 조건 db_compat)
+            st.x("UPDATE issues SET status='manual', note=? WHERE source='rule' AND tier='T3' AND llm=1 AND status='open' AND rule_id NOT LIKE 'R-T3-DB-%'",
                  ("환경 호환성 항목을 sLLM 에 보내지 않음(--compat-llm %d. 3 을 주면 보낸다)" % compat_level(ctx),))
             LOG6.info("환경 호환성 규칙의 sLLM 대상 %d건은 보내지 않고 수동 검토로 둡니다(--compat-llm %d. 3 을 주면 보냅니다)" % (n_off, compat_level(ctx)))
     st.set_meta("no_call_reasons", [])
@@ -14451,7 +14762,7 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
                 t["sends"] = t.get("sends", 0) + 1               # (0.14.4) 보낸 차례. 정의 보강은 시도 수를 늘리지 않으므로 이름이 겹치지 않게 넣는다
                 t["key"] = sha256_bytes((llm["model"] + "\0" + ctx.system_prompt + "\0" + t["prompt"]).encode("utf-8"))
                 t["cached"] = st.one("SELECT response FROM llm_cache WHERE key=?", (t["key"],))
-                write_text(ctx.p("logs", "llm", "task%04d_s%02d_a%d_prompt.txt" % (t["id"], t["sends"], t["attempts"])),
+                write_text(ctx.p("logs", "llm", _llm_log_name(t, "prompt")),
                            ctx.system_prompt + "\n\n=====\n\n" + t["prompt"])
                 send.append(t)
                 if t["cached"] is None:
@@ -14505,12 +14816,12 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
             def record(t, rfile, ms, ok, note, info, kind):
                 st.x("INSERT INTO llm_calls(task_id,attempt,prompt_file,response_file,est_in,ms,ok,note,tok_in,tok_out,kind) "
                      "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                     (t["id"], t["attempts"], rfile.replace("response", "prompt"), rfile, t.get("est_in", 0), ms, int(ok),
+                     (t["id"], t["attempts"], rfile[:-len("response.txt")] + "prompt.txt", rfile, t.get("est_in", 0), ms, int(ok),
                       note, info.get("in") or info.get("asked_in"), info.get("out"), kind))
 
             for t in send:
                 ok, content, ms, info = (True, t["cached"], 0, {}) if t["cached"] is not None else results[t["id"]]
-                rfile = "task%04d_s%02d_a%d_response.txt" % (t["id"], t.get("sends", 1), t["attempts"])
+                rfile = _llm_log_name(t, "response")
                 write_text(ctx.p("logs", "llm", rfile), content)
                 raw = est_tokens(ctx.system_prompt + t["prompt"])
                 kind = info.get("kind", "")
@@ -14557,7 +14868,7 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
                                                             verdict, (" - " + note) if note else ""))
                 LOG6.trace("C22", "작업=%d%s 시도=%d q=%s 받아둔답=%s ms=%s 성공=%s 끝=%s 판정=%s 사유=%s 물음파일=%s 답파일=%s 재처리=%s 수정뒤검사차례=%s" % (
                     t["id"], tag, t["attempts"], _qh(t["prompt"]), t["cached"] is not None, ms, ok, info.get("finish", ""), verdict,
-                    _tv(note or "", 500), rfile.replace("response", "prompt"), rfile, bool(t.get("retry_b")), t.get("post_round") or 0))
+                    _tv(note or "", 500), rfile[:-len("response.txt")] + "prompt.txt", rfile, bool(t.get("retry_b")), t.get("post_round") or 0))
                 _TRACE.add("verdict", (verdict.split("(")[0], note or ""))
                 if verdict == "수용":
                     st.x("UPDATE tasks SET status='done', attempts=?, note=? WHERE id=?", (t["attempts"], note, t["id"]))
@@ -15450,6 +15761,24 @@ def _handle_response(ctx, t, ok, content, kind=""):
             t["hold_done"] = set(hold)
             if hold and set(hold) >= set(t["issue_ids"]):
                 return "보류", "근거로 보아 바꿀 수 없어 모델이 고치지 않음(%d곳 보류)" % len(hold)
+            req = [i for _l, i in t["plan"]["members"] if i["source"] == "request" and i["id"] not in hold and _soft_issue(ctx, i)]
+            if req and not (t.get("forced") or t.get("post_round") or t.get("retry_b") or getattr(ctx, "retry", None)):                                            # (0.14.6) 요청을 이뤘는지 확인하지 않고 받지 않는다
+                mw = re.search(r"NO_CHANGE\s*:\s*(\S.*)", content or "")
+                why = mw.group(1).strip()[:300] if mw else ""
+                if not why and not t.get("nochg_asked"):
+                    t["nochg_asked"] = True
+                    t["feedback"] = ("- 이 작업은 요청문의 의도를 [수정 대상 줄]에 적용하라는 것이다. 요청대로 고친다. 이미 요청대로라 고칠 것이 없으면 "
+                                     "'NO_CHANGE: 이미 요청대로인 까닭' 한 줄을, 근거가 없어 고칠 수 없으면 'HOLD: 사유' 한 줄을 쓴다.")
+                    return "재요청", "요청 대상에 사유 없는 NO_CHANGE: 요청을 이뤘는지 다시 물음"
+                for i in req:
+                    if why:
+                        st.x("UPDATE issues SET status='skipped', note=? WHERE id=?", (("sLLM 이 고치지 않음(이미 요청대로: %s)" % why)[:600], i["id"]))
+                    else:
+                        st.x("UPDATE issues SET status='manual', note=? WHERE id=?",
+                             ("요청 미충족: sLLM 이 두 번 모두 사유 없이 고치지 않음(NO_CHANGE). 요청이 이 줄에 맞는지 사람이 확인해야 함", i["id"]))
+                t["hold_done"] |= {i["id"] for i in req}
+                if not why:
+                    return "수동", "요청 미충족(사유 없는 NO_CHANGE 두 번)"
             return "변경없음", "sLLM 이 수정 불필요로 판단함. 사람이 확인해야 함"
         t["feedback"] = "- 출력 형식이 맞지 않는다. 수정 블록, NO_CHANGE, NEED_CONTEXT, HOLD 중 하나만 쓴다."
         return "재요청", "형식 오류"
@@ -15499,6 +15828,15 @@ def _handle_response(ctx, t, ok, content, kind=""):
     if dropped and not kept and len(ovl) == len(dropped):
         _mark_unchanged(ctx, list(t["issue_ids"]), ("sLLM 의 수정을 받지 않음: " + "; ".join(OrderedDict.fromkeys(w for _e, w in dropped)))[:500], failed=True)
         return "수동", "겹지정: 고친 호출이 다른 선언에 묶여 받지 않음"
+    if dropped and not kept and not int(ctx.cfg["limits"].get("soft_retry", 0) or 0) and not t.get("soft_reask"):
+        sh = set(t.get("scrt_hold") or {})
+        fix = [w for iid, ws in _drop_why_by_issue(t, dropped).items() if iid not in sh for w in ws if _fixable_why(w)]
+        if fix and all(_soft_issue(ctx, i) for _l, i in t["plan"]["members"]):   # (0.14.6) 인자 순서·크기 인자 같은 결함: 설정으로 끝내기 전에 한 번 더 묻는다
+            t["soft_reask"] = True
+            t["feedback"] = "\n".join("- " + w for w in list(OrderedDict.fromkeys(fix))[:4]) + \
+                "\n- [근거]에서 '바꾸지 않는다(HOLD)'인 줄은 바꾸지 않는다. 고칠 수 없으면 HOLD: 사유 를 쓴다."
+            LOG6.trace("C50", "결함재요청 작업=%d 사유=%s" % (t["id"], _tv(fix, 300)))
+            return "재요청", "고칠 수 있는 결함으로 받지 않음: 한 번 더 물음(%s)" % "; ".join(fix[:2])[:200]
     if dropped and not kept and any(_is_hold_reason(w) for _e, w in dropped):
         byi = _drop_why_by_issue(t, dropped)                    # (0.14.3) 곳마다 사유를 나눈다
         mem = [i for _l, i in t["plan"]["members"]]
@@ -16017,7 +16355,14 @@ def _compile_run1(ctx, plan, cfg, pdir, cache_key, tag):
                 _cc_put(ctx, key, ran, _cc_rel_diags(diags, root, src), raw)
         _trace_cl(ctx, "검사", rel, base[-1], pdir, tag, hit is not None, key, ran, diags, time.time() - t0, flags)
         write_text(ctx.p("logs", "compile", base[-1], rel.replace("/", "__") + tag + ".log"), raw)
-        return ran, [x for x in diags if x["kind"] != "warning"]
+        out = []
+        for x in diags:                                        # (0.14.6) 진단의 파일을 루트 기준으로(수정 전후의 같은 줄을 맞추려고)
+            if x["kind"] == "warning":
+                continue
+            fp = os.path.abspath(x.get("file") or "")
+            x = dict(x, rel=norm_rel(os.path.relpath(fp, root)) if fp.lower().startswith(os.path.abspath(root).lower()) else fp)
+            out.append(x)
+        return ran, out
 
     try:
         cache = plan.get("before_cache")                       # (0.11.0) 원본의 컴파일 결과는 한 번만 구한다(수정 뒤 검사에서 여러 번 부른다)
@@ -16040,20 +16385,59 @@ def _compile_run1(ctx, plan, cfg, pdir, cache_key, tag):
                       % (fatal[0]["code"], " ".join(fatal[0]["msg"].split())[:120]))
     old = {}
     for x in before:
-        old[(x["code"], x["msg"])] = old.get((x["code"], x["msg"]), 0) + 1
-    new = []
+        old.setdefault((x["code"], x["msg"]), []).append(x)
+    rest = []
     for x in after:
         k = (x["code"], x["msg"])
-        if old.get(k, 0) > 0:
-            old[k] -= 1
+        if old.get(k):
+            old[k].pop()
         else:
+            rest.append(x)
+    rest_old = [x for v in old.values() for x in v]
+    reworded = []
+    if rest and rest_old:                                      # (0.14.6) 같은 파일의 같은 줄(수정 전후를 맞춘 줄), 같은 오류 코드면 기존 오류의 문구만 바뀐 것
+        lmaps = {}
+        aroot = ctx.p(*(plan.get("after") or ("work", "merged")))
+        for x in list(rest):
+            r_ = x.get("rel") or ""
+            if r_ not in lmaps:
+                lmaps[r_] = _diag_line_map(ctx.p("snapshot"), aroot, r_)
+            cand = [y for y in rest_old if y["code"] == x["code"] and (y.get("rel") or "") == r_ and lmaps[r_].get(y["line"]) == x["line"]]
+            if cand:
+                rest_old.remove(cand[0])
+                rest.remove(x)
+                reworded.append((cand[0], x))
+        if reworded:
+            LOGB.trace("C33", "기존오류문구변경 %s %s" % (rel, _tv([(a["code"], a["line"], a["msg"][:60], b["msg"][:60]) for a, b in reworded], 600)))
+    new = []
+    for x in rest:
+        if True:
             if tag:                                            # (0.13.1, 45) 다른 프로젝트의 설정에서만 난 오류: 그 프로젝트를 적는다(sLLM 에 다시 물을 때도 간다)
                 x = dict(x, msg="(프로젝트 %s 의 설정에서) %s" % (tag[1:], x["msg"]))
             new.append("%s(%d줄) %s" % (x["code"], x["line"], x["msg"][:100]))
             plan.setdefault("new_diags", []).append(x)
     if new:
         return False, "새 컴파일 오류 %d건: %s" % (len(new), " | ".join(new[:3]))
-    return True, "오류 %d건 -> %d건(새로 생긴 오류 없음)" % (len(before), len(after))
+    return True, "오류 %d건 -> %d건(새로 생긴 오류 없음%s)" % (len(before), len(after),
+                                                    (". 기존 오류 %d건은 같은 줄에서 문구만 바뀜: %s" % (len(reworded), ", ".join(sorted({a["code"] for a, _b in reworded}))))
+                                                    if reworded else "")
+
+
+def _diag_line_map(root_a, root_b, rel):
+    """(0.14.6) 수정 전(root_a)과 수정 뒤(root_b)의 같은 파일에서 줄 번호의 대응 {전: 뒤}. 같은 줄과 같은 수의 줄을 바꾼 구간만 맞춘다"""
+    try:
+        if os.path.isabs(rel):
+            return {}
+        a = open(os.path.join(root_a, *rel.split("/")), "rb").read().decode("latin-1").split("\n")
+        b = open(os.path.join(root_b, *rel.split("/")), "rb").read().decode("latin-1").split("\n")
+    except OSError:
+        return {}
+    out = {}
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if op == "equal" or (op == "replace" and i2 - i1 == j2 - j1):
+            for k in range(i2 - i1):
+                out[i1 + k + 1] = j1 + k + 1
+    return out
 
 
 def verify_compile(ctx, rel):
@@ -16711,10 +17095,15 @@ def s9_report(ctx):
         (r["rule_id"], r["tier"], r["n"], r["fixed"] or 0, r["absorbed"] or 0, r["manual"] or 0) for r in rstat])
     R += ["", "단계별 상태:", ""] + _table(["단계", "상태", "건수"], [(r["tier"], r["status"], r["n"]) for r in istat])
     R += _safe_lines(ctx, "보고서의 처리 단계별 집계", _stage_report_lines, ctx)
+    ctx.store.x("UPDATE issues SET note='sLLM 이 처음에는 고치지 않았으나 다른 수정(영향 전파 등)으로 고쳐짐' WHERE status='fixed' AND note LIKE '요청 미충족%'")
     try:
         write_unchanged_list(ctx)                              # (0.14.5) 곳마다의 미수정 목록
     except Exception as e:
         LOG9.warn("미수정 목록(out/unchanged_list.md)을 쓰지 못함: %s" % e)
+    try:
+        write_llm_index(ctx)                                   # (0.14.6) sLLM 호출 목록(파일·줄·로그·받은 수정)
+    except Exception as e:
+        LOG9.warn("sLLM 호출 목록(out/llm_index.md)을 쓰지 못함: %s" % e)
     _est = {"verified": "verified(컴파일 통과)", "static_ok": "static_ok(정적 검사만, 컴파일 미수행)"}
     R += ["", "## 5. 수정 레코드", ""] + (_table(["출처", "상태", "건수"], [(r["origin"], _est.get(r["status"], r["status"]), r["n"]) for r in estat])
                                        if estat else ["없음."])
@@ -18092,6 +18481,10 @@ def _make_ctx(args, need_env=True):
     _CASES.open(ctx.p("logs", "review_cases.log"))           # (0.13.0) 실제 시험 뒤 확인할 사례
     _TRACE.open(ctx.p("logs", "trace.log"))                    # (0.14.2) 체크포인트 기록
     LOGA.info("실행 폴더: %s" % ctx.run_dir)
+    try:
+        write_run_options(ctx.p("out", "run_options.json"), args)   # (0.14.6) 이번 실행의 run 옵션 전체(Invoke-VupdateJson.ps1 로 다시 돌린다)
+    except Exception as e:
+        LOGA.warn("실행 옵션(out/run_options.json)을 쓰지 못함: %s" % e)
     LOGA.info("호출자: %s" % ctx.opts["caller"])
 
     # --- 서버 설정 + 실행 옵션 ---
@@ -18991,6 +19384,86 @@ def usage_text(md=False):
     return "\n".join(L)
 
 
+RUN_TOP_OPTS = ("console-encoding", "verbose")      # run 앞에 오는 옵션(Invoke-VupdateJson.ps1 이 run 앞에 둔다)
+
+
+def _run_actions():
+    """(0.14.6) run 명령의 옵션 [(키, argparse action)]. 키는 긴 옵션 이름에서 -- 를 뗀 것(예: from-vs). 앞의 공통 옵션도 담는다"""
+    p = build_parser()
+    sub = next(a for a in p._actions if isinstance(a, argparse._SubParsersAction))
+    out = []
+    for a in p._actions + sub.choices["run"]._actions:
+        if not a.option_strings or isinstance(a, (argparse._HelpAction, argparse._VersionAction)):
+            continue
+        key = max(a.option_strings, key=len).lstrip("-")
+        if key not in [k for k, _a in out]:
+            out.append((key, a))
+    return out
+
+
+def _opt_kind(a):
+    """옵션의 꼴: flag(켬/끔), list(여러 번 줄 수 있음), value"""
+    if isinstance(a, (argparse._StoreTrueAction, argparse._StoreFalseAction)):
+        return "flag"
+    if isinstance(a, argparse._AppendAction):
+        return "list"
+    return "value"
+
+
+def write_run_options(path, args):
+    """(0.14.6) 이번 실행의 run 옵션 전체를 {옵션: 값} JSON 으로. 주지 않은 옵션은 null(Invoke-VupdateJson.ps1 은 null 을 건너뛴다)"""
+    data = OrderedDict([("_설명", "vupdate %s 의 run 옵션(옵션: 값). null 은 주지 않은 것. Invoke-VupdateJson.ps1 -Options 이 파일 로 다시 돌린다. "
+                                  "모든 옵션의 설명은 'vupdate options-example' 이 만드는 run_options.example.jsonc 에 있다" % VERSION)])
+    for key, a in _run_actions():
+        v = getattr(args, a.dest, None)
+        if _opt_kind(a) == "flag":
+            v = bool(v)
+        elif isinstance(v, (list, tuple)):
+            v = [str(x) for x in v]
+        elif v is not None and not isinstance(v, (bool, int, float)):
+            v = str(v)
+        data[key] = v
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+_OPT_EXAMPLES = {"package": "D:/src/PKG_A", "from-vs": "2008", "to-vs": "2022", "compat-llm": "3",
+                 "ask": ["WriteLog 호출에 줄 번호 인자(__LINE__)를 추가한다", "g_data 배열을 구조체 배열로 바꾼다"]}
+
+
+def cmd_options_example(args):
+    """(0.14.6) 모든 run 옵션을 설명 주석과 함께 담은 예시와 최소 예시를 만든다"""
+    out = os.path.abspath(getattr(args, "out", None) or ".")
+    os.makedirs(out, exist_ok=True)
+    acts = _run_actions()
+    L = ["// vupdate %s 의 run 옵션 예시. Invoke-VupdateJson.ps1 -Options 이 파일 로 실행한다." % VERSION,
+         "// 꼴: \"옵션\": 값. 줄 전체가 // 로 시작하는 줄은 설명이다(PowerShell 이 읽기 전에 뺀다. 값 뒤에 // 를 붙이지 않는다).",
+         "// null 이나 \"\" 는 주지 않은 것이다. 켬/끔 옵션은 true/false. 여러 번 주는 옵션(ask, only, exclude, disable-rule)은 [\"…\", \"…\"].",
+         "// 경로의 역슬래시는 두 번(\\\\) 쓰거나 / 를 쓴다. 요청문(ask)은 실제 요청 글을 그대로 적는다.", "{"]
+    for n, (key, a) in enumerate(acts):
+        kind = _opt_kind(a)
+        hlp = " ".join(str(a.help or "").replace("%%", "%").split())
+        L.append("  // --%s%s" % (key, (" (%s)" % {"flag": "켬/끔: true 면 켠다", "list": "여러 개: 배열"}[kind]) if kind != "value" else ""))
+        for k in range(0, len(hlp), 110):
+            L.append("  //   " + hlp[k:k + 110])
+        if getattr(a, "choices", None):
+            L.append("  //   고를 수 있는 값: " + ", ".join(str(c) for c in a.choices))
+        if key in RUN_TOP_OPTS:
+            L.append("  //   (run 앞에 붙는 공통 옵션)")
+        v = _OPT_EXAMPLES.get(key, False if kind == "flag" else None)
+        L.append("  %s: %s%s" % (json.dumps(key), json.dumps(v, ensure_ascii=False), "," if n < len(acts) - 1 else ""))
+    L.append("}")
+    full = os.path.join(out, "run_options.example.jsonc")
+    write_text(full, "\n".join(L) + "\n")
+    mini = OrderedDict([("_설명", "최소 실행 옵션. 요청문(ask)은 실제 요청 글을 그대로 적는다. 다른 옵션은 run_options.example.jsonc 를 본다")])
+    mini.update((k, _OPT_EXAMPLES[k]) for k in ("package", "from-vs", "to-vs", "compat-llm", "ask"))
+    mini["from-db"], mini["to-db"] = "2008", "2025"
+    small = os.path.join(out, "run_options.min.json")
+    write_text(small, json.dumps(mini, ensure_ascii=False, indent=2) + "\n")
+    print("예시를 만들었습니다:\n  %s (모든 옵션, 설명 주석)\n  %s (최소 실행 옵션)\n실행: .\\Invoke-VupdateJson.ps1 -Options %s" % (full, small, small))
+    return 0
+
+
 def cmd_examples(args):
     print(usage_text(md=bool(getattr(args, "md", False))))
     return EXIT_OK
@@ -19015,7 +19488,7 @@ def build_parser():
     r.add_argument("--from-os", dest="from_os", metavar="\"이름 판\"", help="원본 OS(선택). 예: \"Windows 7\"")
     r.add_argument("--to-os", dest="to_os", metavar="\"이름 판\"",
                    help="대상 OS(선택). 예: \"Windows 11\". 주면 sLLM 요청의 [환경]과 보고서에 들어가고, 낮은 WINVER 를 이 OS 의 값으로 올린다")
-    r.add_argument("--from-db", dest="from_db", metavar="\"이름 판\"", help="원본 DB(선택). 예: \"Oracle 11g\"")
+    r.add_argument("--from-db", dest="from_db", metavar="\"이름 판\"", help="원본 DB(선택). 예: \"Oracle 11g\". SQL Server 는 판(2008, 2008R2, 2012 … 2025)을 주면 판별 규칙이 켜진다")
     r.add_argument("--to-db", dest="to_db", metavar="\"이름 판\"",
                    help="대상 DB(선택). 예: \"Oracle 19c\". 주면 sLLM 요청의 [환경]과 보고서에 들어간다. 규칙의 조건(when 의 db)으로도 쓸 수 있다")
     r.add_argument("--request", help="요청사항(파일 경로 또는 config/requests 안의 이름)")
@@ -19079,6 +19552,9 @@ def build_parser():
     r.add_argument("--no-compile", dest="no_compile", action="store_true", help="컴파일 검사를 하지 않음")
     r.add_argument("--no-llm", dest="no_llm", action="store_true",
                    help="sLLM 을 쓰지 않는다. 규칙 수정만 하고 sLLM 대상은 수동 검토로 보낸다(요청문도 분석하지 못한다)")
+    r.add_argument("--db-compat", dest="db_compat", default=None, metavar="1|2|3",
+                   help="(0.14.6) DB(SQL Server 2008~2025) 규칙의 처리 깊이. 1: 설정·수동 목록만, 2: 1 + 기계적 변환(연결 문자열의 SNAC 드라이버 이름), "
+                        "3: 2 + 남은 것을 sLLM 에(없어진 T-SQL 구문 등). 주지 않으면 --compat-llm 을 따른다. --from-db, --to-db 에 SQL Server 판을 줄 때만 켜진다")
     r.add_argument("--compat-llm", dest="compat_llm", nargs="?", const="(값 없음)", default=None, metavar="1|2|3",
                    help="환경 호환성 항목의 처리 깊이. 위 단계는 아래 단계의 일을 모두 한다. 1(기본): 기계적 변경만 한다(규칙의 수정과 설정 처리). "
                         "규칙이 고치지 못한 것은 수동 검토 목록에 올린다. 2: 1 에 더해, 선언을 읽어 판정하는 기계적 변환까지 한다"
@@ -19136,6 +19612,10 @@ def build_parser():
     x = sub.add_parser("examples", help="옵션별 사용 예를 본다")
     x.add_argument("--md", action="store_true", help="마크다운 표로 낸다(문서 23 의 본문)")
     x.set_defaults(func=cmd_examples)
+
+    o = sub.add_parser("options-example", help="(0.14.6) run 옵션 전체를 설명 주석과 함께 담은 JSON 예시와 최소 예시를 만든다")
+    o.add_argument("--out", help="만들 폴더. 기본 현재 폴더")
+    o.set_defaults(func=cmd_options_example)
 
     t = sub.add_parser("selftest", help="설치 확인용 자체 시험(샘플 패키지 + 모의 sLLM)")
     t.add_argument("--dir", help="작업 폴더. 생략하면 임시 폴더")

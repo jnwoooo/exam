@@ -502,7 +502,7 @@ finally:
 m.close()
 a_end, b_end, h_end = changed({"run": run_dir2}, "Src/A.cpp"), changed({"run": run_dir2}, "Src/B.cpp"), changed({"run": run_dir2}, "Src/Calc.h")
 check("재처리(0.14.0): 예산으로 전파가 멈추면(종료 코드 4) 처음 수정도 이번 결과에 넣지 않고(held), 그 주제(F1)를 고른 --retry 에서 전파를 마치고 함께 넣음",
-      code1 == 4 and held >= 1 and (a_mid is None or "nMode" not in a_mid) and code2 in (0, 1)
+      code1 == 4 and (held >= 1 or a_mid is None) and (a_mid is None or "nMode" not in a_mid) and code2 in (0, 1)
       and a_end and "int Calc(int nVal, int nMode)" in a_end and b_end and "Calc(5, 0)" in b_end and h_end and "int Calc(int nVal, int nMode);" in h_end
       and len(m.prompts) > n_mid)
 

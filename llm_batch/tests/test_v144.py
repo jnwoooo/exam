@@ -442,7 +442,7 @@ check("2 정의 보강 뒤 마지막 답의 변환(static 배열에 리터럴)�
 logs = sorted(os.path.basename(x) for x in glob.glob(os.path.join(r2["run"], "logs", "llm", "task*_prompt.txt")))
 rlogs = sorted(os.path.basename(x) for x in glob.glob(os.path.join(r2["run"], "logs", "llm", "task*_response.txt")))
 print("로그:", logs, rlogs)
-check("6 정의 보강 두 번 + 마지막 답: 물음 로그 3개가 따로 남음(s01~s03)", len([x for x in logs if re.match(r"task\d{4}_s0[1-3]_a1_prompt\.txt", x)]) == 3)
+check("6 정의 보강 두 번 + 마지막 답: 물음 로그 3개가 따로 남음(s01~s03)", len([x for x in logs if re.match(r"task\d{4}_s0[1-3]_a1_Src__P\.cpp_L\d+-\d+_prompt\.txt", x)]) == 3)
 check("6 답 로그도 3개가 따로 남고 첫 답(NEED_CONTEXT: ST_A_B)이 덮어써지지 않음",
       len(rlogs) == 3 and any("NEED_CONTEXT: ST_A_B" in open(os.path.join(r2["run"], "logs", "llm", x), encoding="utf-8").read() for x in rlogs))
 
@@ -503,6 +503,7 @@ void Q1(REC* pRec)
 }
 """
 pkg3 = make_pkg("V144B", (("Src/Q.cpp", SRC3),))
+os.environ["VUPDATE_PREJUDGE"] = "0"                       # (0.14.6) [근거]의 HOLD 줄도 보내 본다(아래 끝에서 켠 실행과 견준다)
 m = Mock(to_s)
 r3 = run("b", pkg3, m, compat_llm=3)
 m.close()
@@ -574,6 +575,18 @@ m.close()
 rows6 = issues_of(r6)
 check("5 블록과 HOLD 를 함께 쓰면 블록이 없는 대상 줄은 '근거 부족' 보류(사람 확인 사유 'sLLM 응답에 이 지점의 수정이 없음'이 아님)",
       any("근거 부족, 모델 판단" in (x[3] or "") for x in rows6) and not any("수정이 없음" in (x[3] or "") for x in rows6))
+
+os.environ.pop("VUPDATE_PREJUDGE", None)
+m = Mock(to_s)
+r7 = run("e", pkg3, m, compat_llm=3)
+m.close()
+rows7, c7 = issues_of(r7), changed(r7, "Src/Q.cpp") or ""
+asked7 = "\n".join(u for u in m.prompts if "[요청 원문]" not in u)
+check("(0.14.6) 미리 판정: 도구가 HOLD 로 판정한 줄(g_time, pRec->szTime, g_shared)은 sLLM 에 보내지 않고 같은 사유로 보류",
+      "strcpy(g_time, pszTime)" not in asked7 and "pRec->szTime" not in asked7 and "g_shared" not in asked7
+      and all(any(x[2] == "manual" and (x[3] or "").startswith("보류(") for x in rows7 if t in (x[4] or "")) for t in ("g_time", "pRec->szTime", "g_shared")))
+check("(0.14.6) 미리 판정: 바꿀 수 있는 줄(g_ok)만 보내 받고, 호출 수가 줄어듦", 'sprintf_s(g_ok, sizeof(g_ok), "[%s]", a);' in c7
+      and len([u for u in m.prompts if "[요청 원문]" not in u]) < len(asked3))
 
 bad = [n for n, ok in checks if not ok]
 for n, ok in checks:
