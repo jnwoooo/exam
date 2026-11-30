@@ -362,12 +362,13 @@ check("3단계: 지역 배열에 최대 길이가 증명되는 수정(_itoa_s 10
       "증명하지 못해 보류(0.14.3, 원래 코드 그대로, 수동 검토의 보류)",
       "_itoa_s(n, szNum, sizeof(szNum), 10);" in leg and "    strcpy(m_szName, p);" in leg
       and any(x["rule_id"] == "R-T3-CRT-SECURE-REST" and (x["note"] or "").startswith("보류(안전성 미입증)") and "m_szName" in x["note"] for x in r4["manual"]))
-check("3단계: 포인터(멤버 포인터, 함수 인자)에 sizeof 를 쓴 수정은 그 블록만 받지 않고 사유와 함께 남김. 모델이 그대로 둔 줄은 수동 검토로 올리지 않음",
+check("3단계: 포인터(멤버 포인터, 함수 인자)에 sizeof 를 쓴 수정은 그 블록만 받지 않고 사유와 함께 남김. 모델이 그대로 둔 함수 인자 버퍼 줄(strcat(pOut))은 '수정 불필요'가 아니라 도구 판정의 보류(0.14.4)",
       "strcpy(m_pName, p);" in leg and "strcpy(pOut, szNum);" in leg and "strcat(pOut, \"!\");" in leg
       and sum(1 for x in r4["manual"] if x["rule_id"] == "R-T3-CRT-SECURE-REST" and "포인터의 sizeof" in (x["note"] or "")) == 2
-      and not any("strcat" in (x["title"] or "") + (x["note"] or "") for x in r4["manual"]))
+      and any((x["note"] or "").startswith("보류(안전성 미입증)") and "pOut" in (x["note"] or "") and "함수 인자" in (x["note"] or "") for x in r4["manual"]
+              if x["line"] == 12))
 check("3단계: 집계와 보고서가 3단계의 sLLM 대상이라고 적고, 이름만 바꾼 곳은 보안 CRT 경고가 남는다고 적음",
-      re.search(r"3단계 sLLM 수정: 대상 5 / 규칙 수정 0 / sLLM 수정 요청 5\(보낸 것 5, 작업 \d+, 호출 \d+\) / sLLM 수정 1 / 미수정 3 / sLLM 이 고칠 필요가 없다고 본 곳 1", r4["log"]) is not None
+      re.search(r"3단계 sLLM 수정: 대상 5 / 규칙 수정 0 / sLLM 수정 요청 5\(보낸 것 5, 작업 \d+, 호출 \d+\) / sLLM 수정 1 / 미수정 4$", r4["log"], re.M) is not None
       and "3단계의 sLLM 대상이다" in r4["report"] and "POSIX 이름을 밑줄 이름으로 바꾼 1곳 가운데 1곳" in r4["report"])
 m = Mock(an(), leg_fix)
 r4b = run("d2", pk4, m, compat_llm=2, deprecated="fix")

@@ -142,7 +142,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.14.3"
+VERSION = "0.14.4"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -1602,9 +1602,9 @@ def find_decl(struct, pos, name, big=()):
                 m = rx.match(stmt)
                 if m:
                     return _decl_info("local", stmt, name, m.group(1), i + 1)
-                hs = max(struct.rfind(";", 0, i), struct.rfind("}", 0, i), struct.rfind("{", 0, i)) + 1
+                hs, func_like = _block_head(struct, i)       # (0.14.4) for (…; …; i++) { 의 'i++)' 를 함수 머리로 보지 않는다
                 head = struct[hs:i]
-                if ")" in head and not re.match(r"\s*(?:else\s+)?(?:if|for|while|switch|catch|do|try|else)\b", head):
+                if func_like:
                     pm = re.search(r"[(,]\s*([^(),]*?[\s\*&])%s\s*(\[[^\]]*\])?\s*(?:=[^,)]*)?[,)]" % re.escape(name), head)
                     if pm:
                         return _decl_info("param", pm.group(1) + name + (pm.group(2) or ""), name, pm.group(2), hs, head)
@@ -1624,6 +1624,55 @@ def find_decl(struct, pos, name, big=()):
             end = i
         i -= 1
     return None
+
+
+_CTRL_KW = ("if", "for", "while", "switch", "catch")
+_TAIL_KW = ("const", "override", "final", "volatile", "noexcept")
+
+
+def _paren_open_back(struct, close):
+    """close 위치의 ')' 와 짝인 '(' 의 위치(뒤에서 앞으로). 못 찾으면 -1"""
+    depth = 0
+    for j in range(close, -1, -1):
+        ch = struct[j]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            depth -= 1
+            if depth == 0:
+                return j
+        elif ch in "{};" and depth <= 1 and ch != ";":
+            return -1                                          # 괄호 안에 중괄호가 나오면 짝을 잃은 것
+    return -1
+
+
+def _block_head(struct, brace):
+    """(0.14.4) brace 위치의 '{' 앞 머리글의 시작과, 그 머리가 함수(또는 함수 같은 것: 생성자 초기화 목록, 람다 등)인가.
+    '{' 앞이 ')' 면 짝인 '(' 를 찾아 그 앞 낱말을 본다: if·for·while·switch·catch 면 제어문, 그 밖이면 함수.
+    for 의 괄호 안의 ';' 에서 머리글이 끊기지 않게, 머리글의 시작은 '(' 앞에서 찾는다.
+    const·override·noexcept 같은 꼬리 낱말과 throw(…)·noexcept(…) 는 건너뛴다. '{' 앞이 ')' 가 아니면(else, do, try, struct, = 등) 함수가 아니다"""
+    def start_before(x):
+        return max(struct.rfind(";", 0, x), struct.rfind("}", 0, x), struct.rfind("{", 0, x)) + 1
+    j = brace - 1
+    for _ in range(8):
+        while j >= 0 and struct[j].isspace():
+            j -= 1
+        m = re.search(r"([A-Za-z_]\w*)$", struct[max(0, j - 40):j + 1]) if j >= 0 else None
+        if m and m.group(1) in _TAIL_KW:
+            j -= len(m.group(1))
+            continue
+        if j < 0 or struct[j] != ")":
+            return start_before(brace), False
+        k = _paren_open_back(struct, j)
+        if k < 0:
+            return start_before(brace), True
+        w = re.search(r"([A-Za-z_]\w*)\s*$", struct[max(0, k - 60):k])
+        word = w.group(1) if w else ""
+        if word in ("throw", "noexcept"):                      # void f() throw() { : 그 앞의 ')' 로 다시 본다
+            j = k - len(word) - 1
+            continue
+        return start_before(k), word not in _CTRL_KW
+    return start_before(brace), False
 
 
 def init_shape(struct, open_pos):
@@ -1788,12 +1837,13 @@ RULES = [
     {"id": "R-T3-CRT-SECURE-REST", "tier": "T3", "category": "CRT", "llm": True, "soft": True, "detector": "crt_rest",
      "title": "보안 CRT 경고(C4996)가 남은 호출을 sLLM 의 판단으로(--compat-llm 3)",
      "when": {"since": 2005, "standing": True, "compat": 3},
-     "guidance": "이 호출은 사용 중단 경고(C4996) 대상이다. 보안 함수로 바꿔도 동작이 같다고 판단되면 바꾼다. 보안 함수의 이름은 옛 이름 뒤에 _s 만 "
-                 "붙인 것이다(strcpy -> strcpy_s, _itoa -> _itoa_s). 크기 인자는 쓰는 대상이 이 조각이나 [참고]에 선언이 보이는 배열일 때만 "
-                 "sizeof(배열) 로 준다. 다음은 고치지 않는다: 대상이 포인터나 함수 인자여서 크기를 알 수 없는 것, 버퍼의 중간 위치(buf + n, &buf[n])나 "
-                 "끝에 0 이 없는 고정 길이 필드에 쓰는 것, strncpy 와 strncat(끝의 0 과 채움이 달라진다), 반환값을 쓰는 호출(보안 함수는 반환 "
-                 "타입이 다르다), fopen·localtime·gmtime·ctime·strtok·getenv·sscanf 처럼 문장의 구조가 달라지는 것. 고칠 줄이 없으면 NO_CHANGE 를 쓴다. "
-                 "(고치지 않은 줄의 경고는 프로젝트 설정으로 꺼진다)"},
+     "guidance": "이 호출은 사용 중단 경고(C4996) 대상이다. [근거: 보안 함수로 바꿀 수 있는지]에서 도구가 '바꿀 수 있다'고 판정한 호출만 바꾼다. "
+                 "판정의 조건(받는 쪽 검사도 같다): 목적지가 이 함수의 지역 char 배열이거나 이 파일의 static char 배열이고, 크기를 숫자로 알며, "
+                 "memcpy·send 같은 바이트 단위 함수에 쓰이지 않고, 쓸 내용의 최대 길이 + NUL 이 그 배열에 들어간다(원본이 리터럴이거나 크기를 아는 "
+                 "char 배열, 형식의 최대 길이를 정할 수 있음). 보안 함수의 이름은 옛 이름 뒤에 _s 만 붙인 것이고(strcpy -> strcpy_s, _itoa -> _itoa_s), "
+                 "크기 인자는 sizeof(목적지) 다. '바꾸지 않는다(HOLD)'인 호출, 근거가 없는 호출(입력의 최대 길이나 값의 범위를 모름)은 바꾸지 않고 "
+                 "HOLD: 사유 를 쓴다. NO_CHANGE 는 고칠 필요가 없을 때만 쓴다. strncpy·strncat, 반환값을 쓰는 호출, fopen·localtime·strtok·getenv·sscanf "
+                 "처럼 문장의 구조가 달라지는 것은 바꾸지 않는다. (바꾸지 않은 줄의 경고는 프로젝트 설정으로 꺼진다)"},
     {"id": "R-T3-WINSOCK-REST", "tier": "T3", "category": "Windows API", "llm": True, "soft": True, "detector": "winsock_rest",
      "title": "사용 중단된 Winsock 주소 변환 함수를 sLLM 의 판단으로(--compat-llm 3)",
      "when": {"since": 2013, "compat": 3},
@@ -2615,11 +2665,13 @@ _FMT_HEX = {"": 8, "hh": 2, "h": 4, "l": 8, "w": 8, "I32": 8, "ll": 16, "L": 16,
 _FMT_OCT = {"": 11, "hh": 3, "h": 6, "l": 11, "w": 11, "I32": 11, "ll": 22, "L": 22, "I64": 22, "I": 22, "z": 22, "j": 22, "t": 22}
 
 
-def _lit_max_len(bodies, codec, fmt):
+def _lit_max_len(bodies, codec, fmt, args=None, size_of=None):
     """(0.14.3) 문자열 리터럴이 쓸 수 있는 바이트 수의 상한(NUL 제외). fmt 면 printf 형식으로 읽어 출력의 최대 길이를 센다.
     값의 범위를 모르는 정수는 그 타입의 가장 긴 글로 센다(%d 11자, %lld 20자). 길이를 정할 수 없는 변환(%s 정밀도 없음, %f, %ls,
-    너비·정밀도 *, %n)이 있으면 None(증명하지 못함)"""
-    n = 0
+    너비·정밀도 *, %n)이 있으면 None(증명하지 못함)
+    (0.14.4) args(형식 뒤의 인자 글)와 size_of(이름 -> char 배열의 바이트 또는 None)를 주면, %s 의 인자가 크기를 아는 char 배열일 때
+    그 크기-1 로, 정수 변환의 인자가 숫자 리터럴이면 그 글자 수로 센다"""
+    n, ci = 0, 0
     for body in bodies:
         i = 0
         while i < len(body):
@@ -2642,6 +2694,20 @@ def _lit_max_len(bodies, codec, fmt):
                     return None
                 ln = ln or ""
                 p = int(prec) if prec else None
+                arg = (args[ci].strip() if args and ci < len(args) else "")
+                ci += 1
+                if conv in "diuxXo" and re.fullmatch(r"-?\d+", arg):   # (0.14.4) 숫자 리터럴 인자: 그 글자 수
+                    v = int(arg)
+                    lit = (format(v, "x") if conv in "xX" else format(v, "o") if conv == "o" else str(abs(v))) if (v >= 0 or conv in "di") else None
+                    if lit is not None:
+                        base = max(len(lit), p or 0) + (1 if (v < 0 or "+" in (flags or "") or " " in (flags or "")) and conv in "di" else 0)
+                        n += max(int(width) if width else 0, base)
+                        continue
+                if conv == "s" and p is None and ln not in ("l", "w", "ll") and size_of and re.fullmatch(r"[A-Za-z_]\w*", arg):
+                    sz = size_of(arg)                         # (0.14.4) 크기를 아는 char 배열: 그 크기-1 자까지
+                    if sz:
+                        n += max(int(width) if width else 0, sz - 1)
+                        continue
                 if conv in "di":
                     base = _FMT_SIGNED.get(ln)
                     base = None if base is None else max(base, (p or 0) + 1)
@@ -2679,14 +2745,19 @@ def _lit_max_len(bodies, codec, fmt):
     return n
 
 
-def _scrt_need(name, arg_texts, codec):
+def _scrt_need(name, arg_texts, codec, size_of=None):
     """(0.14.3) 보안 CRT 호출이 목적지에 쓸 바이트 수(NUL 제외)의 (하한, 상한, 상한을 모르는 까닭).
-    name 은 옛 이름이나 _s 이름. arg_texts 는 목적지 다음의 인자 글(크기 인자는 뺀 것). 상한을 모르면 상한은 None"""
+    name 은 옛 이름이나 _s 이름. arg_texts 는 목적지 다음의 인자 글(크기 인자는 뺀 것). 상한을 모르면 상한은 None.
+    (0.14.4) size_of(이름 -> char 배열의 바이트 또는 None)를 주면 원본이 크기를 아는 char 배열일 때 그 크기-1 을 상한으로 쓴다"""
     base = name[:-2] if name.endswith("_s") else name
     if base == "strcpy":
         lits = _c_literals(arg_texts[0]) if arg_texts else None
         if lits is None:
-            return 0, None, "복사할 원본이 문자열 리터럴이 아니라 길이를 알 수 없음"
+            a0 = (arg_texts[0] if arg_texts else "").strip()
+            sz = size_of(a0) if (size_of and re.fullmatch(r"[A-Za-z_]\w*", a0)) else None
+            if sz:
+                return 0, sz - 1, ""
+            return 0, None, "복사할 원본이 문자열 리터럴이 아니라 길이를 알 수 없음(원본 %s 는 크기를 아는 char 배열도 아니다)" % (a0[:30] or "?")
         k = _lit_max_len(lits, codec, False)
         return k, k, ""
     if base == "strcat":
@@ -2696,8 +2767,8 @@ def _scrt_need(name, arg_texts, codec):
         lits = _c_literals(arg_texts[0]) if arg_texts else None
         if lits is None:
             return None, None, "형식이 문자열 리터럴이 아님"
-        mx = _lit_max_len(lits, codec, True)
-        return _lit_min_len(lits, codec, True), mx, ("" if mx is not None else "형식의 출력 최대 길이를 정할 수 없음(%s 정밀도 없음, %f, 너비 *, %n 등)")
+        mx = _lit_max_len(lits, codec, True, args=arg_texts[1:], size_of=size_of)
+        return _lit_min_len(lits, codec, True), mx, ("" if mx is not None else "형식의 출력 최대 길이를 정할 수 없음(%s 의 인자가 크기를 아는 char 배열이 아님, %f, 너비 *, %n 등)")
     if base in ("_strlwr", "_strupr"):
         return 0, 0, ""                                       # 제자리에서 바꾼다(길이가 그대로다)
     if base in ("_itoa", "_ltoa", "_ultoa", "_i64toa", "_ui64toa"):
@@ -2851,7 +2922,15 @@ def _scrt_site(d, blocks, big, m):
         rc = _paren_close(d.struct, rm.end() - 1)
         if rc > 0 and re.search(r"\b%s\b" % re.escape(dest), d.code[rm.end():rc]):
             return "raw", {}
-    mn, mx, why = _scrt_need(name, [d.text[a:b] for a, b in parts[1:]], d.codec)     # (0.14.3) 최소가 아니라 최대 길이로 판정한다
+    def local_size(nm):                                       # (0.14.4) 같은 함수의 지역 char 1차원 배열의 바이트
+        rr = find_decl(d.struct, m.start(), nm, big)
+        if not rr or rr["kind"] != "local" or not rr.get("certain") or not rr.get("is_array"):
+            return None
+        mm = re.search(r"\b%s\s*((?:\[[^\]]*\])+)" % re.escape(nm), rr["text"])
+        if not mm or mm.group(1).count("[") != 1 or not re.match(r"^(?:(?:static|const)\s+)*(?:char|CHAR)\b", rr["text"]):
+            return None
+        return _scrt_size(mm.group(1)[1:-1], d)
+    mn, mx, why = _scrt_need(name, [d.text[a:b] for a, b in parts[1:]], d.codec, local_size)     # (0.14.3) 최소가 아니라 최대 길이로 판정한다
     if mn is None:
         return "format", {}
     if mn + 1 > size:
@@ -9711,6 +9790,7 @@ LOG6 = Log("S6.sLLM수정")
 ELIDE_MARK = "/*@@ELIDED"
 _SR_RE = re.compile(r"<{5,}[ \t]*SEARCH[ \t]*\r?\n(.*?)\r?\n={5,}[ \t]*\r?\n(.*?)(?:\r?\n)?>{5,}[ \t]*REPLACE", re.S)
 _NEED_RE = re.compile(r"NEED_CONTEXT\s*:\s*([A-Za-z_~][\w:~]*)")
+_HOLD_RE = re.compile(r"(?m)^[ \t]*HOLD[ \t]*:[ \t]*(.+?)[ \t]*$")     # (0.14.4) 근거가 없어 바꿔도 동작이 같은지 확인할 수 없음
 _ALLOW_MARGIN_LINES = 10
 
 SYSTEM_PROMPT = """당신은 C++ 레거시 코드를 새 컴파일러 환경에 맞게 최소한으로 고치는 도구다.
@@ -9725,6 +9805,8 @@ SYSTEM_PROMPT = """당신은 C++ 레거시 코드를 새 컴파일러 환경에 
 >>>>>>> REPLACE
 (나) 수정이 필요 없으면 NO_CHANGE 한 줄만 쓴다.
 (다) 판단에 필요한 정의가 없으면 NEED_CONTEXT: 심볼이름 한 줄만 쓴다.
+(라) 고쳐야 하지만 바꿔도 동작이 같다는 근거(입력의 최대 길이, 값의 범위 등)가 없으면 HOLD: 사유 한 줄을 쓴다.
+    고친 블록과 함께 쓰면 블록이 없는 대상 줄은 보류로 남는다. NO_CHANGE 는 고칠 필요가 없을 때만 쓴다.
 3. SEARCH 에는 [코드 조각]의 줄을 한 글자도 바꾸지 않고 복사한다.
 4. /*@@ELIDED 로 시작하는 표식이 있는 줄은 SEARCH 와 REPLACE 에 넣지 않는다."""
 
@@ -9887,7 +9969,8 @@ def check_block(task, search, replace):
 
 
 def _symbol_hits(ctx, short):
-    """이름의 정의(#define, typedef, struct·class·union·enum)가 있는 (파일, 위치) 목록. 파일마다 처음 것 하나다. 이름별로 한 번만 찾는다."""
+    """이름의 정의(#define, typedef, struct·class·union·enum)가 있는 (파일, 위치) 목록. 파일마다 처음 것 하나다. 이름별로 한 번만 찾는다.
+    (0.14.4) 정규식이라 대소문자와 '_' 를 정확히 가린다. 앞선 선언(struct X;)은 정의가 아니므로 본문이 있는 것을 먼저 본다"""
     c = getattr(ctx, "_sym_hits", None)
     if c is None:
         c = ctx._sym_hits = {}
@@ -9896,9 +9979,11 @@ def _symbol_hits(ctx, short):
                         % ((re.escape(short),) * 3), re.M)
         out = []
         for r in ctx.store.q("SELECT path FROM files WHERE kind='source' AND status IN ('대상','읽기전용','범위제외') ORDER BY path"):
-            m = rx.search(get_doc(ctx, r["path"]).code)
-            if m:
-                out.append((r["path"], m.start()))
+            code = get_doc(ctx, r["path"]).code
+            ms = list(rx.finditer(code))
+            body = [m for m in ms if not re.match(r"\s*(?:struct|class|union|enum)\s+\w+\s*;", code[m.start():m.end() + 1])]
+            if body or ms:
+                out.append((r["path"], (body or ms)[0].start()))
         c[short] = out
     return c[short]
 
@@ -9908,14 +9993,17 @@ def find_symbol_snippet(ctx, name, rel=None):
     (0.10.8) 같은 이름의 정의가 여러 파일에 있으면 묻는 파일(rel)에서 보이는 것을 고른다(_pick_by_file). rel 이 없으면 처음 것이다."""
     st = ctx.store
     short = name.split("::")[-1]
-    rows = st.q("SELECT path, sig_start, end FROM functions WHERE name=? OR name LIKE ? LIMIT 20", (name, "%::" + short))
-    if rows:
+    esc = short.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")    # (0.14.4) LIKE 의 '_'·'%' 를 글자 그대로
+    rows = st.q("SELECT path, sig_start, end, name FROM functions WHERE name=? OR name LIKE ? ESCAPE '\\' LIMIT 50", (name, "%::" + esc))
+    want = name if "::" in name else None                    # LIKE 는 대소문자를 가리지 않는다: 정확히 같은 이름만 남긴다
+    rows = [r for r in rows if r["name"] == name or (r["name"].endswith("::" + short) and (want is None or r["name"].endswith(want)))]
+    hits = _symbol_hits(ctx, short) if "::" not in name else []
+    if rows and not hits:                                      # 타입·매크로 정의가 있으면 그것을 먼저 준다(함수 검색이 앞서 엉뚱한 것을 주지 않게)
         row = rows[0]
         if rel and len(rows) > 1:
             row = rows[_pick_by_file(ctx, rel, [r["path"] for r in rows])[0][0]]
         d = get_doc(ctx, row["path"])
-        return "// %s\n%s" % (row["path"], d.text[row["sig_start"]:min(row["end"], row["sig_start"] + 1500)])
-    hits = _symbol_hits(ctx, short)
+        return "// %s (함수 %s)\n%s" % (row["path"], row["name"], d.text[row["sig_start"]:min(row["end"], row["sig_start"] + 1500)])
     if not hits:
         return ""
     (p, pos), note = hits[0], ""
@@ -9924,6 +10012,29 @@ def find_symbol_snippet(ctx, name, rel=None):
         p, pos = hits[idx[0]]
         note = " (같은 이름의 정의 %d곳 가운데 %s)" % (len(hits), basis or "처음 것. 이 파일에서 보이는 것인지 확인하지 못함")
     return "// %s%s\n%s" % (p, note, get_doc(ctx, p).text[pos:pos + 1200])
+
+
+def _need_decl_snippet(ctx, t, name):
+    """(0.14.4) 모델이 요청한 이름이 변수면 묻는 자리에서 보이는 선언을 준다(지역·인자·멤버·전역). 포인터면 가리키는 버퍼의 크기는
+    이 선언으로 알 수 없다고 적는다. 변수가 아니거나 찾지 못하면 ""(타입·함수 정의는 find_symbol_snippet 이 찾는다)"""
+    if not re.match(r"^[A-Za-z_]\w*$", name or ""):
+        return ""
+    plan = t.get("plan") or {}
+    aux = plan.get("aux")
+    if not aux:
+        return ""
+    try:
+        pos = t["ls1"][t["t_first"] - 1]
+        r = lookup_decl(ctx, t["path"], aux["struct1"], pos, name, plan.get("big") or ())
+    except Exception:
+        return ""
+    if not r or r.get("kind") in (None, "outside", "candidates") or not r.get("text"):
+        return ""
+    kind_ko = {"local": "지역 변수", "param": "함수 인자", "member": "멤버", "global": "전역"}.get(r["kind"], r["kind"])
+    out = "// %s 의 선언(%s, %s)\n%s" % (name, kind_ko, t["path"], " ".join(str(r["text"]).split())[:400])
+    if r.get("is_pointer") or r["kind"] == "param":
+        out += "\n// %s 는 포인터(또는 함수 인자)다. 가리키는 버퍼의 크기(할당한 용량)는 이 선언으로 알 수 없다" % name
+    return out
 
 
 def _mark_manual(ctx, issue_ids, note):
@@ -10169,6 +10280,158 @@ _SCRT_LLM_OK = {"strcpy_s": 0, "strcat_s": 0, "sprintf_s": 0, "vsprintf_s": 0, "
                 "_itoa_s": 1, "_ltoa_s": 1, "_ultoa_s": 1, "_i64toa_s": 1, "_ui64toa_s": 1}
 
 
+def _char_arr_bytes(ctx, rel, struct1, pos, name, big):
+    """(0.14.4) 그 자리에서 보이는 name 이 크기를 아는 char 1차원 배열이면 그 바이트(지역·멤버·전역. 함수 인자와 포인터는 None)"""
+    try:
+        r = lookup_decl(ctx, rel, struct1, pos, name, big)
+    except Exception:
+        return None
+    if not r or r.get("kind") not in ("local", "member", "global") or not r.get("is_array") or r.get("is_pointer") or r.get("certain") is False:
+        return None
+    dm = re.search(r"\b%s\s*((?:\[[^\]]*\])+)" % re.escape(name), r.get("text") or "")
+    if not dm or dm.group(1).count("[") != 1 or not re.search(r"\b(?:char|CHAR|TCHAR)\b", (r.get("text") or "")[:dm.start()]):
+        return None
+    try:
+        return _scrt_size(dm.group(1)[1:-1], get_doc(ctx, rel), ctx)
+    except Exception:
+        return None
+
+
+def _scrt_judge(ctx, rel, aux, big, pos, fname, dest, rest, r=None):
+    """(0.14.4) 보안 CRT 호출 하나(옛 호출이든 sLLM 이 바꾼 호출이든)를 바꿔도 동작이 같다고 증명되는가.
+    [근거](물음)와 받는 쪽 검사(_scrt_llm_proof)가 이 함수 하나로 판정한다(지침과 검사가 어긋나지 않게).
+    rest: 목적지 다음의 인자 글(크기 인자는 뺀 것). 돌려주는 값: (받지 않는 사유 또는 "", 근거 dict)"""
+    H = "보류(안전성 미입증): "                                 # 증명하지 못한 것은 다시 물어도 증명되지 않는다: 받지 않고 보류
+    s1, blocks = aux["struct1"], aux.get("blocks1") or []
+    f = {"dest": dest, "fname": fname}
+    if r is None:
+        try:
+            r = lookup_decl(ctx, rel, s1, pos, dest, big)
+        except Exception as ex:
+            return "보류(검사를 하지 못함): %s 의 선언을 찾다 실패(%s)" % (dest, ex), f
+    kind = (r or {}).get("kind")
+    f["kind"], f["decl"] = kind, " ".join(str((r or {}).get("text") or "").split())[:160]
+    if not r or kind not in ("local", "global"):
+        return H + "%s: 대상 %s 가 %s 다(지역 배열과 이 파일 안의 static 배열만 크기와 쓰임을 확인할 수 있다)" % (
+            fname, dest, {"param": "함수 인자(호출한 쪽의 버퍼 크기를 모른다)", "member": "구조체·클래스의 멤버(고정 길이 필드일 수 있다)"}.get(kind, "확인하지 못한 이름")), f
+    if r.get("is_pointer") or not r.get("is_array"):
+        return H + "%s: 대상 %s 가 배열이 아니다(포인터면 가리키는 버퍼의 크기를 모른다)" % (fname, dest), f
+    if kind == "global" and not re.match(r"^\s*(?:(?:const|volatile)\s+)*static\b", r.get("text") or ""):
+        return H + "%s: 대상 %s 가 다른 파일에서도 쓸 수 있는 전역 배열이다(다른 파일의 바이트 단위 쓰임을 확인하지 못함)" % (fname, dest), f
+    dm = re.search(r"\b%s\s*((?:\[[^\]]*\])+)" % re.escape(dest), r.get("text") or "")
+    if not dm or dm.group(1).count("[") != 1 or not re.search(r"\b(?:char|CHAR|TCHAR)\b", (r.get("text") or "")[:dm.start()]):
+        return H + "%s: 대상 %s 가 char 1차원 배열임을 확인하지 못했다" % (fname, dest), f
+    d = get_doc(ctx, rel)
+    size = _scrt_size(dm.group(1)[1:-1], d, ctx)
+    f["size"] = size
+    if not size or size <= 0:
+        return H + "%s: 대상 %s 의 배열 크기(%s)를 숫자로 확인하지 못했다" % (fname, dest, dm.group(1)[1:-1].strip()[:30]), f
+    lo, hi = 0, len(s1)
+    if kind == "local":
+        fi = block_at(blocks, pos, kinds=("func",))
+        if fi >= 0:
+            lo, hi = blocks[fi]["open"], blocks[fi]["close"]
+    uses, lsx = [], _line_starts(s1)
+    for um in re.finditer(r"\b%s\b" % re.escape(dest), s1[pos:hi]):   # 뒤의 쓰임(근거로 보여 준다)
+        a = s1.rfind("\n", 0, pos + um.start()) + 1
+        b = s1.find("\n", pos + um.start())
+        line = bisect.bisect_right(lsx, a)
+        txt = " ".join(d_text_slice(aux, a, b).split())
+        if (line, txt) not in uses and pos + um.start() > s1.find("\n", pos):
+            uses.append((line, txt))
+        if len(uses) >= 4:
+            break
+    f["uses"] = uses
+    for rm in _scrt_raw_re().finditer(s1, lo, hi):
+        rc = _paren_close(s1, rm.end() - 1)
+        if rc > 0 and re.search(r"\b%s\b" % re.escape(dest), s1[rm.end():rc]):
+            f["raw"] = s1[rm.start():rm.end()].rstrip("( ")
+            return H + "%s: 대상 %s 가 바이트 단위 함수에도 쓰인다(%s. 끝에 0 이 없는 고정 길이 자료일 수 있다)" % (fname, dest, f["raw"]), f
+    mn, mx, why = _scrt_need(fname, rest, d.codec, lambda nm: _char_arr_bytes(ctx, rel, s1, pos, nm, big))
+    f.update(mn=mn, mx=mx, why=why)
+    base = fname[:-2] if fname.endswith("_s") else fname
+    if base in ("strcpy",) and rest and not _c_literals(rest[0]):
+        a0 = rest[0].strip()
+        sz0 = _char_arr_bytes(ctx, rel, s1, pos, a0, big) if re.fullmatch(r"[A-Za-z_]\w*", a0) else None
+        f["src"] = ("%s: 크기 %d 인 char 배열(최대 %d자)" % (a0, sz0, sz0 - 1)) if sz0 else ("%s: 길이를 모름(포인터, 함수 인자, 크기를 모르는 배열, 식)" % a0[:40])
+    if mn is not None and mn + 1 > size:
+        return "보류(원래 코드가 넘침 의심): %s: 쓸 내용의 최소 %d바이트와 NUL 도 배열 %s(%d바이트)에 들어가지 않는다" % (fname, mn, dest, size), f
+    if mx is None:
+        return H + "%s: %s" % (fname, why), f
+    if mx + 1 > size:
+        return H + "%s: 쓸 내용의 최대 %d바이트와 NUL 이 배열 %s(%d바이트)에 들어가지 않을 수 있다" % (fname, mx, dest, size), f
+    return "", f
+
+
+def d_text_slice(aux, a, b):
+    """근거에 보일 원문(가리지 않은 본문). aux 에 원문이 없으면 가린 본문"""
+    t1 = aux.get("text1") or aux["struct1"]
+    return t1[a:b if b >= 0 else len(t1)]
+
+
+def _scrt_evidence(ctx, rel, aux, big, text1, ls1, members, vline_of, holds=None):
+    """(0.14.4) [근거: 보안 함수로 바꿀 수 있는지] 보안 CRT 대상 줄마다 목적지·원본·형식의 최대 길이·뒤의 쓰임과 도구의 판정.
+    받는 쪽 검사(_scrt_judge)와 같은 계산이다. 판정이 '바꾸지 않음'인 호출은 모델이 바꿔도 받지 않는다.
+    holds(dict)를 주면 줄의 호출이 모두 '바꾸지 않음'인 이슈의 보류 사유를 넣는다(모델이 NO_CHANGE 로 답해도 '수정 불필요'로 적지 않게)"""
+    rx = _rx(next(r["pattern"] for r in RULES if r["id"] == "R-T0-CRT-SECURE"))
+    s1, out = aux["struct1"], []
+    for line, i in members:
+        if i["rule_id"] != "R-T3-CRT-SECURE-REST":
+            continue
+        n0, why_line, ok_line = len(out), [], False
+        a = ls1[line - 1]
+        b = ls1[line] if line < len(ls1) else len(text1)
+        for m in rx.finditer(s1, a, b):
+            name = s1[m.start():m.end()].rstrip("( \t")
+            cl = _paren_close(s1, m.end() - 1)
+            if cl < 0:
+                continue
+            parts = _split_top(s1, m.end(), cl)
+            name = name.strip()
+            k = _SCRT_LLM_OK.get(name + "_s")                    # 목적지 인자의 자리(_itoa 계열은 둘째)
+            call = " ".join(text1[m.start():cl + 1].split())[:120]
+            vl = vline_of.get(line)
+            if k is None:
+                out.append("- %s%s: 고칠 대상이 아니다(NO_CHANGE). %s 는 보안 함수로 바꾸면 동작이나 문장의 구조가 달라진다(경고는 설정으로 꺼진다)"
+                           % (("%d번째 줄 " % vl) if vl else "", call, name))
+                ok_line = True                                   # 근거 부족이 아니라 고칠 대상이 아님: 보류로 적지 않는다
+                continue
+            if len(parts) < k + 1:
+                continue
+            dest = text1[parts[k][0]:parts[k][1]].strip()
+            head = "- %s%s" % (("%d번째 줄 " % vl) if vl else "", call)
+            if not re.fullmatch(r"[A-Za-z_]\w*", dest):
+                out.append(head + ": 바꾸지 않는다(HOLD). 목적지가 이름 하나가 아니다(필드나 버퍼의 중간 위치)")
+                why_line.append("보류(안전성 미입증): %s: 목적지 %s 가 이름 하나가 아니다(멤버 필드나 버퍼의 중간 위치. 크기와 끝의 0 을 확인하지 못함)" % (name, dest[:40]))
+                continue
+            try:
+                why, f = _scrt_judge(ctx, rel, aux, big, m.start(), name, dest, [text1[x:y] for x, y in parts[k + 1:]])
+            except Exception as ex:
+                why, f = "보류(검사를 하지 못함): %s" % type(ex).__name__, {}
+            facts = []
+            if f.get("decl"):
+                facts.append("목적지 %s = %s(%s%s)" % (dest, f["decl"][:90], {"local": "지역", "global": "전역", "param": "함수 인자",
+                                                                               "member": "멤버"}.get(f.get("kind"), f.get("kind") or "?"),
+                                                    (", %d바이트" % f["size"]) if f.get("size") else ""))
+            if f.get("src"):
+                facts.append("원본 " + f["src"])
+            if f.get("mx") is not None:
+                facts.append("쓸 내용 최대 %d바이트 + NUL" % f["mx"])
+            elif f.get("why"):
+                facts.append(f["why"])
+            if f.get("uses"):
+                facts.append("뒤의 쓰임: " + " / ".join("%s" % u[1][:70] for u in f["uses"][:3]))
+            verdict = "바꿀 수 있다(크기 인자는 sizeof(%s))" % dest if not why else "바꾸지 않는다(HOLD). " + why.split(": ", 1)[-1]
+            out.append("%s: %s. 근거: %s" % (head, verdict, "; ".join(facts) or "-"))
+            if why:
+                why_line.append(why if why.startswith("보류(") else "보류(안전성 미입증): " + why)
+            else:
+                ok_line = True
+        if holds is not None and why_line and not ok_line and len(out) > n0:
+            holds[i["id"]] = why_line[0]
+    return out
+
+
 def _scrt_llm_proof(ctx, t, aux, e, m, new, k, args, raw_args, dest, r):
     """(0.14.3) sLLM 이 쓴 보안 CRT 호출 하나가 동작이 같다고 증명되는가. 자동 규칙(_scrt_site)이 보는 조건을 같게 다시 본다.
       - 대상이 이 함수의 지역 배열이나 이 파일 안의 static 배열이다(함수 인자는 크기를 모른다, 멤버는 고정 길이 필드일 수 있다,
@@ -10177,41 +10440,10 @@ def _scrt_llm_proof(ctx, t, aux, e, m, new, k, args, raw_args, dest, r):
       - 같은 버퍼가 바이트 단위 함수(memcpy, send 등)에 쓰이지 않는다(끝에 0 이 없는 고정 길이 자료일 수 있다)
       - 쓸 내용의 최대 길이 + NUL <= 배열 바이트(원본이 변수, strcat, %s·%f 처럼 증명하지 못하면 받지 않는다)
     돌려주는 값: 받지 않는 사유(증명되면 "")"""
-    H = "보류(안전성 미입증): "                                 # 증명하지 못한 것은 다시 물어도 증명되지 않는다: 받지 않고 보류
-    kind = r.get("kind")
-    if kind not in ("local", "global"):
-        return H + "%s: 대상 %s 가 %s 다(지역 배열과 이 파일 안의 static 배열만 크기와 쓰임을 확인할 수 있다)" % (
-            new, dest, {"param": "함수 인자(호출한 쪽의 버퍼 크기를 모른다)", "member": "구조체·클래스의 멤버(고정 길이 필드일 수 있다)"}.get(kind, "확인하지 못한 이름"))
-    if kind == "global" and not re.match(r"^\s*(?:(?:const|volatile)\s+)*static\b", r.get("text") or ""):
-        return H + "%s: 대상 %s 가 다른 파일에서도 쓸 수 있는 전역 배열이다(다른 파일의 바이트 단위 쓰임을 확인하지 못함)" % (new, dest)
-    dm = re.search(r"\b%s\s*((?:\[[^\]]*\])+)" % re.escape(dest), r.get("text") or "")
-    if not dm or dm.group(1).count("[") != 1 or not re.search(r"\b(?:char|CHAR|TCHAR)\b", (r.get("text") or "")[:dm.start()]):
-        return H + "%s: 대상 %s 가 char 1차원 배열임을 확인하지 못했다" % (new, dest)
-    d = get_doc(ctx, t["path"])
-    size = _scrt_size(dm.group(1)[1:-1], d, ctx)
-    if not size or size <= 0:
-        return H + "%s: 대상 %s 의 배열 크기(%s)를 숫자로 확인하지 못했다" % (new, dest, dm.group(1)[1:-1].strip()[:30])
-    s1, blocks = aux["struct1"], aux.get("blocks1") or []
-    lo, hi = 0, len(s1)
-    if kind == "local":
-        fi = block_at(blocks, e["start"], kinds=("func",))
-        if fi >= 0:
-            lo, hi = blocks[fi]["open"], blocks[fi]["close"]
-    for rm in _scrt_raw_re().finditer(s1, lo, hi):
-        rc = _paren_close(s1, rm.end() - 1)
-        if rc > 0 and re.search(r"\b%s\b" % re.escape(dest), s1[rm.end():rc]):
-            return H + "%s: 대상 %s 가 바이트 단위 함수에도 쓰인다(%s. 끝에 0 이 없는 고정 길이 자료일 수 있다)" % (
-                new, dest, s1[rm.start():rm.end()].rstrip("( "))
     rest = [x for q, x in enumerate(raw_args or []) if q > k + 1]
-    mn, mx, why = _scrt_need(new, rest, d.codec)
-    LOG6.trace("C46", "sLLM검사 %s %s(%s) 배열=%d 최소=%s 최대=%s 사유=%s" % (t["path"], new, dest, size, mn, mx, why or "-"))
-    if mn is not None and mn + 1 > size:
-        return "보류(원래 코드가 넘침 의심): %s: 쓸 내용의 최소 %d바이트와 NUL 도 배열 %s(%d바이트)에 들어가지 않는다" % (new, mn, dest, size)
-    if mx is None:
-        return "보류(안전성 미입증): %s: %s" % (new, why)
-    if mx + 1 > size:
-        return "보류(안전성 미입증): %s: 쓸 내용의 최대 %d바이트와 NUL 이 배열 %s(%d바이트)에 들어가지 않을 수 있다" % (new, mx, dest, size)
-    return ""
+    why, f = _scrt_judge(ctx, t["path"], aux, (t.get("plan") or {}).get("big") or (), e["start"], new, dest, rest, r)   # (0.14.4) [근거]와 같은 판정
+    LOG6.trace("C46", "sLLM검사 %s %s(%s) 판정=%s 근거=%s" % (t["path"], new, dest, why or "받음", _tv(f, 300)))
+    return why
 
 
 def _is_hold_reason(w):
@@ -10664,7 +10896,7 @@ def _make_task(rel, d, text1, ls1, big, members, la, lb, fn, guidance, env_txt, 
     b = ls1[lb] - 1 if lb < len(ls1) else len(text1)
     view, segs = build_view(text1, a, b, big)
     vls = _line_starts(view)
-    targets = []
+    targets, vline_of, scrt_hold = [], {}, {}
     for line, i in members:
         tp = ls1[line - 1]
         vpos = None
@@ -10675,6 +10907,7 @@ def _make_task(rel, d, text1, ls1, big, members, la, lb, fn, guidance, env_txt, 
         if vpos is None:
             continue
         vline = bisect.bisect_right(vls, vpos)
+        vline_of[line] = vline
         ve = vls[vline] - 1 if vline < len(vls) else len(view)
         targets.append("- %d번째 줄 [%s]: %s" % (vline, i["rule_id"], view[vls[vline - 1]:ve].strip()[:200]))
     context = note_ctx
@@ -10692,6 +10925,15 @@ def _make_task(rel, d, text1, ls1, big, members, la, lb, fn, guidance, env_txt, 
             decls = []
         if decls:
             refs_text += "\n[참고: 선언] 대상 줄에 쓰인 이름의 선언이다. 조각 밖에 있으므로 고칠 수 없다.\n%s\n" % "\n".join(decls)
+        if any(i["rule_id"] == "R-T3-CRT-SECURE-REST" for _l, i in members):   # (0.14.4) 보안 함수로 바꿀 수 있는지의 근거와 판정
+            try:
+                ev = _scrt_evidence(aux["ctx"], rel, dict(aux, text1=text1), big, text1, ls1, members, vline_of, scrt_hold)
+            except Exception as e:
+                LOG6.warn("%s %d줄: 보안 함수의 근거를 만들지 못함(%s). 이 작업의 보안 함수 변환은 받는 쪽 검사가 판정합니다" % (rel, members[0][0], e))
+                ev = []
+            if ev:
+                refs_text += ("\n[근거: 보안 함수로 바꿀 수 있는지] 도구가 목적지·원본·형식의 최대 길이로 판정한 것이다. 받는 쪽 검사도 같은 판정을 쓴다. "
+                              "'바꿀 수 있다'인 호출만 바꾸고, '바꾸지 않는다(HOLD)'인 호출은 바꾸지 말고 HOLD: 사유 를 쓴다.\n%s\n" % "\n".join(ev))
         context += refs_text
     return {"path": rel, "refs_text": refs_text, "issue_ids": [i["id"] for _l, i in members], "text1": text1, "ls1": ls1, "segs": segs,
             "view": view, "codec": d.codec, "t_first": members[0][0], "t_last": members[-1][0], "la": la, "lb": lb,
@@ -10699,7 +10941,8 @@ def _make_task(rel, d, text1, ls1, big, members, la, lb, fn, guidance, env_txt, 
                     "context": context, "path": rel, "start_line": la, "end_line": lb, "code": view},
             "plan": {"d": d, "big": big, "fn": fn, "guidance": guidance, "env": env_txt, "members": list(members), "aux": aux},
             "view_edits": list((aux or {}).get("view_edits") or []), "view_post": (aux or {}).get("view_post"),
-            "extra": "", "feedback": "", "attempts": 0, "ctx_rounds": 0, "over": 0}
+            "extra": "", "feedback": "", "attempts": 0, "ctx_rounds": 0, "over": 0,
+            "scrt_hold": scrt_hold}                            # (0.14.4) 도구의 판정이 '바꾸지 않음'인 이슈 -> 보류 사유
 
 
 def _function_head(ctx, rel, d, fn, lim):
@@ -13437,9 +13680,10 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
                     n_replan += over_limit(t, "보내기 전 확인에서 한도 초과(입력 %d토큰 추정)" % need)
                     continue
                 t["attempts"] += 1
+                t["sends"] = t.get("sends", 0) + 1               # (0.14.4) 보낸 차례. 정의 보강은 시도 수를 늘리지 않으므로 이름이 겹치지 않게 넣는다
                 t["key"] = sha256_bytes((llm["model"] + "\0" + ctx.system_prompt + "\0" + t["prompt"]).encode("utf-8"))
                 t["cached"] = st.one("SELECT response FROM llm_cache WHERE key=?", (t["key"],))
-                write_text(ctx.p("logs", "llm", "task%04d_a%d_prompt.txt" % (t["id"], t["attempts"])),
+                write_text(ctx.p("logs", "llm", "task%04d_s%02d_a%d_prompt.txt" % (t["id"], t["sends"], t["attempts"])),
                            ctx.system_prompt + "\n\n=====\n\n" + t["prompt"])
                 send.append(t)
                 if t["cached"] is None:
@@ -13498,7 +13742,7 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
 
             for t in send:
                 ok, content, ms, info = (True, t["cached"], 0, {}) if t["cached"] is not None else results[t["id"]]
-                rfile = "task%04d_a%d_response.txt" % (t["id"], t["attempts"])
+                rfile = "task%04d_s%02d_a%d_response.txt" % (t["id"], t.get("sends", 1), t["attempts"])
                 write_text(ctx.p("logs", "llm", rfile), content)
                 raw = est_tokens(ctx.system_prompt + t["prompt"])
                 kind = info.get("kind", "")
@@ -13559,7 +13803,7 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
                         cancelled[t["group"]] = t["part"]
                 elif verdict == "변경없음" and t.get("group"):
                     # 분할 조각에서 "수정 불필요": 이 조각의 이슈만 사람이 확인하고, 묶음의 나머지 조각은 계속 간다
-                    _mark_manual(ctx, t["issue_ids"], note)
+                    _mark_manual(ctx, [x for x in t["issue_ids"] if x not in (t.get("hold_done") or ())], note)
                     st.x("UPDATE tasks SET status='manual', attempts=?, note=? WHERE id=?", (t["attempts"], note, t["id"]))
                 else:
                     # 모델이 수정 불필요로 답했거나 끝내 고치지 못했다. 고치지 않아도 되는 대상이면 수동 검토로 올리지 않는다
@@ -13569,7 +13813,7 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
                         note = ("수정 뒤 검사에서 걸려 다시 물었으나 고치지 못함(%s). 1차 수정의 문제: %s"
                                 % (note or verdict, "; ".join(t.get("post_err") or [])))[:500]
                         ctx._post_stat["failed"] += 1
-                    _mark_unchanged(ctx, t["issue_ids"], "sLLM 수정 실패: " + (note or verdict),
+                    _mark_unchanged(ctx, [x for x in t["issue_ids"] if x not in (t.get("hold_done") or ())], "sLLM 수정 실패: " + (note or verdict),
                                     failed=(verdict != "변경없음" or bool(t.get("forced")) or bool(t.get("post_round"))))
                     st.x("UPDATE tasks SET status='manual', attempts=?, note=? WHERE id=?", (t["attempts"], note or verdict, t["id"]))
                     if t.get("group"):
@@ -14398,12 +14642,21 @@ def _handle_response(ctx, t, ok, content, kind=""):
             return "수동", "서버가 요청을 거절함(다시 보내도 같으므로 재요청하지 않음): %s" % content[:200]
         return "재요청", "호출 실패: %s" % content[:200]
     blocks = _SR_RE.findall(content)
+    holds = [h.strip() for h in _HOLD_RE.findall(content or "") if h.strip()]   # (0.14.4) 근거 부족: NO_CHANGE 와 따로 적는다
+    t["model_hold"] = holds
+    if not blocks and holds:
+        msg = "보류(근거 부족, 모델 판단): " + "; ".join(holds)[:400]
+        for _l, i in t["plan"]["members"]:
+            st.x("UPDATE issues SET status='manual', note=? WHERE id=?", (_hold_note(ctx, i, [msg]), i["id"]))
+        LOG6.trace("C48", "모델보류 작업=%d 사유=%s" % (t["id"], _tv(msg, 400)))
+        return "보류", "모델이 근거 부족으로 보류함: %s" % "; ".join(holds)[:200]
     if not blocks:
         m = _NEED_RE.search(content)
         if m:
             if t["ctx_rounds"] >= llm["need_context_rounds"]:
                 return "수동", "추가 정의 요청 횟수 초과(%s)" % m.group(1)
-            snippet = find_symbol_snippet(ctx, m.group(1), t.get("path"))
+            snippet = _need_decl_snippet(ctx, t, m.group(1)) or find_symbol_snippet(ctx, m.group(1), t.get("path"))   # (0.14.4) 변수는 그 자리의 선언부터
+            LOG6.trace("C47", "정의요청 작업=%d 이름=%s 찾음=%s 앞=%s" % (t["id"], m.group(1), bool(snippet), _tv((snippet or "")[:200], 220)))
             if not snippet:
                 name = m.group(1).split("::")[-1].strip()
                 forced = t.setdefault("forced", [])
@@ -14422,8 +14675,15 @@ def _handle_response(ctx, t, ok, content, kind=""):
             t["extra"] = (t["extra"] + "\n" + snippet).strip()
             return "재요청", "정의 보강: %s" % m.group(1)
         if "NO_CHANGE" in content:
+            hold = {k: v for k, v in (t.get("scrt_hold") or {}).items() if k in t["issue_ids"]}
+            for iid, why in hold.items():                     # (0.14.4) 근거로 보아 바꾸지 않은 것: 수정 불필요가 아니라 보류
+                row = st.q("SELECT * FROM issues WHERE id=?", (iid,))
+                st.x("UPDATE issues SET status='manual', note=? WHERE id=?", (_hold_note(ctx, row[0], [why]), iid))
+            t["hold_done"] = set(hold)
+            if hold and set(hold) >= set(t["issue_ids"]):
+                return "보류", "근거로 보아 바꿀 수 없어 모델이 고치지 않음(%d곳 보류)" % len(hold)
             return "변경없음", "sLLM 이 수정 불필요로 판단함. 사람이 확인해야 함"
-        t["feedback"] = "- 출력 형식이 맞지 않는다. 수정 블록, NO_CHANGE, NEED_CONTEXT 중 하나만 쓴다."
+        t["feedback"] = "- 출력 형식이 맞지 않는다. 수정 블록, NO_CHANGE, NEED_CONTEXT, HOLD 중 하나만 쓴다."
         return "재요청", "형식 오류"
     edits, reasons = [], []
     for bi, (search, replace) in enumerate(blocks, 1):
@@ -14559,7 +14819,19 @@ def _handle_response(ctx, t, ok, content, kind=""):
                 else:
                     _mark_unchanged(ctx, [iid], ("sLLM 의 수정을 받지 않음: " + "; ".join(ws))[:500], failed=True)
     if [x for x in missed if x not in drop_ids]:
-        _mark_unchanged(ctx, [x for x in missed if x not in drop_ids], "sLLM 응답에 이 지점의 수정이 없음. 사람이 확인해야 함")
+        left = [x for x in missed if x not in drop_ids]
+        tool = {x: (t.get("scrt_hold") or {})[x] for x in left if x in (t.get("scrt_hold") or {})}
+        for iid, why in tool.items():                  # (0.14.4) 도구가 근거로 보아 바꾸지 않는다고 판정한 줄
+            row = st.q("SELECT * FROM issues WHERE id=?", (iid,))
+            st.x("UPDATE issues SET status='manual', note=? WHERE id=?", (_hold_note(ctx, row[0], [why]), iid))
+        left = [x for x in left if x not in tool]
+        if left and t.get("model_hold"):               # (0.14.4) 모델이 근거 부족으로 보류한 곳(블록이 없는 대상 줄)
+            msg = "보류(근거 부족, 모델 판단): " + "; ".join(t["model_hold"])[:400]
+            for iid in left:
+                row = st.q("SELECT * FROM issues WHERE id=?", (iid,))
+                st.x("UPDATE issues SET status='manual', note=? WHERE id=?", (_hold_note(ctx, row[0], [msg]), iid))
+        elif left:
+            _mark_unchanged(ctx, left, "sLLM 응답에 이 지점의 수정이 없음. 사람이 확인해야 함")
     ids = ",".join(str(x) for x in t["issue_ids"] if x not in missed)
     _impact_commit(ctx, t, t.pop("_imp_q", None))           # (0.11.0) 받은 수정의 전파를 예약한다
     for k, e in enumerate(edits):
