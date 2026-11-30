@@ -142,7 +142,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.14.2"
+VERSION = "0.14.3"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -2201,10 +2201,13 @@ def load_rules(extra_path):
 #   after : (선택) 자동 치환한 뒤의 코드   file : (선택) 파일 이름. 기본 t.cpp
 RULE_TESTS = {
     "R-T2-CRT-SECURE-LOCAL": [
-        {"code": "void f(const char* s) { char b[32]; strcpy(b, s); }", "hits": 1,
-         "after": "void f(const char* s) { char b[32]; strcpy_s(b, sizeof(b), s); }"},
-        {"code": "void f(int n) { char b[16]; sprintf(b, \"%04d\", n); strcat(b, \"x\"); }", "hits": 2,
-         "after": "void f(int n) { char b[16]; sprintf_s(b, sizeof(b), \"%04d\", n); strcat_s(b, sizeof(b), \"x\"); }"},
+        {"code": "void f() { char b[32]; strcpy(b, \"hello\"); }", "hits": 1,
+         "after": "void f() { char b[32]; strcpy_s(b, sizeof(b), \"hello\"); }"},
+        {"code": "void f(int n) { char b[16]; sprintf(b, \"%04d\", n); strcpy(b, \"x\"); }", "hits": 2,
+         "after": "void f(int n) { char b[16]; sprintf_s(b, sizeof(b), \"%04d\", n); strcpy_s(b, sizeof(b), \"x\"); }"},
+        {"code": "void f(const char* s, int a, int b, double x) {\n char p[32];\n strcpy(p, s);\n char c[6];\n sprintf(c, \"%02d-%02d\", a, b);\n"
+                 " char d[6] = \"12345\";\n strcat(d, \"X\");\n char t[19];\n strcpy(t, \"1234567890123456789\");\n"
+                 " char g[40];\n sprintf(g, \"%f\", x);\n sprintf(g, \"%s\", s);\n}", "hits": 0},
         {"code": "struct M { char seq[6]; };\nvoid f(M* m, char* p, int n) {\n char q[6];\n sprintf(m->seq, \"%06d\", n);\n strcpy(p, \"a\");\n"
                  " sprintf(q, \"%06d\", n);\n strncpy(q, p, 6);\n memcpy(p, q, 6);\n}", "hits": 0}],
     "R-T1-CRT-NONSTDC": [{"code": "char* p = strdup(s);", "hits": 1, "after": "char* p = _strdup(s);"},
@@ -2503,7 +2506,9 @@ _SCRT_WHY = OrderedDict([
     ("size", "배열 크기를 숫자로 확인하지 못함"),
     ("raw", "바이트 단위 함수(memcpy, send, fwrite 등)에도 쓰이는 버퍼"),
     ("format", "sprintf 의 형식이 문자열 리터럴이 아니거나 읽지 못함"),
-    ("small", "쓸 내용의 최소 길이와 NUL 이 배열에 들어가지 않음"),
+    ("small", "쓸 내용의 최소 길이와 NUL 도 배열에 들어가지 않음(원래 코드가 넘친다. 사람이 확인해야 함)"),
+    ("maybe", "쓸 내용의 최대 길이와 NUL 이 배열에 들어간다고 증명하지 못함(원본이 변수, strcat 의 기존 내용, %s·%f·너비 * 처럼 "
+              "길이를 정할 수 없는 형식, 범위를 모르는 값이 배열을 넘을 수 있음). 원래 호출을 그대로 두고 보류"),
     ("line", "같은 줄의 다른 호출이 조건에 맞지 않음"),
 ])
 _FMT_RE = re.compile(r"%([-+ #0]*)(\d+|\*)?(?:\.(\d+|\*))?(hh|h|ll|l|L|I64|I32|I|z|j|t|w)?([A-Za-z%])")
@@ -2603,6 +2608,123 @@ def _lit_min_len(bodies, codec, fmt):
     return n
 
 
+# (0.14.3) 변환 하나가 낼 수 있는 가장 긴 글(부호 포함). 길이 꾸밈말별. 64비트 값은 20자(부호 포함 -9223372036854775808)
+_FMT_SIGNED = {"": 11, "hh": 4, "h": 6, "l": 11, "w": 11, "I32": 11, "ll": 20, "L": 20, "I64": 20, "I": 20, "z": 20, "j": 20, "t": 20}
+_FMT_UNSIGNED = {"": 10, "hh": 3, "h": 5, "l": 10, "w": 10, "I32": 10, "ll": 20, "L": 20, "I64": 20, "I": 20, "z": 20, "j": 20, "t": 20}
+_FMT_HEX = {"": 8, "hh": 2, "h": 4, "l": 8, "w": 8, "I32": 8, "ll": 16, "L": 16, "I64": 16, "I": 16, "z": 16, "j": 16, "t": 16}
+_FMT_OCT = {"": 11, "hh": 3, "h": 6, "l": 11, "w": 11, "I32": 11, "ll": 22, "L": 22, "I64": 22, "I": 22, "z": 22, "j": 22, "t": 22}
+
+
+def _lit_max_len(bodies, codec, fmt):
+    """(0.14.3) 문자열 리터럴이 쓸 수 있는 바이트 수의 상한(NUL 제외). fmt 면 printf 형식으로 읽어 출력의 최대 길이를 센다.
+    값의 범위를 모르는 정수는 그 타입의 가장 긴 글로 센다(%d 11자, %lld 20자). 길이를 정할 수 없는 변환(%s 정밀도 없음, %f, %ls,
+    너비·정밀도 *, %n)이 있으면 None(증명하지 못함)"""
+    n = 0
+    for body in bodies:
+        i = 0
+        while i < len(body):
+            ch = body[i]
+            if ch == "\\" and i + 1 < len(body):
+                m = re.match(r"\\(?:x[0-9a-fA-F]+|[0-7]{1,3}|.)", body[i:], re.S)
+                i += len(m.group(0))
+                n += 1
+                continue
+            if fmt and ch == "%":
+                m = _FMT_RE.match(body, i)
+                if not m:
+                    return None
+                flags, width, prec, ln, conv = m.groups()
+                i = m.end()
+                if conv == "%":
+                    n += 1
+                    continue
+                if width == "*" or prec == "*" or conv == "n":
+                    return None
+                ln = ln or ""
+                p = int(prec) if prec else None
+                if conv in "di":
+                    base = _FMT_SIGNED.get(ln)
+                    base = None if base is None else max(base, (p or 0) + 1)
+                elif conv in "uxXo":
+                    base = (_FMT_UNSIGNED if conv == "u" else _FMT_HEX if conv in "xX" else _FMT_OCT).get(ln)
+                    base = None if base is None else max(base, p or 0) + (2 if "#" in (flags or "") and conv in "xX" else 1 if "#" in (flags or "") and conv == "o" else 0)
+                elif conv == "c":
+                    base = 2 if ln in ("l", "w") else 1          # 넓은 글자는 다중 바이트로 2바이트까지(cp949)
+                elif conv == "C":
+                    base = 2
+                elif conv == "s":
+                    base = p if (p is not None and ln not in ("l", "w", "ll")) else None   # 정밀도가 없거나 넓은 글자열이면 모른다
+                elif conv == "S":
+                    base = None
+                elif conv in "eE":
+                    base = max(9, 1 + 1 + ((1 + (6 if p is None else p)) if (p is None or p > 0 or "#" in (flags or "")) else 0) + 5)
+                elif conv in "gG":
+                    q = 6 if p is None else max(1, p)
+                    base = max(9, q + 7)
+                elif conv in "aA":
+                    base = max(9, 1 + 3 + ((1 + (13 if p is None else p)) if (p is None or p > 0) else 0) + 6)
+                elif conv == "p":
+                    base = 16
+                else:                                         # f, F: 값의 크기에 따라 300자를 넘을 수 있다
+                    base = None
+                if base is None:
+                    return None
+                n += max(int(width) if width else 0, base)
+                continue
+            try:
+                n += len(ch.encode(codec or "utf-8", "replace"))
+            except LookupError:
+                n += len(ch.encode("utf-8"))
+            i += 1
+    return n
+
+
+def _scrt_need(name, arg_texts, codec):
+    """(0.14.3) 보안 CRT 호출이 목적지에 쓸 바이트 수(NUL 제외)의 (하한, 상한, 상한을 모르는 까닭).
+    name 은 옛 이름이나 _s 이름. arg_texts 는 목적지 다음의 인자 글(크기 인자는 뺀 것). 상한을 모르면 상한은 None"""
+    base = name[:-2] if name.endswith("_s") else name
+    if base == "strcpy":
+        lits = _c_literals(arg_texts[0]) if arg_texts else None
+        if lits is None:
+            return 0, None, "복사할 원본이 문자열 리터럴이 아니라 길이를 알 수 없음"
+        k = _lit_max_len(lits, codec, False)
+        return k, k, ""
+    if base == "strcat":
+        lits = _c_literals(arg_texts[0]) if arg_texts else None
+        return (_lit_min_len(lits, codec, False) if lits else 0), None, "목적지에 이미 든 글의 길이를 확인하지 못함(strcat 은 기존 길이 + 붙일 길이 + NUL 이 필요)"
+    if base == "sprintf":
+        lits = _c_literals(arg_texts[0]) if arg_texts else None
+        if lits is None:
+            return None, None, "형식이 문자열 리터럴이 아님"
+        mx = _lit_max_len(lits, codec, True)
+        return _lit_min_len(lits, codec, True), mx, ("" if mx is not None else "형식의 출력 최대 길이를 정할 수 없음(%s 정밀도 없음, %f, 너비 *, %n 등)")
+    if base in ("_strlwr", "_strupr"):
+        return 0, 0, ""                                       # 제자리에서 바꾼다(길이가 그대로다)
+    if base in ("_itoa", "_ltoa", "_ultoa", "_i64toa", "_ui64toa"):
+        radix = arg_texts[-1].strip() if arg_texts else ""          # 진법은 마지막 인자다(_itoa_s(값, 버퍼, 크기, 진법))
+        if not re.match(r"^\d+$", radix) or not 2 <= int(radix) <= 36:
+            return 0, None, "진법 인자가 숫자가 아님"
+        r = int(radix)
+        bits = 64 if "64" in base else 32
+        digits, v = 0, (1 << bits) - 1
+        while v:
+            v //= r
+            digits += 1
+        if r == 10:
+            digits = {"_itoa": 11, "_ltoa": 11, "_ultoa": 10, "_i64toa": 20, "_ui64toa": 20}[base]
+        return 1, digits, ""
+    return 0, None, "쓸 길이를 정할 수 없는 함수(%s)" % name
+
+
+def _scrt_args(d, m):
+    """(0.14.3) 호출 m 의 (함수 이름, 인자 범위 목록). 괄호 짝을 읽지 못하면 None"""
+    name = d.code[m.start():m.end()].rstrip("( \t\r\n").strip()
+    cl = _paren_close(d.struct, m.end() - 1)
+    if cl < 0:
+        return None
+    return name, _split_top(d.struct, m.end(), cl)
+
+
 def _is_plain_stmt(struct, pos):
     """pos 에서 시작하는 호출이 문장의 처음에 있는가(반환값을 쓰지 않는다).
     if (..), else, for (..), while (..), do, case 값:, 이름표: 뒤는 문장의 처음으로 본다."""
@@ -2630,10 +2752,10 @@ def _is_plain_stmt(struct, pos):
     return False
 
 
-def _scrt_values(names, doc):
+def _scrt_values(names, doc, ctx=None):
     """배열 크기 식에 나온 이름의 값을 찾는다. 돌려주는 값: {이름: 값 또는 None}
-    S2 안에서는 패키지 전체의 #define·enum 을 보고(_resolve_names), 그 밖에서는 이 파일의 #define 만 본다."""
-    ctx = _DET["ctx"]
+    S2 안에서는(또는 ctx 를 주면) 패키지 전체의 #define·enum 을 보고(_resolve_names), 그 밖에서는 이 파일의 #define 만 본다."""
+    ctx = ctx or _DET["ctx"]
     if ctx is not None:
         need = [n for n in names if n not in ctx._scrt_vals]
         if need:
@@ -2668,7 +2790,7 @@ def _scrt_raw_re():
     return rx
 
 
-def _scrt_size(expr, doc):
+def _scrt_size(expr, doc, ctx=None):
     """배열 선언의 크기 식을 정수로 만든다. 숫자, #define·enum 값, 널리 쓰이는 상수(MAX_PATH 등)와 + - * / 만 읽는다. 못 읽으면 None"""
     expr = (expr or "").strip()
     if not expr:
@@ -2677,7 +2799,7 @@ def _scrt_size(expr, doc):
     vals = {n: _SCRT_SIZES[n] for n in names if n in _SCRT_SIZES}
     rest = [n for n in names if n not in vals]
     if rest:
-        vals.update(_scrt_values(rest, doc))
+        vals.update(_scrt_values(rest, doc, ctx))
     if any(v is None for v in vals.values()):
         return None
     s = re.sub(r"\b[A-Za-z_]\w*\b", lambda m: str(vals[m.group(0)]) if m.group(0) in vals else m.group(0), expr)
@@ -2729,16 +2851,15 @@ def _scrt_site(d, blocks, big, m):
         rc = _paren_close(d.struct, rm.end() - 1)
         if rc > 0 and re.search(r"\b%s\b" % re.escape(dest), d.code[rm.end():rc]):
             return "raw", {}
-    lits = _c_literals(d.text[parts[1][0]:parts[1][1]])
-    if name == "sprintf":
-        need = _lit_min_len(lits, d.codec, True) if lits is not None else None
-        if need is None:
-            return "format", {}
-    else:
-        need = _lit_min_len(lits, d.codec, False) if lits is not None else 0
-    if need + 1 > size:
-        return "small", {"need": need, "size": size}
-    return "", {"name": name, "dest": dest, "size": size, "arg_end": parts[0][0] + len(d.code[parts[0][0]:parts[0][1]].rstrip())}
+    mn, mx, why = _scrt_need(name, [d.text[a:b] for a, b in parts[1:]], d.codec)     # (0.14.3) 최소가 아니라 최대 길이로 판정한다
+    if mn is None:
+        return "format", {}
+    if mn + 1 > size:
+        return "small", {"need": mn, "size": size}
+    if mx is None or mx + 1 > size:
+        return "maybe", {"need": mx, "size": size, "why": why or "쓸 내용의 최대 %d바이트와 NUL 이 배열 %d바이트에 들어가지 않을 수 있음" % (mx, size)}
+    return "", {"name": name, "dest": dest, "size": size, "need": mx,
+                "arg_end": parts[0][0] + len(d.code[parts[0][0]:parts[0][1]].rstrip())}
 
 
 def _det_scrt_local(rule, doc, env=None):
@@ -2762,6 +2883,7 @@ def _det_scrt_local(rule, doc, env=None):
                 key, info = _scrt_site(doc, blocks, big, m)
             except Exception:                                  # 판정하다 실패한 줄은 바꾸지 않는다(이 판정은 바꾸는 쪽을 좁히는 장치다)
                 key, info = "scope", {}
+            LOG2.trace("C46", "자동규칙 %s:%d 판정=%s 정보=%s" % (doc.rel, line, key or "바꿈", _tv(info, 200)))
             if key:
                 key = key if k == 0 else "line"
                 break
@@ -2798,8 +2920,35 @@ def _det_crt_rest(rule, doc, env=None):
                 continue                                      # gets 는 없어진 함수다. R-T3-GETS-REMOVED 가 맡는다
             seen.add(m.end())
             la, lb = doc.line_span(doc.line_of(m.start()))
-            hits.append({"start": m.end() - 1, "end": m.end(), "detail": doc.text[la:lb].strip()[:120]})
+            h = {"start": m.end() - 1, "end": m.end(), "detail": doc.text[la:lb].strip()[:120]}
+            hold = _crt_rest_hold(doc, m)
+            if hold:
+                h["hold"] = hold
+            hits.append(h)
     return sorted(hits, key=lambda h: h["start"])
+
+
+def _crt_rest_hold(doc, m):
+    """(0.14.3) 남은 보안 CRT 경고 줄 가운데 길이 때문에 바꿀 수 없음을 이미 아는 줄. sLLM 에 보내지 않고 보류로 남긴다.
+      - 원래 코드가 이미 넘친다고 볼 수 있는 줄(쓸 내용의 최소 길이도 배열에 안 들어간다)
+      - 지역 배열인데 쓸 내용의 최대 길이를 증명하지 못하는 줄(원본이 변수, strcat, %s·%f). 받는 쪽 검사도 같은 까닭으로 보류한다
+    그 밖의 꼴(지역 배열이 아님, 바이트 단위 사용 등)은 sLLM 에 보내고, 받는 쪽 검사(_scrt_llm_proof)가 증명하지 못하면 보류한다.
+    돌려주는 값: 보류 사유(보낼 줄이면 "")"""
+    try:
+        a = _scrt_args(doc, m)                                 # 함수 이름과 인자 위치
+        if not a or a[0] not in _SCRT_MAP or len(a[1]) < 2:
+            return ""                                          # 판정할 수 없는 꼴은 보낸다(받는 쪽에서 다시 검사)
+        name = a[0]
+        key, info = _scrt_site(doc, doc.get_blocks(), list(doc.inits or []), m)
+        if key == "small":                                     # 최소 길이도 안 들어간다: 원래 코드의 넘침
+            return ("보류(원래 코드가 넘침 의심): %s 이 쓸 내용의 최소 %d바이트와 NUL 이 배열 %d바이트에 들어가지 않는다. 사람이 확인해야 함"
+                    % (name, info.get("need", 0), info.get("size", 0)))
+        if key == "maybe":                                     # 최대 길이를 증명하지 못함: sLLM 이 바꿔도 받는 쪽 검사가 같은 까닭으로 보류한다
+            return ("보류(안전성 미입증): %s: %s. 원래 호출을 그대로 둔다(같은 까닭으로 sLLM 의 변환도 증명할 수 없어 보내지 않음)"
+                    % (name, info.get("why") or "쓸 내용의 최대 길이와 NUL 이 배열에 들어간다고 증명하지 못함"))
+    except Exception:
+        return ""                                              # 탐지 단계의 판정 실패는 보내고, 받는 쪽 검사가 막는다
+    return ""
 
 
 def _det_winsock_rest(rule, doc, env=None):
@@ -4184,6 +4333,9 @@ def s2_detect(ctx):
                     status, note = "manual", "파일을 같은 바이트로 다시 쓸 수 없어 자동 수정하지 않음"
                 elif tier == "T3" and not rule.get("llm"):
                     status, note = "manual", "자동 수정 대상이 아닌 유형"
+                elif h.get("hold"):                            # (0.14.3) 바꿀 수 있음을 증명할 수 없는 줄: 보내지 않고 보류
+                    status, note = "manual", h["hold"]
+                    LOG2.trace("C46", "남은경고 보류 %s:%d %s" % (rel, d.line_of(h["start"]), _tv(h["hold"], 300)))
                 st.x("INSERT INTO issues(path,start,end,line,source,rule_id,tier,llm,title,detail,after,review,status,note) "
                      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                      (rel, h["start"], h["end"], d.line_of(h["start"]), "rule", rule["id"], tier,
@@ -9080,7 +9232,7 @@ def _stage_extra(ctx):
             cf["seen"], cf["seen"] - n_no, n_no,
             "3단계의 sLLM 대상이다(규칙 R-T3-CRT-SECURE-REST. 보낸 수와 결과는 3단계의 집계에 있다. 고치지 않은 줄의 경고는 설정 _CRT_SECURE_NO_WARNINGS 로 꺼진다)" if lvl >= 3
             else "코드를 바꾸지 않았다(설정 _CRT_SECURE_NO_WARNINGS 로 경고만 끈다. --compat-llm 3 이면 sLLM 에 보낸다)"))
-    ren = ctx.store.q("SELECT after, COUNT(*) AS n FROM edits WHERE origin='rule' AND ref='R-T1-CRT-NONSTDC' AND status IN (?,?,?) GROUP BY after", _LIVE)
+    ren = ctx.store.q("SELECT after, COUNT(*) AS n FROM edits WHERE origin='rule' AND ref='R-T1-CRT-NONSTDC' AND status IN (?,?,?,?) GROUP BY after", _LIVE)
     n_all, n_sec = sum(r["n"] for r in ren), sum(r["n"] for r in ren if r["after"] in ("_itoa", "_ltoa", "_ultoa", "_strlwr", "_strupr"))
     if n_all:
         out.append("POSIX 이름을 밑줄 이름으로 바꾼 %d곳 가운데 %d곳(_itoa, _ltoa, _ultoa, _strlwr, _strupr)은 이름의 경고만 없어지고 "
@@ -9354,11 +9506,11 @@ def s5_impact(ctx):
 # 좌표: 규칙/요청사항 수정은 스냅샷 본문 기준(base='snapshot'),
 #       sLLM 수정은 규칙 수정을 반영한 본문 기준(base='post_rule')이다.
 # ============================================================================
-_LIVE = ("accepted", "applied", "verified")
+_LIVE = ("accepted", "applied", "verified", "static_ok")   # (0.14.3) static_ok: 정적 검사만 통과(컴파일 검사 미수행)
 
 
 def live_edits(ctx, rel, base):
-    return ctx.store.q("SELECT * FROM edits WHERE path=? AND base=? AND status IN (?,?,?) ORDER BY start, end, id",
+    return ctx.store.q("SELECT * FROM edits WHERE path=? AND base=? AND status IN (?,?,?,?) ORDER BY start, end, id",
                        (rel, base) + _LIVE)
 
 
@@ -9432,8 +9584,8 @@ def _request_rollback(ctx, c, why):
     """요청 하나에서 나온 수정(규칙 적용분과 sLLM 수정분)을 전부 기각한다. 돌려주는 값: 기각한 수정 수"""
     st = ctx.store
     ids = {r["id"] for r in st.q("SELECT id FROM issues WHERE source='request' AND rule_id=?", (c["id"],))}
-    rej = [(e["id"], why) for e in st.q("SELECT id FROM edits WHERE origin='request' AND ref=? AND status IN (?,?,?)", (c["id"],) + _LIVE)]
-    for e in st.q("SELECT id, issue_ids FROM edits WHERE origin='llm' AND status IN (?,?,?)", _LIVE):
+    rej = [(e["id"], why) for e in st.q("SELECT id FROM edits WHERE origin='request' AND ref=? AND status IN (?,?,?,?)", (c["id"],) + _LIVE)]
+    for e in st.q("SELECT id, issue_ids FROM edits WHERE origin='llm' AND status IN (?,?,?,?)", _LIVE):
         if ids & {int(x) for x in str(e["issue_ids"] or "").split(",") if x.strip().isdigit()}:
             rej.append((e["id"], why))
     reject_edits(ctx, rej)
@@ -9467,8 +9619,8 @@ def _requests_finalize(ctx):
             # 실패한 곳은 없고 아직 보내지 못한 곳만 있다. 되돌리지 않는다. 일부만 바뀐 결과가 나가지 않게
             # 이 요청의 수정을 이번 결과에서만 빼 두고(held), 재처리(--retry)에서 이 주제를 고르면 다시 넣는다
             ids = {r["id"] for r in st.q("SELECT id FROM issues WHERE source='request' AND rule_id=?", (c["id"],))}
-            st.x("UPDATE edits SET status='held' WHERE origin='request' AND ref=? AND status IN (?,?,?)", (c["id"],) + _LIVE)
-            for e in st.q("SELECT id, issue_ids FROM edits WHERE origin='llm' AND status IN (?,?,?)", _LIVE):
+            st.x("UPDATE edits SET status='held' WHERE origin='request' AND ref=? AND status IN (?,?,?,?)", (c["id"],) + _LIVE)
+            for e in st.q("SELECT id, issue_ids FROM edits WHERE origin='llm' AND status IN (?,?,?,?)", _LIVE):
                 if ids & {int(x) for x in str(e["issue_ids"] or "").split(",") if x.strip().isdigit()}:
                     st.x("UPDATE edits SET status='held' WHERE id=?", (e["id"],))
             st.x("UPDATE issues SET status='pending', note='같은 요청의 다른 사용처가 sLLM 대기 중' "
@@ -10017,6 +10169,84 @@ _SCRT_LLM_OK = {"strcpy_s": 0, "strcat_s": 0, "sprintf_s": 0, "vsprintf_s": 0, "
                 "_itoa_s": 1, "_ltoa_s": 1, "_ultoa_s": 1, "_i64toa_s": 1, "_ui64toa_s": 1}
 
 
+def _scrt_llm_proof(ctx, t, aux, e, m, new, k, args, raw_args, dest, r):
+    """(0.14.3) sLLM 이 쓴 보안 CRT 호출 하나가 동작이 같다고 증명되는가. 자동 규칙(_scrt_site)이 보는 조건을 같게 다시 본다.
+      - 대상이 이 함수의 지역 배열이나 이 파일 안의 static 배열이다(함수 인자는 크기를 모른다, 멤버는 고정 길이 필드일 수 있다,
+        static 이 아닌 전역은 다른 파일의 쓰임을 확인하지 못한다)
+      - char 1차원 배열이고 크기를 숫자로 안다
+      - 같은 버퍼가 바이트 단위 함수(memcpy, send 등)에 쓰이지 않는다(끝에 0 이 없는 고정 길이 자료일 수 있다)
+      - 쓸 내용의 최대 길이 + NUL <= 배열 바이트(원본이 변수, strcat, %s·%f 처럼 증명하지 못하면 받지 않는다)
+    돌려주는 값: 받지 않는 사유(증명되면 "")"""
+    H = "보류(안전성 미입증): "                                 # 증명하지 못한 것은 다시 물어도 증명되지 않는다: 받지 않고 보류
+    kind = r.get("kind")
+    if kind not in ("local", "global"):
+        return H + "%s: 대상 %s 가 %s 다(지역 배열과 이 파일 안의 static 배열만 크기와 쓰임을 확인할 수 있다)" % (
+            new, dest, {"param": "함수 인자(호출한 쪽의 버퍼 크기를 모른다)", "member": "구조체·클래스의 멤버(고정 길이 필드일 수 있다)"}.get(kind, "확인하지 못한 이름"))
+    if kind == "global" and not re.match(r"^\s*(?:(?:const|volatile)\s+)*static\b", r.get("text") or ""):
+        return H + "%s: 대상 %s 가 다른 파일에서도 쓸 수 있는 전역 배열이다(다른 파일의 바이트 단위 쓰임을 확인하지 못함)" % (new, dest)
+    dm = re.search(r"\b%s\s*((?:\[[^\]]*\])+)" % re.escape(dest), r.get("text") or "")
+    if not dm or dm.group(1).count("[") != 1 or not re.search(r"\b(?:char|CHAR|TCHAR)\b", (r.get("text") or "")[:dm.start()]):
+        return H + "%s: 대상 %s 가 char 1차원 배열임을 확인하지 못했다" % (new, dest)
+    d = get_doc(ctx, t["path"])
+    size = _scrt_size(dm.group(1)[1:-1], d, ctx)
+    if not size or size <= 0:
+        return H + "%s: 대상 %s 의 배열 크기(%s)를 숫자로 확인하지 못했다" % (new, dest, dm.group(1)[1:-1].strip()[:30])
+    s1, blocks = aux["struct1"], aux.get("blocks1") or []
+    lo, hi = 0, len(s1)
+    if kind == "local":
+        fi = block_at(blocks, e["start"], kinds=("func",))
+        if fi >= 0:
+            lo, hi = blocks[fi]["open"], blocks[fi]["close"]
+    for rm in _scrt_raw_re().finditer(s1, lo, hi):
+        rc = _paren_close(s1, rm.end() - 1)
+        if rc > 0 and re.search(r"\b%s\b" % re.escape(dest), s1[rm.end():rc]):
+            return H + "%s: 대상 %s 가 바이트 단위 함수에도 쓰인다(%s. 끝에 0 이 없는 고정 길이 자료일 수 있다)" % (
+                new, dest, s1[rm.start():rm.end()].rstrip("( "))
+    rest = [x for q, x in enumerate(raw_args or []) if q > k + 1]
+    mn, mx, why = _scrt_need(new, rest, d.codec)
+    LOG6.trace("C46", "sLLM검사 %s %s(%s) 배열=%d 최소=%s 최대=%s 사유=%s" % (t["path"], new, dest, size, mn, mx, why or "-"))
+    if mn is not None and mn + 1 > size:
+        return "보류(원래 코드가 넘침 의심): %s: 쓸 내용의 최소 %d바이트와 NUL 도 배열 %s(%d바이트)에 들어가지 않는다" % (new, mn, dest, size)
+    if mx is None:
+        return "보류(안전성 미입증): %s: %s" % (new, why)
+    if mx + 1 > size:
+        return "보류(안전성 미입증): %s: 쓸 내용의 최대 %d바이트와 NUL 이 배열 %s(%d바이트)에 들어가지 않을 수 있다" % (new, mx, dest, size)
+    return ""
+
+
+def _is_hold_reason(w):
+    """(0.14.3) 안전성을 증명하지 못해(또는 검사를 하지 못해) 받지 않은 사유인가. 다시 물어도 증명되지 않으므로 보류한다.
+    확정 결함(포인터의 sizeof, 없는 이름, 동작이 달라지는 함수)은 보류가 아니라 기각이다"""
+    w = str(w)
+    if w.startswith("겹지정: "):                               # 겹지정 검사의 사유는 앞에 표지가 붙는다
+        w = w[len("겹지정: "):]
+    return w.startswith("보류(")
+
+
+def _drop_why_by_issue(t, dropped):
+    """(0.14.3) 뺀 블록의 사유를 그 블록이 덮는 이슈마다 나눈다(작업 전체의 사유를 모으지 않는다).
+    돌려주는 값: {이슈 id: [사유, …]} (덮는 블록이 없는 이슈는 들지 않는다)"""
+    out = {}
+    for e, w in dropped:
+        a = bisect.bisect_right(t["ls1"], e["start"])          # 블록의 첫 줄
+        b = bisect.bisect_right(t["ls1"], max(e["start"], e["end"] - 1))   # 블록의 끝 줄
+        for line, i in t["plan"]["members"]:
+            if a <= line <= b:                                 # 이 블록이 덮는 이슈
+                out.setdefault(i["id"], [])
+                if w not in out[i["id"]]:
+                    out[i["id"]].append(w)
+    return out
+
+
+def _hold_note(ctx, i, ws):
+    """(0.14.3) 보류한 이슈의 사유 글. 설정으로 경고가 꺼지는 규칙이면 그 설정을 덧붙인다"""
+    msg = "; ".join(ws[:2])
+    note = msg if msg.startswith("보류(") else "보류(안전성 미입증): " + msg
+    if i["source"] != "request" and (ctx.rule_by_id.get(i["rule_id"]) or {}).get("soft"):
+        note += ". 원래 호출을 그대로 두고 경고는 설정(%s)으로 끈다" % SOFT_SETTING.get(i["rule_id"], "프로젝트 설정")
+    return note[:600]
+
+
 def _secure_convert_check(ctx, t, edits):
     """3단계(R-T3-CRT-SECURE-REST)의 작업에서 sLLM 이 새로 쓴 보안 CRT 호출이 도구가 확인할 수 있는 꼴인지 본다.
     받는 꼴은 하나다: 표에 있는 함수이고, 대상이 이름 하나이며 그 선언이 배열이고, 크기 인자가 sizeof(대상) 또는 _countof(대상).
@@ -10029,6 +10259,7 @@ def _secure_convert_check(ctx, t, edits):
     for e in edits:
         after = mask_code(e["after"])[0]
         for m in re.finditer(r"(?<![\w.>:])(\w+_s)\s*\(", after):
+            raw_args = None
             new = m.group(1)
             if re.search(r"(?<![\w.>:])%s\s*\(" % re.escape(new), e["before"]):
                 continue                                      # 원래 있던 호출이다
@@ -10036,7 +10267,9 @@ def _secure_convert_check(ctx, t, edits):
                 why.append("%s: 이 함수로 바꾸면 동작이나 문장의 구조가 달라진다" % new)
                 continue
             cl = _paren_close(after, m.end() - 1)
-            args = [after[a:b].strip() for a, b in _split_top(after, m.end(), cl)] if cl > 0 else []
+            spans = _split_top(after, m.end(), cl) if cl > 0 else []
+            args = [after[a:b].strip() for a, b in spans]
+            raw_args = [e["after"][a:b] for a, b in spans]          # 리터럴의 글은 가리지 않은 원문에서 읽는다
             k = _SCRT_LLM_OK[new]
             if len(args) < k + 2:
                 why.append("%s: 인자의 수가 맞지 않는다" % new)
@@ -10048,16 +10281,30 @@ def _secure_convert_check(ctx, t, edits):
             if not re.match(r"^(?:sizeof|_countof)\s*\(\s*%s\s*\)$" % re.escape(dest), size):
                 why.append("%s: 크기 인자는 sizeof(%s) 여야 한다(%s 를 썼다)" % (new, dest, size[:30]))
                 continue
+            j = cl + 1                                         # (0.14.3) 문장 하나로 쓴 호출만(보안 함수는 반환 타입이 다르다)
+            while j < len(after) and after[j].isspace():
+                j += 1
+            if j >= len(after) or after[j] != ";" or not _is_plain_stmt(after, m.start()):
+                why.append("%s: 반환값을 쓰거나 다른 식 안에 있는 호출이다(보안 함수는 반환 타입과 실패 처리가 다르다)" % new)
+                continue
             try:
                 r = lookup_decl(ctx, t["path"], aux["struct1"], e["start"], dest, big)
-            except Exception:
-                r = None
+            except Exception as ex:
+                why.append("보류(검사를 하지 못함): %s 의 선언을 찾다 실패(%s)" % (dest, ex))
+                continue
             if not r or not r.get("is_array") or r.get("is_pointer") or r.get("certain") is False:
                 why.append("%s: 대상 %s 의 선언이 배열임을 확인하지 못했다" % (new, dest))
+                continue
+            proof = _scrt_llm_proof(ctx, t, aux, e, m, new, k, args, raw_args, dest, r)     # (0.14.3) 자동 규칙과 같은 조건 + 최대 길이
+            if proof:
+                why.append(proof)
     if not why:
         return []
-    return ["보안 함수로 바꾼 꼴을 받을 수 없다: %s. 대상이 선언이 보이는 배열이고 크기를 sizeof(배열) 로 줄 수 있는 호출만 고치고, "
-            "나머지는 고치지 않는다(NO_CHANGE)" % "; ".join(list(OrderedDict.fromkeys(why))[:4])]
+    why = list(OrderedDict.fromkeys(why))                     # 같은 사유는 한 번만
+    if all(w.startswith("보류(") for w in why):                # 확정 결함은 없고 안전성만 증명하지 못함: 보류(다시 묻지 않는다)
+        return ["; ".join(why[:4])]
+    return ["보안 함수로 바꾼 꼴을 받을 수 없다: %s. 대상이 선언이 보이는 지역·전역 배열이고, 쓸 내용의 최대 길이와 NUL 이 그 배열에 "
+            "들어간다고 확인되는 호출만 고치고, 나머지는 고치지 않는다(NO_CHANGE)" % "; ".join(why[:4])]
 
 
 def _blocked_header_lines(ctx):
@@ -11284,7 +11531,7 @@ def _fgrp_settle(ctx):
                 if not recs or any(r["bad"] for r in recs):
                     failed = True
                 else:
-                    live = {r["after"] for r in st.q("SELECT after FROM edits WHERE origin='llm' AND ref=? AND status IN (?,?,?)", ("task%d" % tid,) + _LIVE)}
+                    live = {r["after"] for r in st.q("SELECT after FROM edits WHERE origin='llm' AND ref=? AND status IN (?,?,?,?)", ("task%d" % tid,) + _LIVE)}
                     failed = any(r["after"] not in live for r in recs)
             status[tid] = failed
         bad = [tid for tid, f in status.items() if f]
@@ -11455,7 +11702,7 @@ def _scope_missing(ctx, all_tasks):
     for (rid, short), mem in grp.items():
         done, cover = [], set()
         for tid, recs in mem.items():
-            live = {r["after"] for r in st.q("SELECT after FROM edits WHERE origin='llm' AND ref=? AND status IN (?,?,?)", ("task%d" % tid,) + _LIVE)}
+            live = {r["after"] for r in st.q("SELECT after FROM edits WHERE origin='llm' AND ref=? AND status IN (?,?,?,?)", ("task%d" % tid,) + _LIVE)}
             for r in recs:
                 if not r["bad"] and r["after"] in live:
                     done.append((r["path"], r.get("before", ""), r.get("head", "")))
@@ -11475,7 +11722,7 @@ def _scope_missing(ctx, all_tasks):
             if key is None or key in cover:
                 continue
             if any(_decl_types_in(e["before"] or "", short) != _decl_types_in(e["after"] or "", short)
-                   for e in st.q("SELECT before, after FROM edits WHERE path=? AND origin='llm' AND status IN (?,?,?)", (iss["path"],) + _LIVE)):
+                   for e in st.q("SELECT before, after FROM edits WHERE path=? AND origin='llm' AND status IN (?,?,?,?)", (iss["path"],) + _LIVE)):
                 continue                                       # (0.12.2) 그 파일의 머리를 다른 작업(전파 등)이 이미 바꿨다                                       # 범위를 모르거나(1-a), 이미 바꾼 범위다(선언·정의의 짝은 정합 검사가 본다)
             tid = next((t["id"] for t in sorted(all_tasks.values(), key=lambda x: -x["id"]) if iss["id"] in (t.get("issue_ids") or []) and not t.get("depth")), None)
             if tid is None or tid in mem:
@@ -11515,7 +11762,7 @@ def _scope_ask(ctx, all_tasks):
                          "  해당하면 같은 뜻으로 이 함수의 머리와 이 조각의 쓰임을 고친다. 해당하지 않으면 이 함수의 머리와 쓰임은 고치지 않고(이 조각의 다른 지침은 그대로 따른다), "
                          "답의 끝에 %s: 이유 를 한 줄로 쓴다(줄의 맨 앞에 %s 와 콜론. 고칠 줄이 하나도 없으면 NO_CHANGE 다음 줄에)."
                          % (x["short"], ex, x["short"], x["line"], x["text"][:120], x["label"], SCOPE_NA_TOKEN, SCOPE_NA_TOKEN))
-        n_prev = st.one("SELECT COUNT(*) FROM edits WHERE origin='llm' AND ref=? AND status IN (?,?,?)", ("task%d" % tid,) + _LIVE) or 0
+        n_prev = st.one("SELECT COUNT(*) FROM edits WHERE origin='llm' AND ref=? AND status IN (?,?,?,?)", ("task%d" % tid,) + _LIVE) or 0
         _reopen_task(ctx, t, "같은 요청의 다른 범위를 확인하려고 다시 물음(이 수정은 새 답으로 바꾼다)", "같은 요청의 다른 범위 확인")
         t["scope_q"] = xs
         t["feedback"] = ""
@@ -11853,7 +12100,7 @@ def _cset_of(ctx, t):
 def _impact_static(ctx):
     """규칙·요청사항 수정의 인터페이스 변경(보고만). 규칙이 정한 변경이라 모드와 관계없이 막지 않는다."""
     st = ctx.store
-    for row in st.q("SELECT DISTINCT path FROM edits WHERE base='snapshot' AND status IN (?,?,?) ORDER BY path", _LIVE):
+    for row in st.q("SELECT DISTINCT path FROM edits WHERE base='snapshot' AND status IN (?,?,?,?) ORDER BY path", _LIVE):
         rel = row["path"]
         try:
             d = get_doc(ctx, rel)
@@ -11891,7 +12138,7 @@ def _impact_plan(ctx, all_tasks):
                     continue                                   # 이 묶음에서 이미 예약한 곳
                 if s["rel"] not in mine:
                     mine[s["rel"]] = [(e["start"], e["end"]) for e in st.q(
-                        "SELECT start, end FROM edits WHERE path=? AND origin='llm' AND base='post_rule' AND status IN (?,?,?) AND ref IN (%s)"
+                        "SELECT start, end FROM edits WHERE path=? AND origin='llm' AND base='post_rule' AND status IN (?,?,?,?) AND ref IN (%s)"
                         % ",".join("?" * len(refs_c)), (s["rel"],) + _LIVE + refs_c)]
                 p = shift_pos(s["pos"], live_edits(ctx, s["rel"], "snapshot"))
                 if p is not None and any(a <= p < b for a, b in mine[s["rel"]]):
@@ -11908,7 +12155,7 @@ def _impact_plan(ctx, all_tasks):
             continue
         busy, done_by = [], []
         for (srel, sline), (s, q) in list(sites.items()):
-            for e in st.q("SELECT start, end, after, ref FROM edits WHERE path=? AND origin='llm' AND base='post_rule' AND status IN (?,?,?) AND ref NOT IN (%s)"
+            for e in st.q("SELECT start, end, after, ref FROM edits WHERE path=? AND origin='llm' AND base='post_rule' AND status IN (?,?,?,?) AND ref NOT IN (%s)"
                           % ",".join("?" * len(c["tasks"])), (srel,) + _LIVE + tuple("task%d" % x for x in c["tasks"])):
                 p = shift_pos(s["pos"], live_edits(ctx, srel, "snapshot"))
                 if p is not None and e["start"] <= p < e["end"]:
@@ -12009,7 +12256,7 @@ def _drop_named(ctx, tid, names, why):
     rx = _name_rx(names)
     if rx is None:
         return 0
-    rows = ctx.store.q("SELECT id, before, after FROM edits WHERE origin='llm' AND ref=? AND status IN (?,?,?,'held')", ("task%d" % tid,) + _LIVE)
+    rows = ctx.store.q("SELECT id, before, after FROM edits WHERE origin='llm' AND ref=? AND status IN (?,?,?,?,'held')", ("task%d" % tid,) + _LIVE)
     hit = [(r["id"], why) for r in rows if rx.search(r["before"] or "") or rx.search(r["after"] or "")]
     reject_edits(ctx, hit)
     if hit and len(hit) == len(rows):
@@ -12168,7 +12415,7 @@ def _precheck_compile(ctx, rels):
     touched = getattr(ctx, "_pre_written", None)
     if touched is None:
         touched = ctx._pre_written = set()
-    for r in ctx.store.q("SELECT DISTINCT path FROM edits WHERE status IN (?,?,?,'rejected')", _LIVE):
+    for r in ctx.store.q("SELECT DISTINCT path FROM edits WHERE status IN (?,?,?,?,'rejected')", _LIVE):
         rel = r["path"]
         d, text, _bad = build_merged(ctx, rel)
         if text != d.text or rel in touched:
@@ -12294,7 +12541,7 @@ def _attach_all(ctx, errs, info=None):
          함수 머리, 선언을 바꿔 다른 함수에 난 오류). 이것도 2)로 가린다
     errs: [(파일, 줄, 글, 소스, 오류 키)]. 돌려주는 값: ({수정 id: [오류 글]}, [(파일, 줄, 글)] 붙이지 못한 오류, [(파일, 줄, 글)] 고치지 않은 파일에 난 오류)"""
     st = ctx.store
-    live = {r["path"] for r in st.q("SELECT DISTINCT path FROM edits WHERE status IN (?,?,?)", _LIVE)}
+    live = {r["path"] for r in st.q("SELECT DISTINCT path FROM edits WHERE status IN (?,?,?,?)", _LIVE)}
     out, loose, side, cache, by_file, jobs = {}, [], [], {}, OrderedDict(), []
 
     def spans_of(rel):
@@ -12447,10 +12694,10 @@ def _post_keep_rest(ctx, t, errs_by_edit, msgs, why):
     남는 수정이 있으면 작업은 받은 것으로 두고(검증 단계가 다시 컴파일한다) True. 남는 것이 없거나 원인을 모르면 False(예전처럼 작업 전체를 뺀다).
     원인이 그 작업이 연 변경 묶음의 이름을 건드렸을 때만 묶음을 실패로 한다."""
     st, tid = ctx.store, t["id"]
-    cause = [r["id"] for r in st.q("SELECT id FROM edits WHERE origin='llm' AND ref=? AND status IN (?,?,?)", ("task%d" % tid,) + _LIVE) if r["id"] in errs_by_edit]
+    cause = [r["id"] for r in st.q("SELECT id FROM edits WHERE origin='llm' AND ref=? AND status IN (?,?,?,?)", ("task%d" % tid,) + _LIVE) if r["id"] in errs_by_edit]
     if not cause:
         return False
-    total = st.one("SELECT COUNT(*) FROM edits WHERE origin='llm' AND ref=? AND status IN (?,?,?)", ("task%d" % tid,) + _LIVE) or 0
+    total = st.one("SELECT COUNT(*) FROM edits WHERE origin='llm' AND ref=? AND status IN (?,?,?,?)", ("task%d" % tid,) + _LIVE) or 0
     if len(cause) >= total:
         return False
     iface = _s8_iface_names(ctx)
@@ -12465,11 +12712,11 @@ def _post_keep_rest(ctx, t, errs_by_edit, msgs, why):
     cs = t.get("cset")
     if cs and cs in ctx._csets and names & (set(ctx._csets[cs].get("names") or ()) | {q["ch"]["name"].split("::")[-1] for q in ctx._csets[cs].get("changes") or []}):
         _cset_fail(ctx, cs, "수정 뒤 검사 실패(작업 %d)" % tid)
-    left = st.one("SELECT COUNT(*) FROM edits WHERE origin='llm' AND ref=? AND status IN (?,?,?)", ("task%d" % tid,) + _LIVE) or 0
+    left = st.one("SELECT COUNT(*) FROM edits WHERE origin='llm' AND ref=? AND status IN (?,?,?,?)", ("task%d" % tid,) + _LIVE) or 0
     if not left:
         st.x("UPDATE tasks SET status='manual', note=? WHERE id=?", ("수정 뒤 검사 실패", tid))
         return True
-    for r in st.q("SELECT id, note FROM edits WHERE origin='llm' AND ref=? AND status IN (?,?,?)", ("task%d" % tid,) + _LIVE):
+    for r in st.q("SELECT id, note FROM edits WHERE origin='llm' AND ref=? AND status IN (?,?,?,?)", ("task%d" % tid,) + _LIVE):
         st.x("UPDATE edits SET review=1, note=? WHERE id=?", (((r["note"] or "") + "; " if r["note"] else "") + "같은 작업의 다른 수정이 검사에 걸려 빠짐", r["id"]))
     st.x("UPDATE tasks SET status='done', note=? WHERE id=?", ("수정 뒤 검사에서 일부를 뺌(원인 %d건, 남은 %d건)" % (len(cause), left), tid))
     LOG6.warn("작업 %d (%s): 재시도 뒤에도 검사에 걸린 수정 %d건만 빼고 나머지 %d건은 둡니다(검증 단계가 다시 컴파일)" % (tid, t["path"], len(cause), left))
@@ -12488,9 +12735,9 @@ def _post_check(ctx, all_tasks):
     first = not ctx._post_first_done
     ctx._post_first_done = True
     refs = {"task%d" % t["id"] for t in done}
-    rels = sorted({r["path"] for r in st.q("SELECT DISTINCT path, ref FROM edits WHERE origin='llm' AND status IN (?,?,?)", _LIVE) if r["ref"] in refs})
+    rels = sorted({r["path"] for r in st.q("SELECT DISTINCT path, ref FROM edits WHERE origin='llm' AND status IN (?,?,?,?)", _LIVE) if r["ref"] in refs})
     if first and post_check_on(ctx):                           # 재검토는 수정 범위 모두(규칙, 요청사항 수정도)를 본다. 처음 한 번
-        rels = sorted(set(rels) | {r["path"] for r in st.q("SELECT DISTINCT path FROM edits WHERE status IN (?,?,?)", _LIVE)})
+        rels = sorted(set(rels) | {r["path"] for r in st.q("SELECT DISTINCT path FROM edits WHERE status IN (?,?,?,?)", _LIVE)})
     if not rels:
         return []
     use_cl = ctx.grade == "나" and ctx.cfg["compile"]["mode"] != "off"
@@ -12572,7 +12819,7 @@ def _post_check(ctx, all_tasks):
                 _cset_fail(ctx, t["cset"], "수정 뒤 검사 실패(작업 %d)" % tid)
             continue
         prev = [(" ".join(r["before"].split())[:200], " ".join(r["after"].split())[:200]) for r in
-                st.q("SELECT before, after FROM edits WHERE origin='llm' AND ref=? AND status IN (?,?,?) ORDER BY start", (refs_t[0],) + _LIVE)]
+                st.q("SELECT before, after FROM edits WHERE origin='llm' AND ref=? AND status IN (?,?,?,?) ORDER BY start", (refs_t[0],) + _LIVE)]
         _reject_task_edits(ctx, tid, "수정 뒤 검사에서 걸려 다시 고치게 함: %s" % "; ".join(msgs))
         cs = t.get("cset")
         if cs and cs == tid and cs in ctx._csets:              # 처음 수정을 다시 고친다: 그 수정으로 한 전파를 거두고, 새 답으로 다시 판정한다
@@ -12665,7 +12912,7 @@ def _impact_finish(ctx):
     for t in getattr(ctx, "_all_tasks", {}).values():
         if t.get("post_round") and st.one("SELECT status FROM tasks WHERE id=?", (t["id"],)) == "done":
             n_retry_ok += 1
-            for r in st.q("SELECT id, note FROM edits WHERE origin='llm' AND ref=? AND status IN (?,?,?)", ("task%d" % t["id"],) + _LIVE):
+            for r in st.q("SELECT id, note FROM edits WHERE origin='llm' AND ref=? AND status IN (?,?,?,?)", ("task%d" % t["id"],) + _LIVE):
                 if "재시도로 고침" not in (r["note"] or ""):
                     st.x("UPDATE edits SET note=? WHERE id=?", (((r["note"] or "") + "; " if r["note"] else "") + "수정 뒤 검사에서 걸려 재시도로 고침", r["id"]))
     rows = ctx._impacts or []
@@ -12696,7 +12943,7 @@ def _impact_finish(ctx):
         L += ["", "## 같은 요청의 같은 이름 함수를 함께 뺀 것(propagate)", ""] + ["- " + w[:300] for w in ctx._fgrp_dropped[:20]]
     L += _scope_report_lines(ctx)
     cs = [(k, c) for k, c in sorted(ctx._csets.items())]
-    out_files = sorted({r["path"] for r in st.q("SELECT DISTINCT e.path FROM edits e WHERE e.origin='llm' AND e.status IN (?,?,?)", _LIVE)
+    out_files = sorted({r["path"] for r in st.q("SELECT DISTINCT e.path FROM edits e WHERE e.origin='llm' AND e.status IN (?,?,?,?)", _LIVE)
                         if _out_of_scope(ctx, r["path"])})
     if out_files:
         L += ["", "## 처리 범위(--only, --exclude) 밖인데 영향 전파로 바꾼 파일", "",
@@ -12823,7 +13070,7 @@ def _new_names(ctx, rel):
     for a in (ctx.request.get("asks_raw") or []):              # 사용자가 요청문에 쓴 이름은 사용자가 정한 것이다(묻지 않는다)
         asked |= set(re.findall(r"[A-Za-z_]\w*", a.get("text") or ""))
     out = OrderedDict()
-    for e in ctx.store.q("SELECT id, before, after FROM edits WHERE path=? AND status IN (?,?,?)", (rel,) + _LIVE):
+    for e in ctx.store.q("SELECT id, before, after FROM edits WHERE path=? AND status IN (?,?,?,?)", (rel,) + _LIVE):
         mk = mask_code(e["after"] or "")[0]
         names = set(re.findall(r"(?<![\w.>:])([A-Za-z_]\w*)\s*\(", mk))
         names |= set(re.findall(r"(?:^|(?<=[(,;{]))\s*(?:const\s+)?([A-Za-z_]\w*)\s*[*&]?\s+[*&]?\s*[A-Za-z_]\w*\s*(?=[=;,)\[])", mk, re.M))
@@ -12842,7 +13089,7 @@ def _inc_has(ctx, rel, hdr):
     base = hdr[:-2] if hdr.endswith(".h") else hdr
     rx = re.compile(r'(?m)^\s*#\s*include\s*[<"](?:%s|c%s)[>"]' % (re.escape(hdr), re.escape(base)))
     for p in _inc_reach(ctx, rel):                             # 이번 실행의 다른 수정이 이미 넣었다(이 파일이나 include 로 닿는 헤더에. offsetof 의 stddef.h 등)
-        for e in ctx.store.q("SELECT after FROM edits WHERE path=? AND status IN (?,?,?)", (p,) + _LIVE):
+        for e in ctx.store.q("SELECT after FROM edits WHERE path=? AND status IN (?,?,?,?)", (p,) + _LIVE):
             if rx.search(e["after"] or ""):
                 return True
     for p in _inc_reach(ctx, rel):
@@ -12893,7 +13140,7 @@ def _auto_includes(ctx, only=None):
     sql_i = ("INSERT INTO issues(path,start,end,line,source,rule_id,tier,llm,title,detail,after,review,status,note) "
              "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
     sql_e = "INSERT INTO edits(path,base,start,end,before,after,origin,ref,issue_ids,review,status,note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"
-    for r in st.q("SELECT DISTINCT path FROM edits WHERE status IN (?,?,?) ORDER BY path", _LIVE):
+    for r in st.q("SELECT DISTINCT path FROM edits WHERE status IN (?,?,?,?) ORDER BY path", _LIVE):
         rel = r["path"]
         if only is not None and rel not in only:
             continue
@@ -12968,7 +13215,7 @@ def _auto_include_prune(ctx):
         row = st.q("SELECT status FROM edits WHERE id=?", (x["eid"],))
         if not row or row[0]["status"] not in _LIVE:
             continue
-        live = st.one("SELECT COUNT(*) FROM edits WHERE id IN (%s) AND status IN (?,?,?)" % ",".join(str(int(i)) for i in x["deps"] or [0]), _LIVE)
+        live = st.one("SELECT COUNT(*) FROM edits WHERE id IN (%s) AND status IN (?,?,?,?)" % ",".join(str(int(i)) for i in x["deps"] or [0]), _LIVE)
         if not live:
             reject_edits(ctx, [(x["eid"], "자동 include: 그 헤더를 필요로 한 수정이 모두 빠져 함께 뺌")])
             out.add(x["rel"])
@@ -13026,7 +13273,7 @@ def _s6_finalize(ctx):
                 LOG6.warn("인자 수 정합 검사: 수정 %d건을 뺐습니다(사유는 수동 검토 목록)" % n_ar)
         except Exception as ex:
             LOG6.warn("인자 수 정합 검사를 하지 못함(%s: %s)" % (type(ex).__name__, ex))
-        live = frozenset(r["id"] for r in ctx.store.q("SELECT id FROM edits WHERE origin='llm' AND status IN (?,?,?)", _LIVE))
+        live = frozenset(r["id"] for r in ctx.store.q("SELECT id FROM edits WHERE origin='llm' AND status IN (?,?,?,?)", _LIVE))
         if not n_ar or live in seen:
             break                                              # 정합 검사가 뺀 것이 없으면 1-b 의 결과도 그대로다
         seen.add(live)
@@ -13306,6 +13553,10 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
                     retry_ids.add(t["id"])
                 elif verdict == "설정해결":                              # (0.11.4) 이슈는 _handle_response 가 '설정으로 해결'로 적었다
                     st.x("UPDATE tasks SET status='skipped', attempts=?, note=? WHERE id=?", (t["attempts"], note, t["id"]))
+                elif verdict == "보류":                                  # (0.14.3) 이슈는 _handle_response 가 '보류'로 적었다(수동 검토)
+                    st.x("UPDATE tasks SET status='manual', attempts=?, note=? WHERE id=?", (t["attempts"], note, t["id"]))
+                    if t.get("group"):
+                        cancelled[t["group"]] = t["part"]
                 elif verdict == "변경없음" and t.get("group"):
                     # 분할 조각에서 "수정 불필요": 이 조각의 이슈만 사람이 확인하고, 묶음의 나머지 조각은 계속 간다
                     _mark_manual(ctx, t["issue_ids"], note)
@@ -13625,7 +13876,7 @@ def _dup_decl_check(ctx):
     """병합(S7) 직전에 부른다. sLLM 수정으로 새로 생긴 선언이 같은 블록에서 두 번 선언되면 그 수정을 기각한다(요구사항 E8).
     원래 코드의 선언과 겹치면 그 수정을, 두 수정이 같은 이름을 선언하면 뒤 수정을 기각한다. 돌려주는 값: 기각한 수정 수"""
     st, n_rej = ctx.store, 0
-    for row in st.q("SELECT DISTINCT path FROM edits WHERE origin='llm' AND base='post_rule' AND status IN (?,?,?) ORDER BY path", _LIVE):
+    for row in st.q("SELECT DISTINCT path FROM edits WHERE origin='llm' AND base='post_rule' AND status IN (?,?,?,?) ORDER BY path", _LIVE):
         rel = row["path"]
         _d, text1, bad = build_merged(ctx, rel, use_llm=False)
         if bad:
@@ -14001,10 +14252,10 @@ def _arity_settle(ctx):
     st, total = ctx.store, 0
     prop = impact_mode(ctx) == "propagate"
     for rnd in range(ARITY_MAX_ROUNDS):
-        live = st.q("SELECT id, path, before, after FROM edits WHERE origin='llm' AND status IN (?,?,?)", _LIVE)
+        live = st.q("SELECT id, path, before, after FROM edits WHERE origin='llm' AND status IN (?,?,?,?)", _LIVE)
         if not live:
             return total
-        live_paths = {r["path"] for r in st.q("SELECT DISTINCT path FROM edits WHERE status IN (?,?,?)", _LIVE)}
+        live_paths = {r["path"] for r in st.q("SELECT DISTINCT path FROM edits WHERE status IN (?,?,?,?)", _LIVE)}
         docs, rows_m, rows_s = {}, {}, {}
 
         def mdoc(rel):
@@ -14200,15 +14451,16 @@ def _handle_response(ctx, t, ok, content, kind=""):
     for e in edits:                               # (0.10.3) 보안 함수의 크기 인자와 바꾼 꼴: 걸린 블록만 뺀다
         try:
             why = _sizeof_pointer_check(ctx, t, [e]) + _secure_convert_check(ctx, t, [e])
-        except Exception:
-            why = []
+        except Exception as ex:                   # (0.14.3) 검사를 하지 못한 것은 '사유 없음'이 아니라 보류다
+            LOG6.warn("%s: 보안 함수 검사를 하지 못함(%s: %s). 이 수정은 받지 않습니다" % (t["path"], type(ex).__name__, ex))
+            why = ["보류(검사를 하지 못함): 보안 함수 검사에서 %s" % type(ex).__name__]
         if not why:                               # (0.11.1) 겹지정: 고친 호출이 다른 선언에 묶이면 받지 않는다(다시 묻지 않고 수동 검토로)
             try:
                 ow, items = _overload_check(ctx, t, e)
                 _overload_note(ctx, items)
-            except Exception as ex:
-                LOG6.warn("%s: 겹지정 검사를 하지 못함(%s)" % (t["path"], ex))
-                ow = ""
+            except Exception as ex:               # (0.14.3) 검사를 하지 못한 것은 받지 않는다
+                LOG6.warn("%s: 겹지정 검사를 하지 못함(%s). 이 수정은 받지 않습니다" % (t["path"], ex))
+                ow = "보류(검사를 하지 못함): 겹지정 검사에서 %s" % type(ex).__name__
             if ow:
                 why = ["겹지정: " + ow]
                 ovl.append(e)
@@ -14219,6 +14471,23 @@ def _handle_response(ctx, t, ok, content, kind=""):
     if dropped and not kept and len(ovl) == len(dropped):
         _mark_unchanged(ctx, list(t["issue_ids"]), ("sLLM 의 수정을 받지 않음: " + "; ".join(OrderedDict.fromkeys(w for _e, w in dropped)))[:500], failed=True)
         return "수동", "겹지정: 고친 호출이 다른 선언에 묶여 받지 않음"
+    if dropped and not kept and any(_is_hold_reason(w) for _e, w in dropped):
+        byi = _drop_why_by_issue(t, dropped)                    # (0.14.3) 곳마다 사유를 나눈다
+        mem = [i for _l, i in t["plan"]["members"]]
+        held = [i for i in mem if byi.get(i["id"]) and all(_is_hold_reason(w) for w in byi[i["id"]])]
+        soft_rest = not int(ctx.cfg["limits"].get("soft_retry", 0) or 0) and all(
+            i["source"] != "request" and (ctx.rule_by_id.get(i["rule_id"]) or {}).get("soft") for i in mem if i not in held)
+        if held and soft_rest:                                  # 다시 물어도 증명되지 않는 곳과 설정으로 해결되는 곳뿐: 다시 묻지 않는다
+            for i in mem:
+                if i in held:                                   # 안전성 미입증: 원래 코드를 두고 사람이 본다
+                    st.x("UPDATE issues SET status='manual', note=? WHERE id=?", (_hold_note(ctx, i, byi[i["id"]]), i["id"]))
+                else:                                           # 확정 결함으로 기각했거나 바꾸지 않은 곳: 설정으로 해결
+                    why = "; ".join((byi.get(i["id"]) or ["sLLM 이 이 줄을 바꾸지 않음"])[:2])
+                    st.x("UPDATE issues SET status='skipped', note=? WHERE id=?",
+                         (("설정으로 해결: sLLM 의 제안을 받지 않았다(%s). 이 줄의 경고는 project_settings.md 의 설정(%s)으로 끈다"
+                           % (why, SOFT_SETTING.get(i["rule_id"], "프로젝트 설정")))[:600], i["id"]))
+            msg = "; ".join(list(OrderedDict.fromkeys(w for _e, w in dropped if _is_hold_reason(w)))[:2])
+            return "보류", "보류 %d곳(안전성 미입증): %s" % (len(held), msg)
     if dropped and not kept:
         if not int(ctx.cfg["limits"].get("soft_retry", 0) or 0) and all(_soft_issue(ctx, i) for _l, i in t["plan"]["members"]):
             msg = "; ".join(list(OrderedDict.fromkeys(w for _e, w in dropped))[:2])
@@ -14235,9 +14504,9 @@ def _handle_response(ctx, t, ok, content, kind=""):
     edits = kept
     try:                                          # (0.11.0) 인터페이스 변경 판정(--impact). 받지 않는 블록만 뺀다
         imp_bad, imp_q = _impact_on_accept(ctx, t, edits)
-    except Exception as ex:
-        LOG6.warn("%s: 영향도 판정을 하지 못함(%s). 이 수정은 영향도 검사 없이 받습니다" % (t["path"], ex))
-        imp_bad, imp_q = {}, []
+    except Exception as ex:                       # (0.14.3) 검사를 하지 못한 것은 받지 않는다(보류)
+        LOG6.warn("%s: 영향도 판정을 하지 못함(%s). 이 수정은 받지 않습니다" % (t["path"], ex))
+        return "수동", "보류(검사를 하지 못함): 영향도 판정에서 %s: %s" % (type(ex).__name__, str(ex)[:120])
     if imp_bad and len(imp_bad) == len(edits):
         t["feedback"] = "\n".join("- " + r for r in list(imp_bad.values())[:4])
         return "재요청", "수정 블록 기각(영향도 --impact %s): %s" % (impact_mode(ctx), list(imp_bad.values())[0][:160])
@@ -14261,9 +14530,9 @@ def _handle_response(ctx, t, ok, content, kind=""):
         return "재요청", "수정 블록 기각(전문 버퍼 검증): " + "; ".join(list(OrderedDict.fromkeys(sx_bad))[:2])
     try:
         more, memos = _edit_checks(ctx, t, edits)
-    except Exception as e:                        # 추가 검사는 보조 수단이다. 검사 자체가 실패하면 기록하고 넘어간다
-        LOG6.warn("%s: 추가 수용 검사를 하지 못함(%s). 이 수정은 기본 검사만 거쳤습니다" % (t["path"], e))
-        more, memos = [], {}
+    except Exception as e:                        # (0.14.3) 검사를 하지 못한 것은 받지 않는다(보류)
+        LOG6.warn("%s: 추가 수용 검사를 하지 못함(%s). 이 수정은 받지 않습니다" % (t["path"], e))
+        return "수동", "보류(검사를 하지 못함): 추가 수용 검사에서 %s: %s" % (type(e).__name__, str(e)[:120])
     for k, v in sx_memo.items():
         memos[k] = list(v) + list(memos.get(k) or [])
     if more:
@@ -14280,8 +14549,15 @@ def _handle_response(ctx, t, ok, content, kind=""):
     if dropped:                                   # 뺀 블록이 고치려던 지점: 사유와 함께 수동 검토로 남긴다
         dsp = [(bisect.bisect_right(t["ls1"], e["start"]), bisect.bisect_right(t["ls1"], max(e["start"], e["end"] - 1))) for e, _w in dropped]
         drop_ids = [i["id"] for line, i in t["plan"]["members"] if i["id"] in missed and any(a <= line <= b for a, b in dsp)]
-        if drop_ids:
-            _mark_unchanged(ctx, drop_ids, ("sLLM 의 수정을 받지 않음: " + "; ".join(OrderedDict.fromkeys(w for _e, w in dropped)))[:500], failed=True)
+        if drop_ids:                                  # (0.14.3) 곳마다 그 곳을 덮은 블록의 사유만 적는다
+            byi = _drop_why_by_issue(t, dropped)
+            for iid in drop_ids:
+                ws = byi.get(iid) or [w for _e, w in dropped]
+                if all(_is_hold_reason(w) for w in ws):         # 안전성 미입증: 보류
+                    row = st.q("SELECT * FROM issues WHERE id=?", (iid,))
+                    st.x("UPDATE issues SET status='manual', note=? WHERE id=?", (_hold_note(ctx, row[0], ws), iid))
+                else:
+                    _mark_unchanged(ctx, [iid], ("sLLM 의 수정을 받지 않음: " + "; ".join(ws))[:500], failed=True)
     if [x for x in missed if x not in drop_ids]:
         _mark_unchanged(ctx, [x for x in missed if x not in drop_ids], "sLLM 응답에 이 지점의 수정이 없음. 사람이 확인해야 함")
     ids = ",".join(str(x) for x in t["issue_ids"] if x not in missed)
@@ -14365,7 +14641,7 @@ def s7_merge(ctx):
     # 이어서 실행할 때 이 단계에 다시 들어온다. 지난번에 정한 결과 상태를 처음 값(대상, 읽기전용)으로 돌려놓고 다시 정한다
     st.x("UPDATE files SET status=CASE WHEN roundtrip=1 THEN '대상' ELSE '읽기전용' END, verify_level='' "
          "WHERE kind='source' AND status IN ('병합됨','변경됨','부분수정','수동검토','변경없음','변경없음(읽기전용)')")
-    st.x("UPDATE edits SET status='accepted' WHERE status IN ('applied','verified','held')")   # 기각된 것은 그대로 둔다
+    st.x("UPDATE edits SET status='accepted' WHERE status IN ('applied','verified','static_ok','held')")   # 기각된 것은 그대로 둔다
     _requests_finalize(ctx)                                 # 계약 요청: sLLM 에 맡긴 사용처가 실패했으면 여기서 정리한다
     _impact_hold(ctx)                                       # (0.11.0) 전파가 대기로 남은 변경 묶음의 수정은 이번 결과에서 뺀다
     try:
@@ -14380,7 +14656,7 @@ def s7_merge(ctx):
     if ctx.grade == "나":
         shutil.copytree(ctx.p("snapshot"), ctx.p("work", "merged"))      # 컴파일 검사에 헤더가 필요하다
         LOG7.info("컴파일 검사용으로 스냅샷 전체를 work/merged 에 복사")
-    paths = [r["path"] for r in st.q("SELECT DISTINCT path FROM edits WHERE status IN (?,?,?) ORDER BY path", _LIVE)]
+    paths = [r["path"] for r in st.q("SELECT DISTINCT path FROM edits WHERE status IN (?,?,?,?) ORDER BY path", _LIVE)]
     n_changed = 0
     for rel in paths:
         d, text, bad = build_merged(ctx, rel)
@@ -14394,7 +14670,7 @@ def s7_merge(ctx):
                 LOG7.error("%s: 큰 초기화 목록(%d자)이 병합 결과에서 달라졌습니다. 이 파일의 수정을 모두 취소합니다"
                            % (rel, b["length"]))
                 reject_edits(ctx, [(e["id"], "큰 초기화 목록이 달라짐") for e in
-                                   st.q("SELECT id FROM edits WHERE path=? AND status IN (?,?,?)", (rel,) + _LIVE)])
+                                   st.q("SELECT id FROM edits WHERE path=? AND status IN (?,?,?,?)", (rel,) + _LIVE)])
                 d, text, bad = build_merged(ctx, rel)
                 break
         if write_merged(ctx, rel, d, text):
@@ -14829,7 +15105,7 @@ def _s8_drop(ctx, ids, why, s8):
             rx = re.compile(r"(?<![\w$])%s(?![\w$])" % re.escape(n))
             if not rx.search(both):
                 continue
-            for r in st.q("SELECT id, path, before, after FROM edits WHERE status IN (?,?,?)", _LIVE):
+            for r in st.q("SELECT id, path, before, after FROM edits WHERE status IN (?,?,?,?)", _LIVE):
                 if r["id"] in seen or not (rx.search(r["before"] or "") or rx.search(r["after"] or "")):
                     continue
                 if is_static:
@@ -14920,7 +15196,7 @@ def _s8_causes(ctx, errs):
         if not names or not f:
             continue
         reach = _inc_reach(ctx, f)
-        for r in ctx.store.q("SELECT id, path, before, after FROM edits WHERE status IN (?,?,?)", _LIVE):
+        for r in ctx.store.q("SELECT id, path, before, after FROM edits WHERE status IN (?,?,?,?)", _LIVE):
             if r["path"] in reach and names & set(re.findall(r"[A-Za-z_]\w*", (r["before"] or "") + " " + (r["after"] or ""))):
                 ids.add(r["id"])
     return ids
@@ -14930,7 +15206,7 @@ def _layout_drop_ids(ctx, rel):
     """(0.12.3, H-28) 배치 검사에서 불합격한 구조체의 offsetof 치환 수정. 구조체를 가리지 못했으면 그 파일의 offsetof 치환 전부.
     stddef.h 를 넣은 수정은 남는 offsetof 치환이 없을 때만 함께 뺀다(남는 치환이 그 include 를 쓴다)."""
     st = ctx.store
-    rows = st.q("SELECT id, after, note FROM edits WHERE path=? AND origin IN ('request','llm') AND status IN (?,?,?) AND note LIKE 'offsetof 치환%'",
+    rows = st.q("SELECT id, after, note FROM edits WHERE path=? AND origin IN ('request','llm') AND status IN (?,?,?,?) AND note LIKE 'offsetof 치환%'",
                 (rel,) + _LIVE)
     fail = (getattr(ctx, "_layout_fail", None) or {}).get(rel)
     if not fail:
@@ -14955,7 +15231,7 @@ def _s8_file(ctx, rel, s8):
     d, text, _bad = build_merged(ctx, rel)
     write_merged(ctx, rel, d, text)                            # 다른 파일의 검증이 이 파일의 수정을 뺐을 수 있다
     stage = "전체" if not s8["round"] else "다시 검사(%d차)" % (s8["round"] + 1)
-    n_off = st.one("SELECT COUNT(*) FROM edits WHERE path=? AND origin IN ('request','llm') AND status IN (?,?,?) AND note LIKE 'offsetof 치환%'",
+    n_off = st.one("SELECT COUNT(*) FROM edits WHERE path=? AND origin IN ('request','llm') AND status IN (?,?,?,?) AND note LIKE 'offsetof 치환%'",
                    (rel,) + _LIVE) if layout.get(rel) else 0
     if n_off:                                                  # (0.11.0) offsetof 치환: 컴파일러가 본 위치·크기가 분석 값과 같은지
         if use_cl:
@@ -14980,7 +15256,7 @@ def _s8_file(ctx, rel, s8):
             _rebase_post_rule(ctx, rel, old_e0)                # (0.12.2) offsetof(요청사항) 수정이 빠지면 뒤의 sLLM 수정의 위치를 옮긴다
             d, text, _bad = build_merged(ctx, rel)
             write_merged(ctx, rel, d, text)
-            left = st.one("SELECT COUNT(*) FROM edits WHERE path=? AND origin IN ('request','llm') AND status IN (?,?,?) AND note LIKE 'offsetof 치환%'",
+            left = st.one("SELECT COUNT(*) FROM edits WHERE path=? AND origin IN ('request','llm') AND status IN (?,?,?,?) AND note LIKE 'offsetof 치환%'",
                           (rel,) + _LIVE)
             if fail and left and layout[rel]:                  # (0.13.0, H-28) 남은 구조체로 한 번 더: 글이 바뀌었으므로 다시 컴파일해 확인한다
                 ok2, note2 = _layout_probe(ctx, rel, text, layout[rel])
@@ -15027,9 +15303,9 @@ def _s8_file(ctx, rel, s8):
         if not dropped:
             for origin, label in (("llm", "sLLM 수정 제외"), ("request", "요청사항 수정 제외"), (None, "모든 수정 제외")):
                 if origin:
-                    ids = [e["id"] for e in st.q("SELECT id FROM edits WHERE path=? AND origin=? AND status IN (?,?,?)", (rel, origin) + _LIVE)]
+                    ids = [e["id"] for e in st.q("SELECT id FROM edits WHERE path=? AND origin=? AND status IN (?,?,?,?)", (rel, origin) + _LIVE)]
                 else:
-                    ids = [e["id"] for e in st.q("SELECT id FROM edits WHERE path=? AND status IN (?,?,?)", (rel,) + _LIVE)]
+                    ids = [e["id"] for e in st.q("SELECT id FROM edits WHERE path=? AND status IN (?,?,?,?)", (rel,) + _LIVE)]
                 if ids:
                     LOG8.warn("%s: 검증 불합격(%s). %s: 수정 %d건을 빼고 다시 병합합니다" % (rel, why, label, len(ids)))
                     _s8_drop(ctx, ids, "검증 불합격: " + why, s8)
@@ -15046,8 +15322,8 @@ def _s8_file(ctx, rel, s8):
         st.x("UPDATE files SET status='수동검토', verify_level='', note=? WHERE path=?",
              ("검증 불합격으로 수정을 모두 취소함" if failed_here else "다른 파일의 검증에서 같은 이름의 수정을 함께 빼 이 파일의 수정이 모두 빠짐", rel))
         return "revert"
-    st.x("UPDATE edits SET status='verified' WHERE path=? AND status='applied'", (rel,))
-    for e in st.q("SELECT issue_ids FROM edits WHERE path=? AND status='verified'", (rel,)):
+    st.x("UPDATE edits SET status=? WHERE path=? AND status='applied'", ("verified" if level == "L3" else "static_ok", rel))   # (0.14.3) 컴파일 통과만 verified
+    for e in st.q("SELECT issue_ids FROM edits WHERE path=? AND status IN ('verified','static_ok')", (rel,)):
         for iid in (e["issue_ids"] or "").split(","):
             if iid:
                 st.x("UPDATE issues SET status='fixed' WHERE id=? AND status IN ('open','fixed')", (int(iid),))
@@ -15169,7 +15445,7 @@ def _extra_report_lines(ctx):
         fmt = lambda box: ", ".join("%s %d" % (k.strip(), v) for k, v in (box or {}).items()) or "없음"
         rows = []
         for c in sxc:
-            live = st.one("SELECT COUNT(*) FROM edits WHERE origin='request' AND ref=? AND status IN (?,?,?)", (c["id"],) + _LIVE) or 0
+            live = st.one("SELECT COUNT(*) FROM edits WHERE origin='request' AND ref=? AND status IN (?,?,?,?)", (c["id"],) + _LIVE) or 0
             rej = st.one("SELECT COUNT(*) FROM edits WHERE origin='request' AND ref=? AND status='rejected'", (c["id"],)) or 0
             rows.append((c["id"], "전문 처리 문장" if c["type"] == "buffer_fields" else "병렬 배열 묶음", fmt(c["sx"]["base"]), fmt(c["sx"]["target"]),
                          fmt(c["sx"]["done"]), "%d곳" % int(c["sx"].get("llm") or 0), "수정 레코드 %d건%s" % (live, (", 병합·검증에서 빠짐 %d건" % rej) if rej else ""), fmt(c["sx"]["left"])))
@@ -15244,7 +15520,7 @@ def s9_report(ctx):
 
     # --- 매니페스트(전체 파일의 처리 상태) ---
     n_issue = {r["path"]: r["n"] for r in st.q("SELECT path, COUNT(*) AS n FROM issues GROUP BY path")}
-    n_edit = {r["path"]: r["n"] for r in st.q("SELECT path, COUNT(*) AS n FROM edits WHERE status='verified' GROUP BY path")}
+    n_edit = {r["path"]: r["n"] for r in st.q("SELECT path, COUNT(*) AS n FROM edits WHERE status IN ('verified','static_ok') GROUP BY path")}
     mpath = os.path.join(out, "manifest.csv")
     os.makedirs(out, exist_ok=True)
     with open(mpath, "w", encoding="utf-8-sig", newline="") as f:
@@ -15256,12 +15532,20 @@ def s9_report(ctx):
     LOG9.info("매니페스트 작성: %s" % mpath)
 
     # --- 수동 검토 목록 ---
-    manual = st.q("SELECT * FROM issues WHERE status IN ('manual','open') AND tier!='T0' ORDER BY path, line")
-    L = ["# 수동 검토 목록", "", "자동으로 고치지 못했거나 사람이 확인해야 하는 항목이다. 총 %d건." % len(manual), ""]
+    manual_all = st.q("SELECT * FROM issues WHERE status IN ('manual','open') AND tier!='T0' ORDER BY path, line")
+    holds = [r for r in manual_all if (r["note"] or "").startswith(("보류(", "sLLM 수정 실패: 보류("))]
+    manual = [r for r in manual_all if r not in holds]
+    L = ["# 수동 검토 목록", "", "자동으로 고치지 못했거나 사람이 확인해야 하는 항목이다. 총 %d건(아래 표 %d건, 보류 %d건)."
+         % (len(manual_all), len(manual), len(holds)), ""]
     if manual:
         L += _table(["파일", "줄", "규칙/요청", "내용", "탐지된 코드", "사유"],
                     [(r["path"] or "-", r["line"], r["rule_id"], r["title"], (r["detail"] or "")[:100],
                       r["note"] or ("미처리" if r["status"] == "open" else "")) for r in manual])
+    if holds:                                                  # (0.14.3) 바꿔도 동작이 같다고 증명하지 못해 원래 코드를 그대로 둔 줄
+        L += ["", "## 보류: 안전성을 증명하지 못해 원래 코드를 그대로 둔 줄(%d건)" % len(holds), "",
+              "바꾸려면 쓸 내용의 최대 길이와 NUL 이 배열에 들어간다는 근거(입력의 최대 길이, 값의 범위)가 필요하다. 근거가 있으면 사람이 고친다. "
+              "'원래 코드가 넘침 의심'은 지금 코드에도 넘침이 있을 수 있는 줄이다. '검사를 하지 못함'은 도구의 검사가 실패한 줄이다(알려 주세요).", ""]
+        L += _table(["파일", "줄", "규칙/요청", "탐지된 코드", "사유"], [(r["path"] or "-", r["line"], r["rule_id"], (r["detail"] or "")[:100], r["note"]) for r in holds])
     setl = st.q("SELECT * FROM issues WHERE status='skipped' AND note LIKE '설정으로 해결:%' ORDER BY path, line")
     if setl:                                                   # (0.11.4) 수동 검토에서 뺀 '설정으로 해결' 줄
         L += ["", "## 설정으로 해결되는 줄(수동 검토에서 뺌, %d건)" % len(setl), "",
@@ -15375,7 +15659,8 @@ def s9_report(ctx):
         (r["rule_id"], r["tier"], r["n"], r["fixed"] or 0, r["absorbed"] or 0, r["manual"] or 0) for r in rstat])
     R += ["", "단계별 상태:", ""] + _table(["단계", "상태", "건수"], [(r["tier"], r["status"], r["n"]) for r in istat])
     R += _safe_lines(ctx, "보고서의 처리 단계별 집계", _stage_report_lines, ctx)
-    R += ["", "## 5. 수정 레코드", ""] + (_table(["출처", "상태", "건수"], [(r["origin"], r["status"], r["n"]) for r in estat])
+    _est = {"verified": "verified(컴파일 통과)", "static_ok": "static_ok(정적 검사만, 컴파일 미수행)"}
+    R += ["", "## 5. 수정 레코드", ""] + (_table(["출처", "상태", "건수"], [(r["origin"], _est.get(r["status"], r["status"]), r["n"]) for r in estat])
                                        if estat else ["없음."])
     R += ["", "## 6. sLLM 사용", "", "- 호출 %d회(실패 %d회), 소요 %.1f초" % (calls["n"], calls["fail"], calls["ms"] / 1000.0),
           "- 프롬프트 판: %s (내장 프롬프트나 교체 파일의 내용이 바뀌면 달라진다)" % prompt_version(ctx),
@@ -15390,10 +15675,12 @@ def s9_report(ctx):
           "- 작업 상태: %s" % (", ".join("%s %d건" % (r["status"], r["n"]) for r in tstat) or "작업 없음"),
           "- 분할 순차(한 번에 보낼 수 없어 나눠 처리한 구간): %d개, 조각 %d개, 그중 취소된 구간 %d개. "
           "이 경로의 수정은 모두 검토 대상이다" % (cg.get("total", 0), cg.get("parts", 0), cg.get("cancelled", 0)),
-          "- 요청과 응답 원문: `logs/llm/`", "", "## 7. 변경 파일", ""]
+          "- 요청과 응답 원문: `logs/llm/`", "", "## 7. 변경 파일", "",
+          "- 검증 수준: L3 = 컴파일 검사 통과(새 컴파일 오류 없음. 수정 상태 verified), L2 = 정적 검사만 통과(괄호·구문 수준. 컴파일 검사 미수행. "
+          "수정 상태 static_ok). **어느 것도 동작(실행 결과)을 확인한 것은 아니다.** 동작은 실제 빌드와 시험으로 확인한다.", ""]
     R += _table(["파일", "상태", "검증 수준", "적용된 수정"], [
         (r["path"], r["status"], r["verify_level"] or "-", n_edit.get(r["path"], 0)) for r in changed]) if changed else ["없음."]
-    review = st.q("SELECT e.path, e.origin, e.ref, e.before, e.after, e.note FROM edits e WHERE e.status='verified' AND e.review=1 ORDER BY e.path, e.start")
+    review = st.q("SELECT e.path, e.origin, e.ref, e.before, e.after, e.note FROM edits e WHERE e.status IN ('verified','static_ok') AND e.review=1 ORDER BY e.path, e.start")
     if review:
         g3 = sum(1 for r in review if r["origin"] == "llm" and "범위③" in (r["note"] or ""))
         g2 = sum(1 for r in review if r["origin"] == "llm" and "범위②" in (r["note"] or ""))
@@ -15444,7 +15731,7 @@ RETRY_IGNORED_ARGS = (("package", "--package"), ("request", "--request"), ("ask"
 RETRY_CATS = OrderedDict([("F1", "보내지 못함"), ("F2", "sLLM 수정 실패"), ("F3", "검사에서 빠짐"), ("F4", "묶여서 빠짐"),
                           ("F5", "요청을 이해하지 못함"), ("F6", "설정 때문에 막힘")])
 RETRY_F6_MARK = (("영향도 --impact limit", "impact"), ("--force-fix true 를 주면", "force_fix"))   # (0.14.2) 설정 때문에 막힌 사유와 그 설정
-RETRY_EXCLUDE = ("컴파일 오류 없이",                       # 가상 함수·콜백의 머리 변경(C-31·32): 사람이 판단한다
+RETRY_EXCLUDE = ("보류(", "컴파일 오류 없이",                       # 가상 함수·콜백의 머리 변경(C-31·32): 사람이 판단한다
                  "보내지 않음(--compat-llm", "--no-llm", "sLLM 주소 미설정", "지원하지 않는 요청 유형", "사람이 확인함")
 RETRY_F4_MARK = ("함께 뺌", "함께 뺀", "변경 묶음", "같은 요청의 다른", "분할 순차", "같은 구간", "영향 전파")   # 다른 곳의 실패로 함께 빠짐
 RETRY_F3_MARK = ("수정 뒤 검사", "검증", "배치 검사", "컴파일", "정합 검사")                                  # 검사가 뺌
@@ -15946,7 +16233,7 @@ def _retry_s5(ctx):
 
     ids = {r["id"] for r in st.q("SELECT id, rule_id FROM issues WHERE source='request'") if mine(r["rule_id"])}
     if ids:
-        for e in st.q("SELECT id, issue_ids FROM edits WHERE origin='llm' AND status IN (?,?,?,?)", _LIVE + ("held",)):
+        for e in st.q("SELECT id, issue_ids FROM edits WHERE origin='llm' AND status IN (?,?,?,?,?)", _LIVE + ("held",)):
             if {int(x) for x in str(e["issue_ids"] or "").split(",") if x.strip().isdigit()} & ids:
                 st.x("UPDATE edits SET status='rejected', note='재처리: 요청을 바꾼 요청문으로 다시 분석함' WHERE id=?", (e["id"],))
         st.x("DELETE FROM issues WHERE id IN (%s)" % ",".join(str(i) for i in ids))

@@ -70,7 +70,7 @@ def run(tag):
         code = V.run_pipeline(ctx, [s for s, _n in V.STAGES])
         st = ctx.store
         res = {"code": code, "run": ctx.run_dir,
-               "edits": sorted((r["ref"], r["start"], r["after"]) for r in st.q("SELECT ref, start, after FROM edits WHERE status IN ('accepted','applied','verified')")),
+               "edits": sorted((r["ref"], r["start"], r["after"]) for r in st.q("SELECT ref, start, after FROM edits WHERE status IN ('accepted','applied','verified','static_ok')")),
                "manual": [dict(r) for r in st.q("SELECT rule_id, title, note FROM issues WHERE status='manual'")]}
     except Exception as e:
         res = {"code": 99, "run": ctx.run_dir, "edits": [], "manual": [], "err": repr(e)}

@@ -122,7 +122,7 @@ BASE = ["run", "--from-vs", "2010", "--to-vs", "2022", "--no-compile"]
 # ------------------------------------------------------------------ 1. 세 단계
 pkg = os.path.join(work, "LV")
 write(pkg, "Src/Lv.cpp", ["#include <stdio.h>", "#include <string.h>", "void Read(const char* src)", "{", "    char buf[32];", "    char path[64];",
-                          "    gets(buf);", "    strcpy(path, src);", "    strcat(path, \".dat\");", "    sprintf(buf, \"%s:%d\", src, 3);", "}", "",
+                          "    gets(buf);", "    strcpy(path, \"data/\");", "    strcpy(path, src);", "    sprintf(buf, \"%.8s:%d\", src, 3);", "}", "",
                           "void Copy(char* dst, const char* src)", "{", "    strcpy(dst, src);", "    strncpy(dst, src, 8);", "}"])
 res = {}
 for lv in ("1", "2", "3"):
@@ -134,25 +134,27 @@ for lv in ("1", "2", "3"):
 m = Mock(by_targets(good_fix))
 code0, _t = cli(*BASE, "--package", pkg, "--llm-endpoint", m.url, "--out", os.path.join(work, "lv0"))
 m.close()
-MECH = ("strcpy_s(path, sizeof(path), src);", "strcat_s(path, sizeof(path), \".dat\");", "sprintf_s(buf, sizeof(buf), \"%s:%d\", src, 3);")
+MECH = ("strcpy_s(path, sizeof(path), \"data/\");", "sprintf_s(buf, sizeof(buf), \"%.8s:%d\", src, 3);")   # (0.14.3) 쓸 내용의 최대 길이 + NUL 이 들어간다고 증명되는 줄만
 check("1단계(기본): 기계적 변경만. sLLM 을 부르지 않고 보안 CRT 줄도 그대로 둠. 규칙의 sLLM 대상(gets)은 수동 검토. 옵션을 주지 않은 것과 같음",
       res["1"][1] == 0 and res["1"][0] == 1 and not res["1"][2] and "R-T3-GETS-REMOVED" in res["1"][4] and "1단계" in res["1"][3]
       and m.calls == 0 and code0 == 1)
-check("2단계: sLLM 을 부르지 않고, 지역 char 배열에 쓰는 strcpy, strcat, sprintf 를 규칙으로 바꿈. gets 는 수동 검토로 남음",
-      res["2"][1] == 0 and all(x in res["2"][2] for x in MECH) and "gets(buf);" in res["2"][2] and "R-T3-GETS-REMOVED" in res["2"][4]
+check("2단계: sLLM 을 부르지 않고, 지역 char 배열에 쓰는 strcpy, sprintf 가운데 최대 길이가 증명되는 줄만 규칙으로 바꿈(길이 미상 원본은 그대로). gets 는 수동 검토로 남음",
+      res["2"][1] == 0 and all(x in res["2"][2] for x in MECH) and "    strcpy(path, src);" in res["2"][2] and "gets(buf);" in res["2"][2] and "R-T3-GETS-REMOVED" in res["2"][4]
       and "2단계" in res["2"][3] and res["2"][0] == 1)
 src3 = res["3"][2]
-check("3단계: 2단계의 기계적 변환 뒤에 남은 것(gets 와 2단계의 조건에 맞지 않은 보안 CRT 줄)을 sLLM 에 보내고, gets 가 고쳐짐(0.10.3)",
+check("3단계: 2단계의 기계적 변환 뒤에 남은 것(gets 와 2단계의 조건에 맞지 않은 보안 CRT 줄)을 sLLM 에 보내고, gets 가 고쳐짐(0.10.3). "
+      "길이 미상 원본(strcpy(path, src))은 증명할 수 없음을 이미 알아 sLLM 에 보내지 않고 보류(원래 코드 그대로, 수동 검토의 보류 절)",
       res["3"][1] >= 1 and all(x in src3 for x in MECH) and "fgets(buf, sizeof(buf), stdin);" in src3
-      and sorted(set(targets_of(res["3"][5]))) == ["gets(buf);", "strcpy(dst, src);", "strncpy(dst, src, 8);"] and "3단계" in res["3"][3])
+      and sorted(set(targets_of(res["3"][5]))) == ["gets(buf);", "strcpy(dst, src);", "strncpy(dst, src, 8);"] and "3단계" in res["3"][3]
+      and "    strcpy(path, src);" in src3 and "보류(안전성 미입증): strcpy: 복사할 원본이 문자열 리터럴이 아니라" in res["3"][4])
 check("2단계: 포인터에 쓰는 strcpy 와 strncpy 는 바꾸지 않고 수동 검토로도 올리지 않음. 3단계: sLLM 이 포인터에 sizeof 를 쓴 수정을 내면 "
       "그 블록만 받지 않고 사유와 함께 남김(같은 작업의 gets 수정은 받음). 보고서에 사유별 줄 수가 나옴",
       all("strcpy(dst, src);" in res[k][2] and "strncpy(dst, src, 8);" in res[k][2] for k in ("2", "3")) and "strcpy(dst" not in res["2"][4]
       and "크기 인자에 포인터의 sizeof 를 썼다: dst" in res["3"][4] and "strncpy(dst" not in res["3"][4]
-      and "보안 CRT 경고에 걸린 줄 5곳 가운데 조건에 맞는 3곳을 규칙으로 바꿨다" in res["2"][3] and "대상 함수가 아님" in res["2"][3]
+      and "보안 CRT 경고에 걸린 줄 5곳 가운데 조건에 맞는 2곳을 규칙으로 바꿨다" in res["2"][3] and "대상 함수가 아님" in res["2"][3]
       and "지역 배열이 아님" in res["2"][3])
 check("3단계: sLLM 이 받는 조각에는 이미 기계적 변환이 반영돼 있음(기계적 변경 뒤에 맡김)",
-      "strcpy_s(path, sizeof(path), src);" in res["3"][5] and "L-CRT-SECURE" not in res["3"][5])
+      "strcpy_s(path, sizeof(path), \"data/\");" in res["3"][5] and "L-CRT-SECURE" not in res["3"][5])
 
 # ------------------------------------------------------------------ 2. 보안 CRT 기계적 변환의 대상 선정(사유별)
 pkg = os.path.join(work, "SEL")
@@ -163,9 +165,11 @@ SEL = [
     ("", "    char a[32];"), ("", "    char seq[6];"), ("", "    char one[1];"), ("", "    char nm[NAME_LEN];"), ("", "    char pth[MAX_PATH];"),
     ("", "    char un[UNKNOWN_LEN];"), ("", "    char raw[16];"), ("", "    char two[4][8];"), ("", "    unsigned char ub[16];"), ("", "    char own[20];"),
     ("", "    char* p;"), ("", "    const char* fmt = \"%d\";"),
-    ("ok", "    strcpy(a, s);"), ("ok", "    strcat(a, \"/x\");"), ("ok", "    sprintf(a, \"%s-%04d\", s, n);"),
-    ("ok", "    if (n > 0) strcpy(a, s);"), ("ok", "    else strcat(a, \"e\");"), ("ok", "    strcpy(nm, s);"), ("ok", "    strcpy(pth, s);"),
-    ("ok", "    sprintf(seq, \"%05d\", n);"), ("ok", "    strcpy(a, \"한글\");"),
+    ("ok", "    strcpy(a, \"abc\");"), ("ok", "    sprintf(a, \"%.8s-%04d\", s, n);"), ("ok", "    sprintf(a, \"%d\", n);"),
+    ("ok", "    if (n > 0) strcpy(a, \"x\");"), ("ok", "    else strcpy(a, \"e\");"), ("ok", "    strcpy(nm, \"abc\");"), ("ok", "    strcpy(pth, \"C:\\\\tmp\");"),
+    ("ok", "    sprintf(seq, \"%.2s\", s);"), ("ok", "    strcpy(a, \"한글\");"),
+    ("maybe", "    strcpy(a, s);"), ("maybe", "    strcat(a, \"/x\");"), ("maybe", "    sprintf(a, \"%s-%04d\", s, n);"),
+    ("maybe", "    strcpy(nm, s);"), ("maybe", "    sprintf(seq, \"%05d\", n);"), ("maybe", "    sprintf(a, \"%f\", 1.0);"),
     ("func", "    strncpy(a, s, 5);"), ("func", "    strncat(a, s, 3);"), ("func", "    FILE* fp = fopen(s, \"a\");"),
     ("member", "    strcpy(m->tc, s);"), ("member", "    sprintf(v.seq, \"%06d\", n);"),
     ("offset", "    strcpy(a + 2, s);"), ("offset", "    strcpy(&a[2], s);"),
@@ -178,7 +182,7 @@ SEL = [
     ("format", "    sprintf(a, fmt, n);"),
     ("small", "    sprintf(seq, \"%06d\", n);"), ("small", "    sprintf(one, \"%d\", n);"), ("small", "    strcpy(seq, \"ABCDEF\");"),
     ("small", "    strcpy(seq, \"한글이\");"),
-    ("line", "    strcpy(a, s); strcpy(out, s);"),
+    ("line", "    strcpy(a, \"x\"); strcpy(out, s);"),
     ("", "}"),
 ]
 write(pkg, "Src/Sel.cpp", [l for _k, l in SEL])
@@ -210,12 +214,13 @@ bad2 = {ln: (want[ln], got.get(ln)) for ln in want if want[ln] not in ("ok", "li
 kept = [ln for ln in want if want[ln] != "ok" and sel_out[ln - 1] != SEL[ln - 1][1]]
 if bad or bad2 or kept:
     print("대상 선정 불일치:", bad, bad2, kept)
-check("대상 선정: 바꿔야 하는 9줄은 모두 바꾸고, 바꾸지 않아야 하는 25줄은 한 글자도 바뀌지 않음", not bad and not kept and len(done) == 9)
-check("대상 선정: 바꾸지 않는 사유가 줄마다 기대와 같음(함수, 멤버, 위치, 반환값, 지역 배열 아님, 타입, 크기, 바이트 단위 사용, 형식, 길이)",
+check("대상 선정: 바꿔야 하는 9줄은 모두 바꾸고, 바꾸지 않아야 하는 31줄은 한 글자도 바뀌지 않음(0.14.3: 최대 길이를 증명하지 못한 6줄 포함)",
+      not bad and not kept and len(done) == 9)
+check("대상 선정: 바꾸지 않는 사유가 줄마다 기대와 같음(함수, 멤버, 위치, 반환값, 지역 배열 아님, 타입, 크기, 바이트 단위 사용, 형식, 길이, 최대 길이 미입증)",
       not bad2 and cf.get("seen") == len(want) and sum(cf.get("why", {}).values()) == len(want) - 9 and cf.get("why", {}).get("line") == 1
       and "바꾸지 않은 사유" in sel_report)
 check("대상 선정: 배열 크기를 패키지의 #define(NAME_LEN)과 널리 쓰이는 상수(MAX_PATH)에서 읽고, 설정의 scrt_raw_calls(SendPacket)를 반영",
-      "    strcpy_s(nm, sizeof(nm), s);" in sel_out and "    strcpy_s(pth, sizeof(pth), s);" in sel_out
+      "    strcpy_s(nm, sizeof(nm), \"abc\");" in sel_out and "    strcpy_s(pth, sizeof(pth), \"C:\\\\tmp\");" in sel_out
       and got.get(next(i for i, (k, l) in enumerate(SEL, 1) if "strcpy(own" in l)) == "raw")
 L = V._lit_min_len
 check("형식의 최소 출력 길이: %06d 는 6, %d 는 1, %s 는 0, %% 는 1, 폭과 정밀도, 한글은 CP949 로 2바이트, 읽지 못하는 형식은 None",
@@ -226,13 +231,13 @@ check("형식의 최소 출력 길이: %06d 는 6, %d 는 1, %s 는 0, %% 는 1,
 # ------------------------------------------------------------------ 3. 변환 결과의 꼴, 끄는 방법, 검토 표시
 pkg = os.path.join(work, "FORM")
 write(pkg, "Src/Form.c", ["#include <stdio.h>", "#include <string.h>", "void Fm(const char* src, int n)", "{", "    char buf[64];",
-                          "    strcpy( buf , src );", "    sprintf(buf,", "            \"%s/%03d\",", "            src, n);  /* 여러 줄 */",
-                          "    if (n) strcat(buf, src); else strcpy(buf, \"\");", "    strcpy_s(buf, sizeof(buf), src);", "}"])
+                          "    strcpy( buf , \"abc\" );", "    sprintf(buf,", "            \"%.8s/%03d\",", "            src, n);  /* 여러 줄 */",
+                          "    if (n) strcpy(buf, \"x\"); else strcpy(buf, \"\");", "    strcpy_s(buf, sizeof(buf), src);", "}"])   # (0.14.3) 최대 길이가 증명되는 줄
 code, _t = cli(*BASE, "--compat-llm", "2", "--package", pkg, "--out", os.path.join(work, "f1"))
 f1, f1r = out_of(os.path.join(work, "f1"), "changed", "Src", "Form.c"), out_of(os.path.join(work, "f1"), "report.md")
 check("변환의 꼴: 이름 뒤에 _s, 첫 인자 뒤에 sizeof(첫 인자)만 넣고 공백·줄바꿈·주석·나머지 인자는 그대로 둠. 이미 보안 함수인 줄은 건드리지 않음",
-      "    strcpy_s( buf, sizeof(buf) , src );" in f1 and "    sprintf_s(buf, sizeof(buf),\r\n            \"%s/%03d\",\r\n            src, n);  /* 여러 줄 */" in f1
-      and "    if (n) strcat_s(buf, sizeof(buf), src); else strcpy_s(buf, sizeof(buf), \"\");" in f1
+      "    strcpy_s( buf, sizeof(buf) , \"abc\" );" in f1 and "    sprintf_s(buf, sizeof(buf),\r\n            \"%.8s/%03d\",\r\n            src, n);  /* 여러 줄 */" in f1
+      and "    if (n) strcpy_s(buf, sizeof(buf), \"x\"); else strcpy_s(buf, sizeof(buf), \"\");" in f1
       and f1.count("strcpy_s(buf, sizeof(buf), src);") == 1 and code == 0)
 check("변환의 표시: 바꾼 곳은 보고서의 사람이 확인해야 하는 수정 목록과 규칙별 표(R-T2-CRT-SECURE-LOCAL)에 나옴",
       "R-T2-CRT-SECURE-LOCAL" in f1r and "적용했지만 사람이 확인해야 하는 수정" in f1r and "strcpy_s( buf, sizeof(buf)" in f1r)
@@ -242,7 +247,7 @@ V.write_bytes(os.path.join(work, "f3_exc.json"), json.dumps({"skip": [{"path": "
 code3, t3 = cli(*BASE, "--compat-llm", "2", "--exceptions", os.path.join(work, "f3_exc.json"), "--package", pkg, "--out", os.path.join(work, "f3"))
 f3 = out_of(os.path.join(work, "f3"), "changed", "Src", "Form.c")
 check("끄는 방법: --disable-rule R-T2-CRT-SECURE-LOCAL 을 주면 3단계에서도 보안 CRT 변환을 하지 않음. 예외 파일로 줄 단위로도 뺄 수 있음",
-      not f2 and code == 0 and "    strcpy( buf , src );" in f3 and "sprintf_s(buf, sizeof(buf)," in f3)
+      not f2 and code == 0 and "    strcpy( buf , \"abc\" );" in f3 and "sprintf_s(buf, sizeof(buf)," in f3)
 c_r, t_r = cli("rules", "--from-vs", "2010", "--to-vs", "2022")
 c_r2, t_r2 = cli("rules", "--from-vs", "2010", "--to-vs", "2022", "--compat-llm", "2")
 line1 = next((l for l in t_r.split("\n") if l.startswith("R-T2-CRT-SECURE-LOCAL")), "")

@@ -358,14 +358,16 @@ m.close()
 leg = changed(r4, "Src/Leg.cpp")
 check("3단계: 이름만 바꾼 _itoa 와 2단계의 조건에 맞지 않은 보안 CRT 줄을 sLLM 에 보냄(물음의 조각에는 1단계의 이름 변경이 반영돼 있음)",
       m.n_edit >= 1 and any("_itoa(n, szNum, 10);" in p and "strcpy(m_szName, p);" in p and "R-T3-CRT-SECURE-REST" in p for p in prompts))
-check("3단계: 선언이 배열임을 확인한 대상(지역 배열, 클래스의 멤버 배열)에 sizeof 를 준 수정은 받음",
-      "_itoa_s(n, szNum, sizeof(szNum), 10);" in leg and "strcpy_s(m_szName, sizeof(m_szName), p);" in leg)
+check("3단계: 지역 배열에 최대 길이가 증명되는 수정(_itoa_s 10진 11자 + NUL <= 16)은 받음. 멤버 배열에 길이 미상 원본을 넣는 수정은 "
+      "증명하지 못해 보류(0.14.3, 원래 코드 그대로, 수동 검토의 보류)",
+      "_itoa_s(n, szNum, sizeof(szNum), 10);" in leg and "    strcpy(m_szName, p);" in leg
+      and any(x["rule_id"] == "R-T3-CRT-SECURE-REST" and (x["note"] or "").startswith("보류(안전성 미입증)") and "m_szName" in x["note"] for x in r4["manual"]))
 check("3단계: 포인터(멤버 포인터, 함수 인자)에 sizeof 를 쓴 수정은 그 블록만 받지 않고 사유와 함께 남김. 모델이 그대로 둔 줄은 수동 검토로 올리지 않음",
       "strcpy(m_pName, p);" in leg and "strcpy(pOut, szNum);" in leg and "strcat(pOut, \"!\");" in leg
       and sum(1 for x in r4["manual"] if x["rule_id"] == "R-T3-CRT-SECURE-REST" and "포인터의 sizeof" in (x["note"] or "")) == 2
       and not any("strcat" in (x["title"] or "") + (x["note"] or "") for x in r4["manual"]))
 check("3단계: 집계와 보고서가 3단계의 sLLM 대상이라고 적고, 이름만 바꾼 곳은 보안 CRT 경고가 남는다고 적음",
-      re.search(r"3단계 sLLM 수정: 대상 5 / 규칙 수정 0 / sLLM 수정 요청 5\(보낸 것 5, 작업 \d+, 호출 \d+\) / sLLM 수정 2 / 미수정 2 / sLLM 이 고칠 필요가 없다고 본 곳 1", r4["log"]) is not None
+      re.search(r"3단계 sLLM 수정: 대상 5 / 규칙 수정 0 / sLLM 수정 요청 5\(보낸 것 5, 작업 \d+, 호출 \d+\) / sLLM 수정 1 / 미수정 3 / sLLM 이 고칠 필요가 없다고 본 곳 1", r4["log"]) is not None
       and "3단계의 sLLM 대상이다" in r4["report"] and "POSIX 이름을 밑줄 이름으로 바꾼 1곳 가운데 1곳" in r4["report"])
 m = Mock(an(), leg_fix)
 r4b = run("d2", pk4, m, compat_llm=2, deprecated="fix")

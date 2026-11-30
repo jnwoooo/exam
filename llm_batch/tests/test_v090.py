@@ -576,7 +576,7 @@ check("요청문(배열): 문장에 배열 이름이 있으면 요청 파일 없
 
 # ------------------------------------------------------------------ 7. 환경 호환성 항목의 sLLM 호출(--compat-llm)
 pkg = os.path.join(work, "CPT")
-write(pkg, "Src/Copy.cpp", ["#include <string.h>", "#include <stdio.h>", "void CopyArr(const char* src)", "{", "    char buf[32];", "    strcpy(buf, src);",
+write(pkg, "Src/Copy.cpp", ["#include <string.h>", "#include <stdio.h>", "void CopyArr(const char* src)", "{", "    char buf[32];", "    strcpy(buf, \"init\");",   # (0.14.3) 길이가 증명되는 원본
                             "    gets(buf);", "}", "", "void CopyPtr(char* dst, const char* src)", "{", "    strcpy(dst, src);", "}"])
 
 
@@ -603,7 +603,7 @@ code, text = cli(*BASE, "--compat-llm", "2", "--package", pkg, "--llm-endpoint",
 m.close()
 src, report, manual = out_of(os.path.join(work, "k2"), "changed", "Src", "Copy.cpp"), out_of(os.path.join(work, "k2"), "report.md"), out_of(os.path.join(work, "k2"), "manual_review.md")
 check("환경 호환성(2단계): sLLM 을 부르지 않고, 지역 배열에 쓰는 strcpy 를 규칙으로 바꿈. 규칙의 sLLM 대상(gets)은 수동 검토로 둠",
-      m.calls == 0 and "strcpy_s(buf, sizeof(buf), src);" in src and "gets(buf);" in src and "strcpy(dst, src);" in src
+      m.calls == 0 and "strcpy_s(buf, sizeof(buf), \"init\");" in src and "gets(buf);" in src and "strcpy(dst, src);" in src
       and "R-T3-GETS-REMOVED" in manual and "2단계" in report and code == 1)
 m = Mock(compat_responder)
 code, text = cli(*BASE, "--compat-llm", "3", "--package", pkg, "--llm-endpoint", m.url, "--out", os.path.join(work, "k3"))
@@ -611,7 +611,7 @@ m.close()
 src, report, manual = out_of(os.path.join(work, "k3"), "changed", "Src", "Copy.cpp"), out_of(os.path.join(work, "k3"), "report.md"), out_of(os.path.join(work, "k3"), "manual_review.md")
 check("환경 호환성(3단계): 2단계의 기계적 변환 뒤에 남은 것(gets, 포인터에 쓰는 strcpy)을 sLLM 에 보냄. gets 는 고쳐지고, 포인터에 sizeof 를 쓴 "
       "수정은 그 블록만 받지 않아 strcpy 는 그대로 남음(0.10.3)",
-      m.calls >= 1 and "strcpy_s(buf, sizeof(buf), src);" in src and "fgets(buf, sizeof(buf), stdin);" in src and "strcpy(dst, src);" in src
+      m.calls >= 1 and "strcpy_s(buf, sizeof(buf), \"init\");" in src and "fgets(buf, sizeof(buf), stdin);" in src and "strcpy(dst, src);" in src
       and "크기 인자에 포인터의 sizeof 를 썼다" in manual and "보안 CRT 함수의 기계적 변환" in report and "지역 배열이 아님" in report and code == 1
       and "strcpy(dst, src);" in "\n".join(re.findall(r"- \d+번째 줄 \[[^\]]+\]: (.+)", "\n".join(m.prompts))))
 code, text = cli(*BASE, "--compat-llm", "--package", pkg, "--out", os.path.join(work, "k4"))

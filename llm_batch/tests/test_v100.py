@@ -494,7 +494,7 @@ check("병렬 배열: 전문 버퍼와 따로 처리(버퍼 pOut 은 그대로, 
       and not out_text(os.path.join(work, "A"), "changed", "Src", "MesDef.h"))
 ed = rows(os.path.join(work, "A"), "SELECT origin, ref, status, review, COUNT(*) AS n FROM edits GROUP BY origin, ref, status, review")
 check("수정 레코드: 전부 요청에서 나온 규칙 수정이고 검토 표시가 붙음(sLLM 수정 없음)",
-      ed and all(e["origin"] == "request" and e["review"] == 1 and e["status"] == "verified" for e in ed) and {e["ref"] for e in ed} == {"REQ-BUF", "REQ-REC"})
+      ed and all(e["origin"] == "request" and e["review"] == 1 and e["status"] == "static_ok" for e in ed) and {e["ref"] for e in ed} == {"REQ-BUF", "REQ-REC"})
 iss = rows(os.path.join(work, "A"), "SELECT path, line, title, note FROM issues WHERE source='request' AND status='manual'")
 check("미처리: 수동 검토 이슈마다 파일과 줄이 있음(빈 경로 없음)", iss and all(i["path"] and i["line"] > 0 for i in iss))
 check("집계: 보고서에 전문 문장과 병렬 묶음을 따로 센 표가 있고 sLLM 요청은 0건",
