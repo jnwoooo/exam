@@ -51,6 +51,8 @@ def _legacy(ctx, args):
     if "scrt_track" in vals and not isinstance(vals["scrt_track"], dict):
         vals["scrt_track"] = _V.parse_scrt_track(vals["scrt_track"])
     ctx.opts.update(vals)
+    if not retry:                                              # (0.15.2) 옛 시험은 2단계 규칙이 지역 배열만 바꾸던 때의 흐름(sLLM 경로)을 본다
+        ctx.cfg["limits"]["scrt_rule_judge"] = False
     p = ctx.p("run.json")
     if os.path.isfile(p):
         import json

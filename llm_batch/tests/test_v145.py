@@ -171,7 +171,7 @@ pkg2 = make_pkg("V145B", (
 r2 = run("b", pkg2, compat_llm=2)
 rep2 = rd(r2, "report.md")
 check("6 막힌 헤더 안내: 같은 이름이 2곳 있음과 그 경로를 모두 보임",
-      "같은 이름이 2곳 있다" in rep2 and "Common/Inc/Common.h" in rep2 and "Tool/Common.h" in rep2)
+      "정상 후보 2곳" in rep2 and "Common/Inc/Common.h" in rep2 and "Tool/Common.h" in rep2 and "include 위치: App/Main.cpp:2" in rep2)   # (0.15.2) 문구
 
 # ---------------------------------------------------------------- 7. 미수정 목록 전체
 lines = ["#include <string.h>", "void G()", "{"]

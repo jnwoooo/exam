@@ -20,7 +20,8 @@ def check(name, cond):
 N = lambda *a: V._scrt_need("sprintf", list(a), "cp949", lambda n: None)[2]
 check("%f: 값에 따라 길이가 정해지지 않는다(double 최대 약 317자, %.1f 는 312자)",
       "값의 크기에 따라" in N('"%f"', "t") and "약 317자" in N('"%f"', "t") and "약 312자" in N('"%.1f"', "t"))
-check("%s 의 인자가 문자열 상수, 길이를 모르는 이름", "문자열 상수(\"ABC\")" in N('"%s"', '"ABC"') and "%s 의 인자 pName 의 길이를 모른다" in N('"%s"', "pName"))
+check("%s 의 인자가 문자열 상수면 길이로 셈(0.15.2), 길이를 모르는 이름은 사유", V._scrt_need("sprintf", ['"%s"', '"ABC"'], "cp949")[1] == 3
+      and "%s 의 인자 pName 의 길이를 모른다" in N('"%s"', "pName"))
 check("너비 *, %n, 형식이 변수", "인자(*)" in N('"%*d"', "w", "n") and "%n 이 있다" in N('"%d%n"', "1", "p")
       and "변수나 매크로" in V._scrt_need("sprintf", ["fmt"], "cp949")[2])
 check("strcat, vsprintf 의 까닭(앞에 함수 이름을 겹쳐 붙이지 않음)", "앞의 쓰기를 따라가" in V._scrt_need("strcat", ["x"], "cp949")[2]
