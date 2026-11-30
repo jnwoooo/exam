@@ -140,7 +140,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.15.0"
+VERSION = "0.15.1"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -2774,13 +2774,19 @@ _FMT_HEX = {"": 8, "hh": 2, "h": 4, "l": 8, "w": 8, "I32": 8, "ll": 16, "L": 16,
 _FMT_OCT = {"": 11, "hh": 3, "h": 6, "l": 11, "w": 11, "I32": 11, "ll": 22, "L": 22, "I64": 22, "I": 22, "z": 22, "j": 22, "t": 22}
 
 
-def _lit_max_len(bodies, codec, fmt, args=None, size_of=None):
+def _lit_max_len(bodies, codec, fmt, args=None, size_of=None, why_out=None):
     """(0.14.3) 문자열 리터럴이 쓸 수 있는 바이트 수의 상한(NUL 제외). fmt 면 printf 형식으로 읽어 출력의 최대 길이를 센다.
     값의 범위를 모르는 정수는 그 타입의 가장 긴 글로 센다(%d 11자, %lld 20자). 길이를 정할 수 없는 변환(%s 정밀도 없음, %f, %ls,
     너비·정밀도 *, %n)이 있으면 None(증명하지 못함)
     (0.14.4) args(형식 뒤의 인자 글)와 size_of(이름 -> char 배열의 바이트 또는 None)를 주면, %s 의 인자가 크기를 아는 char 배열일 때
-    그 크기-1 로, 정수 변환의 인자가 숫자 리터럴이면 그 글자 수로 센다"""
+    그 크기-1 로, 정수 변환의 인자가 숫자 리터럴이면 그 글자 수로 센다
+    (0.15.1) why_out(list)을 주면 길이를 정하지 못한 변환과 그 까닭을 넣는다(보고서의 원인)"""
     n, ci = 0, 0
+
+    def unknown(text):
+        if why_out is not None:
+            why_out.append(text)
+        return None
     for body in bodies:
         i = 0
         while i < len(body):
@@ -2793,14 +2799,16 @@ def _lit_max_len(bodies, codec, fmt, args=None, size_of=None):
             if fmt and ch == "%":
                 m = _FMT_RE.match(body, i)
                 if not m:
-                    return None
+                    return unknown("형식의 %% 변환을 읽지 못했다(%s)" % body[i:i + 8])
                 flags, width, prec, ln, conv = m.groups()
                 i = m.end()
                 if conv == "%":
                     n += 1
                     continue
-                if width == "*" or prec == "*" or conv == "n":
-                    return None
+                if width == "*" or prec == "*":
+                    return unknown("너비나 정밀도를 인자(*)로 준다(%s)" % m.group(0))
+                if conv == "n":
+                    return unknown("%n 이 있다")
                 ln = ln or ""
                 p = int(prec) if prec else None
                 arg = (args[ci].strip() if args and ci < len(args) else "")
@@ -2843,7 +2851,15 @@ def _lit_max_len(bodies, codec, fmt, args=None, size_of=None):
                 else:                                         # f, F: 값의 크기에 따라 300자를 넘을 수 있다
                     base = None
                 if base is None:
-                    return None
+                    if conv in "fF":
+                        return unknown("%s 는 값의 크기에 따라 길이가 정해지지 않는다(double 은 최대 약 %d자)" % (m.group(0), 311 + (6 if p is None else p)))
+                    if conv == "s" and ln not in ("l", "w", "ll"):
+                        if re.match(r'^\s*(?:L)?"', arg):
+                            return unknown("%s 의 인자가 문자열 상수(%s)다(상수의 길이는 아직 세지 않는다)" % (m.group(0), arg[:30]))
+                        return unknown("%s 의 인자 %s 의 길이를 모른다" % (m.group(0), arg[:40] or "?"))
+                    if conv in "sS":
+                        return unknown("%s 는 넓은 글자열이다(바이트 수를 정하지 못한다)" % m.group(0))
+                    return unknown("%s 변환의 길이를 정하지 못한다" % m.group(0))
                 n += max(int(width) if width else 0, base)
                 continue
             try:
@@ -2871,13 +2887,18 @@ def _scrt_need(name, arg_texts, codec, size_of=None):
         return k, k, ""
     if base == "strcat":
         lits = _c_literals(arg_texts[0]) if arg_texts else None
-        return (_lit_min_len(lits, codec, False) if lits else 0), None, "목적지에 이미 든 글의 길이를 확인하지 못함(strcat 은 기존 길이 + 붙일 길이 + NUL 이 필요)"
+        return (_lit_min_len(lits, codec, False) if lits else 0), None, ("목적지에 이미 든 글의 길이를 확인하지 못함(기존 길이 + 붙일 길이 + NUL 이 필요하다. "
+                                                                         "앞의 쓰기를 따라가 지금 길이를 세는 계산은 아직 없다)")
     if base == "sprintf":
         lits = _c_literals(arg_texts[0]) if arg_texts else None
         if lits is None:
-            return None, None, "형식이 문자열 리터럴이 아님"
-        mx = _lit_max_len(lits, codec, True, args=arg_texts[1:], size_of=size_of)
-        return _lit_min_len(lits, codec, True), mx, ("" if mx is not None else "형식의 출력 최대 길이를 정할 수 없음(%s 의 인자가 크기를 아는 char 배열이 아님, %f, 너비 *, %n 등)")
+            return None, None, "형식이 문자열 리터럴이 아님(변수나 매크로로 준 형식)"
+        wo = []
+        mx = _lit_max_len(lits, codec, True, args=arg_texts[1:], size_of=size_of, why_out=wo)
+        return _lit_min_len(lits, codec, True), mx, ("" if mx is not None else "형식의 출력 최대 길이를 정할 수 없음: %s" % (wo[0] if wo else "읽지 못한 변환"))
+    if base == "vsprintf":
+        return 0, None, ("형식과 인자가 va_list 로 들어와 쓸 길이를 알 수 없음"
+                         "(이 함수를 부르는 곳의 형식을 따라가는 계산은 아직 없다)")
     if base in ("_strlwr", "_strupr"):
         return 0, 0, ""                                       # 제자리에서 바꾼다(길이가 그대로다)
     if base in ("_itoa", "_ltoa", "_ultoa", "_i64toa", "_ui64toa"):
@@ -11048,15 +11069,17 @@ def _scrt_buf(ctx, rel, s1, blocks, big, pos, expr, track, mode, depth=0):
         kind = (r or {}).get("kind")
         R["kind"], R["decl"] = kind or "", " ".join(str((r or {}).get("text") or "").split())[:160]
         if not r or kind in ("candidates", "outside", None):
-            return fail("%s 의 선언을 확인하지 못했다" % e)
+            return fail(_scrt_nodecl(ctx, rel, e))
         text = r.get("text") or ""
         if kind == "param":
             if "param" not in track or depth > 0:
-                return fail("%s 가 함수 인자다(호출한 쪽의 버퍼 크기를 모른다)" % e, "param" if depth == 0 else "")
+                return fail("%s 가 함수 인자다(호출한 쪽의 버퍼 크기를 모른다%s)" % (e, ". 인자를 다시 넘긴 곳은 한 단계까지만 따라간다" if depth > 0 else ""),
+                            "param" if depth == 0 else "")
             return _scrt_param(ctx, rel, s1, blocks, big, pos, e, track, mode, R, fail, flo, fhi)
         if r.get("is_pointer"):
             if kind != "local" or "pointer" not in track or depth > 1:
-                return fail("%s 가 포인터다(가리키는 버퍼의 크기를 모른다)" % e, "pointer" if kind == "local" else "")
+                return fail("%s 가 포인터다(가리키는 버퍼의 크기를 모른다%s)" % (e, "" if kind == "local" else ". 지역 포인터만 따라간다"),
+                            "pointer" if kind == "local" else "")
             return _scrt_alias(ctx, rel, s1, blocks, big, pos, e, track, mode, R, fail, flo, fhi, depth)
         if not r.get("is_array") or r.get("certain") is False:
             return fail("%s 가 배열이 아니다" % e)
@@ -11131,7 +11154,7 @@ def _scrt_buf(ctx, rel, s1, blocks, big, pos, expr, track, mode, depth=0):
         else:
             r = lookup_decl(ctx, rel, s1, pos, obj, big)
             if not r or r.get("kind") in (None, "outside", "candidates"):
-                return fail("%s 의 선언을 확인하지 못했다" % obj)
+                return fail(_scrt_nodecl(ctx, rel, obj))
             tname = _decl_type(r.get("text") or "", obj)
             R["kind"], R["decl"] = "field", " ".join(str(r.get("text") or "").split())[:120]
         hits = []
@@ -11172,7 +11195,21 @@ def _scrt_buf(ctx, rel, s1, blocks, big, pos, expr, track, mode, depth=0):
         R.update(bytes=size, size_expr="sizeof(%s)" % e, cat="member")
         return R
     hint = "member" if re.search(r"\.|->", e) else ""
+    om = re.fullmatch(r"&?\s*([A-Za-z_]\w*)\s*(?:\+\s*[^+].*|\[[^\[\]]+\])", e)
+    if om and "." not in e and "->" not in e:                 # (0.15.1) 이어 쓰기(buf + len, &buf[n])
+        return fail("%s 가 버퍼 %s 의 중간 위치다(이어 쓰기. 남은 크기를 따라가는 계산은 아직 없다)" % (e[:40], om.group(1)))
     return fail("목적지 %s 가 이름 하나가 아니다(버퍼의 중간 위치나 식)" % e[:40], hint)
+
+
+def _scrt_nodecl(ctx, rel, name):
+    """(0.15.1) 선언을 찾지 못한 이름의 까닭. 원본 파일에 없는 이름이면 이 실행에서 앞의 수정(병렬 배열 묶음, 배열 -> 구조체 등)이 만든 것이다"""
+    try:
+        if not re.search(r"\b%s\b" % re.escape(name), get_doc(ctx, rel).text):
+            return ("%s 는 이 실행에서 앞의 수정(병렬 배열 묶음, 배열 -> 구조체 등)이 만든 이름이라 원본에 선언이 없다"
+                    "(만든 정의로 크기를 보는 계산은 아직 없다)" % name)
+    except Exception:
+        pass
+    return "%s 의 선언을 확인하지 못했다" % name
 
 
 def _scrt_alias(ctx, rel, s1, blocks, big, pos, p, track, mode, R, fail, flo, fhi, depth):
@@ -11262,7 +11299,7 @@ def _scrt_param(ctx, rel, s1, blocks, big, pos, p, track, mode, R, fail, flo, fh
                                     (short, "%::" + short.replace("_", "\\_").replace("%", "\\%")))
              if r["name"] == short or r["name"].endswith("::" + short)]
     if len(n_def) != 1:
-        return fail("이름이 %s 인 함수가 패키지에 %d개다(부르는 곳을 가리지 못한다)" % (short, len(n_def)))
+        return fail("이름이 %s 인 함수가 패키지에 %d개다(부르는 곳을 가리지 못한다. 프로젝트로 가리는 계산은 아직 없다)" % (short, len(n_def)))
     for r in ctx.store.q("SELECT path FROM files WHERE lower(path) LIKE '%.def'"):
         if re.search(r"\b%s\b" % re.escape(short), _read_any(ctx, r["path"]) or ""):
             return fail("함수 %s 가 .def(%s)에 있다(패키지 밖에서 부른다)" % (short, r["path"]))
@@ -11313,7 +11350,7 @@ def _scrt_param(ctx, rel, s1, blocks, big, pos, p, track, mode, R, fail, flo, fh
                 return fail("%s:%d 에서 넘기는 %s: %s" % (crel, cd.line_of(m.start()), atext[:40], sub["why"] or "크기를 모른다"))
             sizes.append(sub["bytes"])
     if not sizes:
-        return fail("함수 %s 를 부르는 곳을 패키지에서 찾지 못했다" % fname)
+        return fail("함수 %s 를 부르는 곳을 패키지에서 찾지 못했다(밖에서 부르거나 쓰지 않는 함수. 버퍼 크기를 알 근거가 없다)" % fname)
     h = _scrt_raw_hit(s1, flo, fhi, [p], mode)
     if h:
         return fail("%s 가 바이트 단위 함수에도 쓰인다(%s)" % (p, h))
@@ -11406,6 +11443,9 @@ def _scrt_judge(ctx, rel, aux, big, pos, fname, dest, rest, r=None):
         return "보류(원래 코드가 넘침 의심): %s: 쓸 내용의 최소 %d바이트와 NUL 도 %s(%d바이트)에 들어가지 않는다" % (fname, mn, dest, size), f
     if mx is None:
         hint = f.get("src_hint") or next((v.get("hint") for v in src_info.values() if v.get("hint")), "")
+        sub = next((v.get("why") for k, v in src_info.items() if v.get("why") and ("인자 %s 의" % k) in (why or "")), "")
+        if sub:                                                # (0.15.1) %s 의 인자를 모르는 까닭(포인터, 함수 인자 등)
+            why = "%s(%s)" % (why, sub[:160])
         return H + "%s: %s" % (fname, why) + _scrt_track_hint(hint), f
     if mx + 1 > size:
         return H + "%s: 쓸 내용의 최대 %d바이트와 NUL 이 %s(%d바이트)에 들어가지 않을 수 있다" % (fname, mx, dest, size), f
@@ -11451,8 +11491,9 @@ def _scrt_evidence(ctx, rel, aux, big, text1, ls1, members, vline_of, holds=None
             while j < len(s1) and s1[j].isspace():
                 j += 1
             if j >= len(s1) or s1[j] != ";" or not _is_plain_stmt(s1, m.start()):
-                out.append("- %s%s: 고칠 대상이 아니다(NO_CHANGE). 반환값을 쓰거나 다른 식 안에 있는 호출이다(보안 함수는 반환 형식과 실패 처리가 다르다)"
-                           % (("%d번째 줄 " % vl) if vl else "", call))
+                out.append("- %s%s: 고칠 대상이 아니다(NO_CHANGE). 반환값을 쓰거나 다른 식 안에 있는 호출이다(보안 함수는 반환 형식과 실패 처리가 다르다%s)"
+                           % (("%d번째 줄 " % vl) if vl else "", call,
+                              ". sprintf 는 반환값이 같지만 반환값을 쓰는 호출의 판정은 아직 없다" if name in ("sprintf", "vsprintf") else ""))
                 nochg_line = True
                 continue
             dest = text1[parts[k][0]:parts[k][1]].strip()
@@ -16931,12 +16972,13 @@ def _extra_report_lines(ctx):
               "바꾼 꼴은 `함수_s(배열, sizeof(배열), 나머지 인자 그대로)` 하나다.",
               "- 바꾼 곳은 버퍼가 모자랄 때의 동작이 달라진다(옛 함수는 넘쳐 썼고, 보안 함수는 프로그램을 끝낸다). Debug 빌드에서는 문자열 뒤의 "
               "남는 자리가 0xFE 로 채워진다. 버퍼 전체를 넘겨 쓰는 자체 함수가 있으면 설정 limits.scrt_raw_calls 에 그 이름을 적어 대상에서 뺀다. 모두 검토 대상이다.",
-              "- 이 변환만 끄려면 `--disable-rule %s` 를 준다." % _SCRT_RULE,
+              "- 이 변환을 하지 않으려면 `--compat-llm 1` 로 돌린다(규칙 하나만 끄는 --disable-rule 은 기능보류:1130 로 뺐다).",
               "- 바꾸지 않은 %d곳은 설정(_CRT_SECURE_NO_WARNINGS)으로 경고가 꺼지므로 빌드에는 지장이 없다. %s 2단계가 바꾸지 않은 사유:"
               % (n_no, "3단계이므로 이 줄들은 sLLM 대상이다(보낸 수와 결과는 처리 단계별 집계의 3단계)." if compat_level(ctx) >= 3 else "--compat-llm 3 이면 sLLM 에 보낸다.")]
         if cf.get("why"):
             L += [""] + _table(["바꾸지 않은 사유", "줄 수", "예"], [
                 (_SCRT_WHY.get(k, k), n, " / ".join((cf.get("samples") or {}).get(k, [])[:2])) for k, n in cf["why"].items()])
+    L += _scrt_cause_lines(ctx)
     n_skip = st.get_meta("skipped_hits", 0) or 0
     if n_skip:
         L += ["", "### 예외로 건너뛴 탐지", "", "- %d곳(예외 파일의 skip 항목, 소스의 `vupdate:skip` 표식)" % n_skip]
@@ -16958,6 +17000,57 @@ def _extra_report_lines(ctx):
               "같은 수정이 %d번 이상 나온 것이다. `config/rules.json` 에 규칙으로 옮기면 다음부터 sLLM 없이 처리된다." % need, ""]
         L += _table(["횟수", "변경 전", "변경 후", "규칙"],
                     [(n, "`%s`" % b.replace("|", "\\|"), "`%s`" % a.replace("|", "\\|"), rule) for n, b, a, rule in rows])
+    return L
+
+
+# (0.15.1) 보안 CRT 줄을 바꾸지 않은 원인. (사유에 든 글, 원인, 뜻, 다음 단계). 위에서부터 처음 맞는 것 하나로 센다
+_SCRT_CAUSES = (
+    ("원래 코드가 넘침 의심", "원래 코드의 넘침 의심", "쓸 내용의 최소 길이와 NUL 도 버퍼에 들어가지 않는다(예: 19자 날짜를 19바이트 필드에)", "사람이 확인"),
+    ("바이트 단위 함수", "버퍼를 바이트 단위로도 씀", "memcpy·send 등에도 쓰는 버퍼다. NUL 없는 고정 길이 자료일 수 있고 보안 함수는 Debug 에서 남은 칸을 채운다", "그대로 둔다(정책)"),
+    ("부르는 곳을 패키지에서 찾지 못했다", "함수 인자인데 부르는 곳이 없음", "밖에서 부르거나 쓰지 않는 함수라 버퍼 크기를 알 근거가 없다", "그대로 둔다(증명할 근거 없음)"),
+    ("패키지 밖에서 부를 수 있다", "밖에서 부르는 함수의 인자", "dllexport, WINAPI, CALLBACK, .def 의 함수다", "그대로 둔다(증명할 근거 없음)"),
+    ("인 함수가 패키지에", "같은 이름 함수가 여럿", "부르는 곳이 어느 함수를 부르는지 가리지 못했다", "개선 검토(프로젝트로 가리기)"),
+    ("앞의 수정", "이 실행에서 만든 이름", "병렬 배열 묶음·배열 -> 구조체가 만든 이름이라 원본에 선언이 없다", "개선 검토(만든 정의 쓰기)"),
+    ("목적지에 이미 든 글의 길이", "strcat 의 기존 길이", "버퍼에 이미 든 글의 길이를 세지 않는다", "개선 검토(앞의 쓰기 따라가기)"),
+    ("va_list", "vsprintf 의 형식", "형식과 인자가 va_list 로 들어온다", "개선 검토(부르는 곳의 형식 따라가기)"),
+    ("중간 위치", "이어 쓰기(buf + len)", "버퍼의 중간 위치에 쓴다. 남은 크기를 세지 않는다", "개선 검토"),
+    ("값의 크기에 따라 길이가 정해지지 않는다", "%f 의 길이", "%f 는 값에 따라 길이가 달라진다(double 최대 약 317자)", "개선 검토(큰 버퍼의 상한)"),
+    ("문자열 상수", "%s 에 문자열 상수", "상수의 길이를 아직 세지 않는다", "개선 검토(상수 길이 세기)"),
+    ("의 인자", "%s 인자의 길이 모름", "포인터, 함수 인자, 식 등 길이를 증명하지 못한 원본이다", "그대로 둔다(따라가도 모름)"),
+    ("원본이 문자열 리터럴이 아니라", "strcpy 원본의 길이 모름", "복사할 원본이 포인터, 함수 인자, 식이다", "그대로 둔다(따라가도 모름)"),
+    ("형식이 문자열 리터럴이 아님", "형식이 변수", "형식을 변수나 매크로로 준다", "그대로 둔다"),
+    ("너비나 정밀도를 인자", "너비·정밀도가 *", "출력 너비를 실행 중에 정한다", "그대로 둔다"),
+    ("반환값을 쓰거나", "반환값을 씀", "보안 함수는 반환 형식이 다르다(sprintf 는 같다)", "sprintf 만 개선 검토"),
+    ("들어가지 않을 수 있다", "최대 길이가 버퍼보다 큼", "쓸 내용의 최대 길이와 NUL 이 버퍼에 들어간다고 보장할 수 없다", "그대로 둔다(넘칠 수 있음)"),
+    ("가 포인터다", "목적지가 포인터", "가리키는 버퍼의 크기를 모른다", "그대로 둔다"),
+    ("함수 인자다", "목적지가 함수 인자", "부르는 곳의 버퍼 크기를 증명하지 못했다", "그대로 둔다"),
+    ("필드", "구조체 필드", "필드의 정의를 찾지 못했거나 크기를 증명하지 못했다", "그대로 둔다"),
+    ("멤버", "구조체·클래스 멤버", "크기를 증명하지 못했다", "그대로 둔다"),
+)
+
+
+def _scrt_cause_lines(ctx):
+    """(0.15.1) 보고서: 3단계 보안 CRT 줄(R-T3-CRT-SECURE-REST) 가운데 바꾸지 않은 줄의 원인 표"""
+    rows = [r for r in ctx.store.q("SELECT path, line, status, note FROM issues WHERE rule_id='R-T3-CRT-SECURE-REST' AND status NOT IN ('fixed','absorbed')")
+            if "규칙 수정 범위에 포함됨" not in (r["note"] or "")]        # 2단계 규칙이 바꾼 줄은 뺀다
+    if not rows:
+        return []
+    cnt, ex = OrderedDict(), {}
+    for r in rows:
+        note = r["note"] or ""
+        hit = next((c for c in _SCRT_CAUSES if c[0] in note), None)
+        key = hit[1] if hit else ("고칠 대상이 아님" if ("NO_CHANGE" in note or "고칠 대상" in note or r["status"] == "skipped") else "그 밖")
+        cnt[key] = cnt.get(key, 0) + 1
+        ex.setdefault(key, "%s:%d" % (r["path"], r["line"]))
+    info = {c[1]: (c[2], c[3]) for c in _SCRT_CAUSES}
+    info.setdefault("고칠 대상이 아님", ("동작이 같은 보안 함수 꼴이 없거나 설정으로 해결되는 줄", "그대로 둔다(경고는 설정으로 끈다)"))
+    info.setdefault("그 밖", ("위의 어느 원인에도 들지 않았다. unchanged_list.md 의 사유를 본다", "사람이 확인"))
+    order = [c[1] for c in _SCRT_CAUSES] + ["고칠 대상이 아님", "그 밖"]
+    L = ["", "### 보안 CRT 줄을 바꾸지 않은 원인(0.15.1)", "",
+         "- 3단계(R-T3-CRT-SECURE-REST)의 줄 %d곳을 원인별로 묶었다. 바꾸지 않은 줄은 원래 코드 그대로이고 경고는 설정(_CRT_SECURE_NO_WARNINGS)으로 끈다. "
+         "줄마다의 사유는 out/unchanged_list.md 에 있다." % len(rows), ""]
+    L += _table(["원인", "줄 수", "뜻", "다음 단계", "예"],
+                [(k, cnt[k], info.get(k, ("", ""))[0], info.get(k, ("", ""))[1], ex[k]) for k in order if k in cnt])
     return L
 
 
