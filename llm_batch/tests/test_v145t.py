@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+import vtest_shim  # noqa: F401  (0.15.0) 옛 시험은 옛 기본값으로
 
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
@@ -445,8 +446,8 @@ def held(r, text, why=""):
 
 cq, co = on["code_q"], off["code_q"]
 check("끔(기본): 필드·2차원·전역·포인터·함수 인자 목적지는 하나도 바꾸지 않음(0.14.4 와 같다)", "_s(" not in co)
-check("끔: 보류 사유에 켜면 따라가 볼 수 있다는 안내(--scrt-track member=true)가 붙음", held(off, "pRec->szTime", "--scrt-track member=true"))
-check("끔: 함수 인자 보류에 --scrt-track param=true 안내", held(off, "PutT", "") or any("--scrt-track param=true" in (x[3] or "") for x in off["rows"]))
+check("끔: 보류 사유에 켜면 따라가 볼 수 있다는 안내(--fix-level 3)가 붙음(0.15.0)", held(off, "pRec->szTime", "따라가 볼 수 있다: --fix-level 3, 위험도 중간"))
+check("끔: 함수 인자 보류에 --fix-level 3 안내", held(off, "PutT", "") or any("--fix-level 3, 위험도 높음" in (x[3] or "") for x in off["rows"]))
 check("member: REC.szTime[20] 에 19자 리터럴 -> strcpy_s(pRec->szTime, sizeof(pRec->szTime), …) 받음",
       'strcpy_s(pRec->szTime, sizeof(pRec->szTime), "2026-11-30 11:47:00");' in cq)
 check("member: PKT 는 다른 파일에서 memcpy(…, sizeof(PKT)) 로 바이트 단위로 쓰임 -> 보류, 원래 코드",
@@ -462,8 +463,8 @@ check("param: PutT 를 부르는 곳 2곳(20, 32바이트) -> 가장 작은 20 �
 check("param: PutU 를 19바이트 버퍼로 부름 -> 19자 + NUL 이 안 들어감: 원래 코드가 넘침 의심으로 보류",
       cq.count('strcpy(pOut, "2026-11-30 11:47:00");') == 1 and any("넘침 의심" in (x[3] or "") for x in on["rows"] if "PutU" in (x[4] or "") or x[0] > 0))
 check("param(원본): CopyIn 을 char a[8] 과 \"hello\" 로 부름 -> 원본 최대 7자, 16바이트 static 에 받음", "strcpy_s(g16, sizeof(g16), pszSrc);" in cq)
-check("[근거]에 따라가 확인한 종류와 위험도가 보임", "따라가 확인함(--scrt-track member, 위험도 중간)" in on["ev"] and "--scrt-track param, 위험도 높음" in on["ev"])
-check("보고서에 켠 추적과 받은 수", re.search(r"보안 함수 보류 조건을 따라가 봤다\(--scrt-track global=true,elem2d=true,member=true,pointer=true,param=true\)", on["report"]))
+check("[근거]에 따라가 확인한 종류와 위험도가 보임", "따라가 확인함(추적 member, 위험도 중간)" in on["ev"] and "추적 param, 위험도 높음" in on["ev"])
+check("보고서에 켠 추적과 받은 수", "보안 함수 보류 조건을 따라가 봤다(--fix-level 3: global, elem2d, member, pointer, param)" in on["report"])
 try:
     V.parse_scrt_track("member=maybe")
     bad_opt = False

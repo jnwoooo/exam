@@ -21,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+import vtest_shim  # noqa: F401  (0.15.0) 옛 시험은 옛 기본값으로
 os.environ["VUPDATE_PREJUDGE"] = "0"   # (0.14.6) 이 시험은 sLLM 에 보낸 보안 함수 줄을 받는 쪽 검사가 판정하는 것을 본다(미리 판정은 test_v144·v146)
 
 shutil.rmtree(work, ignore_errors=True)

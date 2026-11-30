@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+import vtest_shim  # noqa: F401  (0.15.0) 옛 시험은 옛 기본값으로
 
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
@@ -350,31 +351,31 @@ def db_ans(user):
 
 pkg = make_pkg("V146DB", (("Src/Db.cpp", SQL),))
 m = Mock(db_ans)
-r = run("db3", pkg, m, compat_llm=1, from_db="SQL Server 2008", to_db="2025", db_compat="3")
+r = run("db3", pkg, m, compat_llm=3, from_db="SQL Server 2008", to_db="2025")   # (0.15.0) --db-compat 을 없앴다. DB 규칙도 --compat-llm 을 따른다
 m.close()
 c, rows, rep_ = changed(r, "Src/Db.cpp") or "", issues_of(r), r["report"]
 sent = "\n".join(u for u in m.prompts if "[요청 원문]" not in u)
 print("DB 바뀐 줄:", [x for x in c.split("\n") if "ODBC Driver" in x or "OUTER JOIN" in x or "2628" in x])
 check("A T2: ODBC 연결 문자열의 SNAC 이름을 ODBC Driver 17 for SQL Server 로(SQL Server 2022 부터 SNAC 없음)",
       'Driver={ODBC Driver 17 for SQL Server};Server=db1' in c and "Native Client" not in c)
-check("A T3(--db-compat 3): 비 ANSI 외부 조인 줄을 지침과 함께 sLLM 에 보내 LEFT OUTER JOIN 으로 받음",
+check("A T3(--compat-llm 3): 비 ANSI 외부 조인 줄을 지침과 함께 sLLM 에 보내 LEFT OUTER JOIN 으로 받음",
       "비 ANSI 외부 조인 *= 는 LEFT OUTER JOIN" in sent and "FROM ta a LEFT OUTER JOIN tb b ON a.k = b.k" in c)
 check("A T3: 잘림 오류 8152 비교에 2628 을 더함(SQL Server 2019, 호환성 수준 150)", "(nErr == 8152 || nErr == 2628)" in c)
 check("A 수동: COMPUTE 는 수동 목록(ROLLUP 으로 다시 써야 함)", any(x[1] == "R-T3-DB-COMPUTE" and x[2] == "manual" for x in rows))
-check("A --compat-llm 1 이어도 DB 규칙은 --db-compat 3 을 따름(VS 쪽 R-T3-CRT-SECURE-REST 는 꺼짐)",
-      not any(x[1] == "R-T3-CRT-SECURE-REST" for x in rows))
-check("A 보고서: DB 규칙의 처리 단계별 집계가 따로 나옴", "### DB 규칙의 처리 단계별 집계(--db-compat 3, SQL Server 2008 -> 2025)" in rep_)
+check("A DB 규칙도 --compat-llm 을 따름(0.15.0: --db-compat 을 없앴다). 3 이면 sLLM 규칙이 켜지고 수동 짝 규칙은 꺼짐",
+      any(x[1] == "R-T3-DB-OUTERJOIN" for x in rows) and not any(x[1] == "R-T3-DB-OUTERJOIN-M" for x in rows))
+check("A 보고서: DB 규칙의 처리 단계별 집계가 따로 나옴", "### DB 규칙의 처리 단계별 집계(--compat-llm 3, SQL Server 2008 -> 2025)" in rep_)
 check("A 설정: 새 드라이버의 암호화 기본값(R-T0-DB-ENCRYPT)이 프로젝트 설정 안내에 나옴", "Encrypt" in rd(r, "project_settings.md"))
 
 m = Mock(db_ans)
-r2 = run("db2", pkg, m, compat_llm=1, from_db="2008", to_db="2025", db_compat="2")
+r2 = run("db2", pkg, m, compat_llm=2, from_db="2008", to_db="2025")
 m.close()
 rows2 = issues_of(r2)
-check("A --db-compat 2: sLLM 을 부르지 않고 외부 조인·8152 는 수동 짝 규칙으로 목록에 올림, SNAC 이름은 바꿈",
+check("A --compat-llm 2: sLLM 을 부르지 않고 외부 조인·8152 는 수동 짝 규칙으로 목록에 올림, SNAC 이름은 바꿈",
       len([u for u in m.prompts if "[요청 원문]" not in u]) == 0 and any(x[1] == "R-T3-DB-OUTERJOIN-M" and x[2] == "manual" for x in rows2)
       and any(x[1] == "R-T3-DB-TRUNC2628-M" for x in rows2) and "ODBC Driver 17" in (changed(r2, "Src/Db.cpp") or ""))
 env = {"from_vs": 2008, "to_vs": 2022, "compat": 3}
-st = lambda rid, f, t, lv=3: V.rule_state(next(x for x in V.RULES if x["id"] == rid), dict(env, db={"from": f, "to": t}, db_compat=lv))
+st = lambda rid, f, t, lv=3: V.rule_state(next(x for x in V.RULES if x["id"] == rid), dict(env, db={"from": f, "to": t}, compat=lv))
 check("A 판 구간: 2019 -> 2022 는 2012 의 변경(외부 조인)과 2019 의 변경(8152)을 이미 겪은 것으로 끔, SNAC(2022)는 켬",
       not st("R-T3-DB-OUTERJOIN", "2019", "2022")[0] and "이미 겪은" in st("R-T3-DB-TRUNC2628", "2019", "2022")[1]
       and st("R-T2-DB-ODBC-SNAC", "2019", "2022")[0])
@@ -535,14 +536,15 @@ check("B5 기존 오류(C2664)의 문구만 바뀐 것(strdup -> _strdup)은 새
       "_strdup(5)" in cf and ver and ver[0][0].startswith("통과") and "문구만 바뀜: C2664" in ver[0][1])
 
 # ---------------------------------------------------------------- 실행 옵션 JSON
-ropt = json.loads(rd(rd_, "run_options.json") or "{}")
-check("out/run_options.json: run 옵션 전체(옵션: 값), 주지 않은 것은 null", str(ropt.get("compat-llm")) == "3" and "scrt-track" in ropt and ropt.get("scrt-track") is None
-      and ropt.get("no-llm") is False and "db-compat" in ropt and len([k for k in ropt if not k.startswith("_")]) == len(V._run_actions()))
+ropt = json.load(open(os.path.join(rd_["run"], "run.json"), encoding="utf-8")).get("options") or {}   # (0.15.0) out/run_options.json 대신 run.json 의 options
+check("run.json 의 options: run 옵션 전체(옵션: 값), 주지 않은 것은 null(0.15.0)", str(ropt.get("compat-llm")) == "3" and "fix-level" in ropt and ropt.get("fix-level") is None
+      and ropt.get("no-llm") is False and "db-compat" not in ropt and "scrt-track" not in ropt and not os.path.isfile(os.path.join(rd_["run"], "out", "run_options.json"))
+      and len([k for k in ropt if not k.startswith("_")]) == len(V._run_actions()))
 
 
 def json_to_args(obj):
     """Invoke-VupdateJson.ps1 과 같은 바꾸기(시험용 사본)"""
-    flags, top, pre, run_ = ("verbose", "dry-run", "no-compile", "no-llm"), ("console-encoding", "verbose"), [], []
+    flags, top, pre, run_ = ("dry-run", "no-compile", "no-llm"), ("console-encoding",), [], []
     for k, v in obj.items():
         if k.startswith("_") or v is None:
             continue
@@ -565,7 +567,7 @@ def json_to_args(obj):
 
 
 ns = V.build_parser().parse_args(json_to_args(ropt))
-check("run_options.json 을 PS1 과 같은 꼴로 바꾸면 같은 run 옵션으로 읽힘", str(ns.compat_llm) == "3" and ns.package == ropt["package"] and ns.cmd == "run")
+check("run.json 의 options 를 PS1 과 같은 꼴로 바꾸면 같은 run 옵션으로 읽힘", str(ns.compat_llm) == "3" and ns.package == ropt["package"] and ns.cmd == "run")
 exdir = os.path.join(work, "optex")
 V.cmd_options_example(type("A", (), {"out": exdir})())
 ex = open(os.path.join(exdir, "run_options.example.jsonc"), encoding="utf-8").read()
@@ -573,7 +575,7 @@ exj = json.loads("\n".join(l for l in ex.split("\n") if not re.match(r"^\s*//", 
 mini = json.load(open(os.path.join(exdir, "run_options.min.json"), encoding="utf-8"))
 ns2 = V.build_parser().parse_args(json_to_args(mini))
 check("options-example: 모든 run 옵션을 설명 주석과 함께(주석을 빼면 JSON), 최소 예시는 실제 요청문(ask)으로 실행 옵션이 됨",
-      set(exj) == {k for k, _a in V._run_actions()} and "// --scrt-track" in ex and ns2.ask == mini["ask"] and "구조체" in " ".join(ns2.ask))
+      set(exj) == {k for k, _a in V._run_actions()} and "// --fix-level" in ex and "// --scrt-track" not in ex and ns2.ask == mini["ask"] and "구조체" in " ".join(ns2.ask))
 ps = open(os.path.join(vdir, "Invoke-VupdateJson.ps1"), "rb").read()
 check("Invoke-VupdateJson.ps1: BOM, CRLF, 주석 줄 빼기, 켬/끔·배열·null 처리", ps[:3] == b"\xef\xbb\xbf" and b"\r\n" in ps and b"\n" not in ps.replace(b"\r\n", b"")
       and "'^\\s*//'".encode() in ps and b"System.Array" in ps and b"$Flags" in ps)

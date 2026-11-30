@@ -7,7 +7,7 @@
   2. 실행: 백업은 읽지 않는다(탐지, 수정, 스냅샷, 구조 분석). 목록과 까닭이 남는다
   3. 되살림: 프로젝트 파일이 참조하는 파일, 소스가 include 하는 헤더는 이름이 백업 같아도 처리한다
   4. 백업 때문에 구조체가 두 번 정의된 것으로 보이던 문제(구조 분석이 막힘)가 없어진다
-  5. --backups keep 이면 전과 같이 전부 처리한다
+  5. (0.15.0) --backups 를 없앴다. 늘 뺀다(모르는 옵션으로 멈춘다)
 예제는 합성 코드다. 실제 패키지의 이름 붙이는 방식이 다르면 판정이 달라질 수 있다.
 """
 import os as _os
@@ -17,6 +17,7 @@ import json, os, shutil, sqlite3, subprocess, sys
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+import vtest_shim  # noqa: F401  (0.15.0) --out 을 시험 전용 환경변수로
 
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
@@ -170,37 +171,26 @@ check("목록: backup_excluded.md 에 폴더별 파일 수와 까닭, 폴더 밖
       "| Backup | 3 |" in listA and "폴더 이름이 old" in listA and "같은 폴더에 Net 이(가) 있고 이름 끝에 20231010" in listA
       and "Src/Main_bak.cpp" in listA and "Src/Main - 복사본.cpp" in listA and "같은 폴더에 Main.cpp 이(가) 있고 이름 끝에 old" in listA)
 check("보고: 로그와 보고서에 뺀 수와 끄는 방법이 나옴",
-      "백업으로 보이는 파일 10개(소스 8개" in tA and "--backups keep" in tA and "백업으로 보이는 파일 10개(소스 8개, 폴더 4곳 포함)를 처리 대상에서 뺐다" in repA
+      "백업으로 보이는 파일 10개(소스 8개" in tA and "그 파일·폴더의 이름을 바꾼다" in tA and "백업으로 보이는 파일 10개(소스 8개, 폴더 4곳 포함)를 처리 대상에서 뺐다" in repA
       and "백업제외" in repA and "backup_excluded.md" in repA)
 srcA = out_text(os.path.join(work, "A"), "changed", "Src", "Main.cpp")
 check("구조 분석: 백업의 같은 이름 구조체에 막히지 않고 바뀜", "MES_HDR msg_pBuf;" in srcA and "memcpy(pSeq, msg_pBuf.szSeq, 6);" in srcA)
 
-# ---------------------------------------------------------------- 4. --backups keep
+# ---------------------------------------------------------------- 4. (0.15.0) --backups 를 없앴다
 cB, tB = cli("run", "--package", pkg, "--out", os.path.join(work, "B"), "--backups", "keep", *BASE)
-fB = {r["path"]: r for r in rows(os.path.join(work, "B"), "SELECT path, kind, status FROM files")}
-issB = rows(os.path.join(work, "B"), "SELECT DISTINCT path FROM issues WHERE path<>''")
-check("--backups keep: 백업도 전과 같이 처리하고(탐지 포함) 목록 파일은 만들지 않음",
-      all(fB[r]["kind"] == "source" for r in BACKUP if r.endswith((".cpp", ".h"))) and "Src/Main_bak.cpp" in {i["path"] for i in issB}
-      and not out_text(os.path.join(work, "B"), "backup_excluded.md") and "--backups keep 이어서 그대로 처리합니다" in tB
-      and "그대로 처리했다(--backups keep)" in out_text(os.path.join(work, "B"), "report.md"))
-srcB = out_text(os.path.join(work, "B"), "changed", "Src", "Main.cpp")
-scanB = out_text(os.path.join(work, "B"), "struct_scan.md")
-check("--backups keep: 백업에 같은 이름의 구조체가 또 정의돼 있어도 이 파일이 include 하는 정의를 골라 바꿈(0.10.8. 그 전에는 그 구조체를 쓰지 못했다)",
-      "MES_HDR msg_pBuf;" in srcB and "memcpy(pSeq, msg_pBuf.szSeq, 6);" in srcB and "같은 이름의 정의" in scanB and "include 하는 헤더의 정의" in scanB)
+check("(0.15.0) --backups 는 없앤 옵션이라 받지 않음(모르는 옵션, 종료 코드 2)", cB == 2 and "--backups" in tB)
 
 # ---------------------------------------------------------------- 5. 이어서 실행, 입력 오류, 사용 예
 cC, tC = cli("run", "--package", pkg, "--out", os.path.join(work, "C"), *BASE)
-cC2, tC2 = cli("run", "--retry", run_dir(os.path.join(work, "C")), "--backups", "keep")
+cC2, tC2 = cli("run", "--retry", run_dir(os.path.join(work, "C")))
 fC = {r["path"]: r for r in rows(os.path.join(work, "C"), "SELECT path, status FROM files")}
 check("(0.14.0) 재처리: 고른 주제가 없으면 입력 오류(3)로 멈추고 새 폴더를 만들지 않음. 기준 실행의 백업 처리는 그대로",
       fC["Src/Main_bak.cpp"]["status"] == "백업제외" and cC2 == 3 and "고른 주제가 없습니다" in tC2
       and not [d for d in os.listdir(os.path.dirname(run_dir(os.path.join(work, "C")))) if "_r" in d])
-cD, tD = cli("run", "--package", pkg, "--out", os.path.join(work, "D"), "--backups", "maybe", *BASE)
-check("입력 오류: 모르는 값은 받지 않음", cD != 0 and "maybe" in tD)
 cE, tE = cli("examples")
 ps1 = open(os.path.join(vdir, "Invoke-VersionUpdate.ps1"), "rb").read()
-check("사용 예와 PowerShell: --backups keep 예가 있고, 스크립트에 -Backups 가 있으며 BOM 과 CRLF 가 그대로",
-      "--backups keep" in tE and b"[string]$Backups" in ps1 and b'@("--backups", $Backups)' in ps1 and ps1[:3] == b"\xef\xbb\xbf" and ps1.count(b"\r\n") == ps1.count(b"\n"))
+check("(0.15.0) 사용 예와 PowerShell 에 --backups 가 없고, 스크립트의 BOM 과 CRLF 가 그대로",
+      "--backups" not in tE and b"Backups" not in ps1 and ps1[:3] == b"\xef\xbb\xbf" and ps1.count(b"\r\n") == ps1.count(b"\n"))
 
 # ---------------------------------------------------------------- 6. 백업이 없는 패키지는 전과 같다
 pkg2 = os.path.join(work, "PKG2")

@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+import vtest_shim  # noqa: F401  (0.15.0) 옛 시험은 옛 기본값으로
 
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
@@ -441,16 +442,16 @@ m = Mock(ans2)
 b2 = run("b2", pkg2, m, ask=["LogLine 에 int nLine 인자를 추가해 주세요"], impact="limit", no_compile=True)
 tp2, lst2 = topics(b2)
 t2 = next(iter(tp2), None)
-check("2 기준(limit): 막힌 요청은 F6 '설정 때문에 막힘'과 안내(--impact propagate)", t2 and "F6" in tp2[t2] and "--impact propagate 를 주면" in lst2)
+check("2 기준(limit): 막힌 요청은 F6 '설정 때문에 막힘'과 안내(--fix-level 3, 0.15.0)", t2 and "F6" in tp2[t2] and "--fix-level 3 을 주면" in lst2)
 m.prompts.clear()
-r2 = retry("r2", b2["run"], m, retry_list=mark(b2["run"], {t2: ("예", None)}, path=os.path.join(work, "l2.md")), impact="propagate")
+r2 = retry("r2", b2["run"], m, retry_list=mark(b2["run"], {t2: ("예", None)}, path=os.path.join(work, "l2.md")), fix_level="3")
 asked2 = [u for u in m.prompts if "[요청 원문]" not in u]
 m.close()
 print("2 재처리", changed(r2, "Src/Log.h"), changed(r2, "Src/Tool.cpp"))
-check("2 재처리(--impact propagate): 선언과 정의를 바꾸고 부르는 곳도 함께 고침",
+check("2 재처리(--fix-level 3): 선언과 정의를 바꾸고 부르는 곳도 함께 고침",
       "LogLine(const char* pMsg, int nLine)" in (changed(r2, "Src/Log.h") or "") and 'LogLine("t", __LINE__)' in (changed(r2, "Src/Tool.cpp") or ""))
 check("2 재처리 물음: 지난 사유(선언을 바꿀 수 없다) 대신 설정을 바꿨다는 안내",
-      asked2 and "이번에는 --impact propagate 로 묻는다" in asked2[0] and "선언을 바꿀 수 없다" not in asked2[0])
+      asked2 and "이번에는 영향도 propagate(--fix-level 3)로 묻는다" in asked2[0] and "선언을 바꿀 수 없다" not in asked2[0])
 check("2 재처리 로그: 설정을 바꾼다고 알림(다시 묻는 곳에만)", "다시 묻는 곳에만 쓰고" in r2["log"])
 m = Mock(ans2)
 r2b = retry("r2b", b2["run"], m, retry_list=mark(b2["run"], {t2: ("예", "선언은 두고 고친다")}, path=os.path.join(work, "l2b.md")))

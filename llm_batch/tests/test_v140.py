@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+import vtest_shim  # noqa: F401  (0.15.0) 옛 시험은 옛 기본값으로
 
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
@@ -508,14 +509,14 @@ check("입력 오류: 어느 경우에도 새 폴더를 만들지 않음", runs_
 mark(base["run"], {t_f2: ("", ""), t_f5: ("확인함", "")})
 V.write_bytes(os.path.join(pkg, "Src", "A.cpp"), (SRC + "// 사람이 고침\n").replace("\n", "\r\n").encode("cp949"))
 before6 = runs_of(base["run"])
-e6 = retry_err(base["run"], compat_llm=1, ask=["다른 요청"], max_calls=7)
+e6 = retry_err(base["run"], compat_llm=1, ask=["다른 요청"], fix_level="1")
 V.write_bytes(os.path.join(pkg, "Src", "A.cpp"), SRC.replace("\n", "\r\n").encode("cp949"))
 check("원본 변경: 스냅샷을 지운 끝난 실행은 원본에서 다시 만드는데, 원본이 바뀌었으면 재처리하지 않고 바뀐 파일을 알림(새 폴더 없음)",
       e6 and "원본 패키지가 기준 실행 뒤에 바뀌어 재처리할 수 없습니다" in e6 and "Src/A.cpp" in e6 and runs_of(base["run"]) == before6)
-r6 = retry("r6", base["run"], m, compat_llm=1, ask=["다른 요청"], max_calls=7)
+r6 = retry("r6", base["run"], m, compat_llm=1, ask=["다른 요청"], fix_level="1")
 o6 = json.load(open(os.path.join(r6["run"], "run.json"), encoding="utf-8"))["opts"]
-check("옵션: --compat-llm 은 기준 값으로 되돌리고 알림, --ask 는 쓰지 않는다고 알림, --max-calls 는 바뀜",
-      o6["compat_llm"] == 3 and o6["max_calls"] == 7 and "compat_llm 를 바꿀 수 없습니다" in r6["log"] and "--ask 를 쓰지 않습니다" in r6["log"])
+check("옵션: --compat-llm 은 기준 값으로 되돌리고 알림, --ask 는 쓰지 않는다고 알림, --fix-level 은 바뀜(0.15.0)",
+      o6["compat_llm"] == 3 and o6["fix_level"] == 1 and o6["impact"] == "limit" and "compat_llm 를 바꿀 수 없습니다" in r6["log"] and "--ask 를 쓰지 않습니다" in r6["log"])
 check("원본에서 다시 만든 스냅샷으로 재처리함(실행이 끝나 새 폴더의 snapshot, work 도 지움)",
       r6["code"] in (V.EXIT_OK, V.EXIT_REVIEW) and not os.path.isdir(os.path.join(r6["run"], "snapshot")) and not os.path.isdir(os.path.join(r6["run"], "work")))
 m.close()

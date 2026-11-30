@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+import vtest_shim  # noqa: F401  (0.15.0) --out 을 시험 전용 환경변수로
 os.environ["VUPDATE_PREJUDGE"] = "0"   # (0.14.6) 이 시험은 sLLM 에 보낸 보안 함수 줄을 받는 쪽 검사가 판정하는 것을 본다(미리 판정은 test_v144·v146)
 
 shutil.rmtree(work, ignore_errors=True)
@@ -61,6 +62,7 @@ class Mock:
 
     def __init__(self, responder):
         self.calls, self.prompts, self.lock = 0, [], threading.Lock()
+        self.responder = responder
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -271,18 +273,7 @@ def retry_all(rd, *extra):
     return cli("run", "--retry", rd, *extra)
 
 
-m = Mock(fix_gets)
-code1, text = cli(*BASEC, "--package", pkg, "--llm-endpoint", m.url, "--max-calls", "1", "--out", os.path.join(work, "b1"))
-rd = run_dir(os.path.join(work, "b1"))
-src1, rep1 = out_of(os.path.join(work, "b1"), "changed", "Src", "Many.cpp"), out_of(os.path.join(work, "b1"), "report.md")
-check("호출 예산(V11): --max-calls 를 다 쓰면 남은 작업을 대기로 두고 종료 코드 4",
-      code1 == 4 and m.calls == 1 and src1.count("fgets(") == 8 and "아직 끝나지 않은 실행" in rep1 and "수동 검토 0건" in text)
-code2, text = retry_all(rd)
-src2, rep2 = out_of(os.path.join(work, "b1"), "changed", "Src", "Many.cpp"), out_of(os.path.join(work, "b1"), "report.md")
-m.close()
-print("V11 재처리", code2, m.calls, src2.count("fgets("), "아직 끝나지 않은 실행" in rep2)
-check("재처리(V11, 0.14.0): F1(보내지 못함)을 고르면 주소를 다시 주지 않아도 남은 것만 보냄(호출 합계 3회). 결과는 새 폴더",
-      code2 in (0, 1) and m.calls == 3 and src2.count("fgets(") == 20 and "아직 끝나지 않은 실행" not in rep2)
+# (0.15.0) 호출 예산(--max-calls)을 없앴다. 보내지 못한 작업(F1)의 재처리는 아래 과부하 시험에서 본다
 
 
 def busy_b10(user):
@@ -329,16 +320,22 @@ code0, text0 = cli(*BASEC, "--platform", "x64", "--package", pkgw, "--llm-endpoi
 n_parts = m.calls
 m.close()
 src0 = out_of(os.path.join(work, "w0"), "changed", "Src", "Wide.cpp")
-m = Mock(fix_swl)
-code1, text1 = cli(*BASEC, "--platform", "x64", "--package", pkgw, "--llm-endpoint", m.url, "--server-config", cfgw, "--max-calls", "1", "--out", os.path.join(work, "w1"))
+cfgw2 = os.path.join(work, "wide_busy.json")       # (0.15.0) 호출 예산 대신 서버가 바쁜 것으로 뒤 조각을 대기로 남긴다
+with open(cfgw2, "w", encoding="utf-8") as fh:
+    json.dump({"llm": {"max_total_tokens": 8000, "max_output_tokens": 800, "calibrate_first": False, "busy_retries": 1},
+               "limits": {"task_max_targets": 0, "task_max_lines": 0}}, fh)
+m = Mock(lambda user: ("busy",) if "p[39]" in user else fix_swl(user))
+code1, text1 = cli(*BASEC, "--platform", "x64", "--package", pkgw, "--llm-endpoint", m.url, "--server-config", cfgw2, "--out", os.path.join(work, "w1"))
+m.close()
 src1 = out_of(os.path.join(work, "w1"), "changed", "Src", "Wide.cpp")
-code2, text2 = retry_all(run_dir(os.path.join(work, "w1")), "--server-config", cfgw)
+m = Mock(fix_swl)
+code2, text2 = retry_all(run_dir(os.path.join(work, "w1")), "--llm-endpoint", m.url)
 src2 = out_of(os.path.join(work, "w1"), "changed", "Src", "Wide.cpp")
 m.close()
 check("분할 순차와 대기: 한 구간의 뒤 조각이 대기 중이면 앞 조각의 수정도 결과에 넣지 않음(시험 조건: 조각 2개 이상)",
       n_parts >= 2 and src0.count("SetWindowLongPtr(") == 40 and code1 == 4 and "SetWindowLongPtr(" not in src1)
-check("분할 순차와 대기: 재처리하면 끊지 않은 실행과 같은 결과가 되고 호출 합계도 같음",
-      src2 == src0 and m.calls == n_parts and code2 != 4)
+check("분할 순차와 대기: 재처리하면 끊지 않은 실행과 같은 결과가 됨",
+      src2 == src0 and code2 != 4)
 
 pkg = os.path.join(work, "ARR8")
 with open(req, "w", encoding="utf-8") as fh:
@@ -435,6 +432,11 @@ def edit_targets(user, fn):
     return "\n".join(out) or "NO_CHANGE"
 
 
+def m_resp(mock, user):
+    """모의 모델 mock 의 응답 함수를 직접 부른다(다른 모의 서버가 감쌀 때)"""
+    return mock.responder(user)
+
+
 def ask_mock(intents, edit=None, keep=(), bad_first=False):
     """요청문 시험용 모의 모델. 분석 요청에는 intents 를, 후보 확인에는 keep 에 든 이름의 번호를, 수정 요청에는 edit(줄) 의 결과를 낸다."""
     state = {"n": 0}
@@ -492,14 +494,22 @@ check("요청문(수정): 의도별로 대상을 찾아 고치고, 조건 의도
 check("요청문: 모델이 고칠 필요가 없다고 본 줄(선언)은 수동 검토로 올리지 않음(종료 코드 0)",
       code == 0 and "Catalog" not in out_of(os.path.join(work, "s2"), "manual_review.md"))
 
+# (0.15.0) 호출 예산(--max-calls) 대신 서버가 바쁜 것으로 수정 요청을 대기로 남긴다
 m = ask_mock([intent("modify", "Catalog 호출의 인자에 1을 더한다", names=["Catalog"], construct="call")],
              edit=lambda l: l.replace("Catalog(a)", "Catalog(a + 1)"))
-code1, text = cli(*BASE, "--package", pkg, "--llm-endpoint", m.url, "--max-calls", "1", "--ask", "Catalog 호출의 인자에 1을 더해 줘", "--out", os.path.join(work, "s2r"))
-n1 = m.calls
-code2, text = retry_all(run_dir(os.path.join(work, "s2r")))
+busy = {"on": True}
+m0 = Mock(lambda user: ("busy",) if busy["on"] and not is_analysis(user) and "[후보]" not in user else m_resp(m, user))
+cfg_b1 = os.path.join(work, "busy1.json")
+with open(cfg_b1, "w", encoding="utf-8") as fh:
+    json.dump({"llm": {"busy_retries": 1}}, fh)
+code1, text = cli(*BASE, "--package", pkg, "--llm-endpoint", m0.url, "--server-config", cfg_b1, "--ask", "Catalog 호출의 인자에 1을 더해 줘", "--out", os.path.join(work, "s2r"))
+busy["on"] = False
+code2, text = retry_all(run_dir(os.path.join(work, "s2r")), "--llm-endpoint", m0.url)
+m0.close()
 m.close()
-check("요청문과 호출 예산: 분석 호출도 예산에 들어가고, 재처리하면 분석 결과를 다시 묻지 않고 남은 수정 요청만 보냄",
-      code1 == 4 and n1 == 1 and code2 == 0 and m.calls == 2 and "Catalog(a + 1);" in out_of(os.path.join(work, "s2r"), "changed", "Src", "Svc.cpp"))
+n_an = sum(1 for p in m0.prompts if is_analysis(p))
+check("요청문과 대기: 수정 요청이 대기로 남으면 종료 코드 4, 재처리하면 분석 결과를 다시 묻지 않고 남은 수정 요청만 보냄",
+      code1 == 4 and code2 == 0 and n_an == 1 and "Catalog(a + 1);" in out_of(os.path.join(work, "s2r"), "changed", "Src", "Svc.cpp"))
 
 m = ask_mock([intent("modify", "if 문의 조건식을 괄호로 한 번 더 감싼다", construct="if")])
 code, text = cli(*BASE, "--package", pkg, "--llm-endpoint", m.url, "--ask", "모든 if 문의 조건식을 괄호로 한 번 더 감싸 줘", "--out", os.path.join(work, "s2c"))

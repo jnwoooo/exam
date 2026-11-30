@@ -1,0 +1,115 @@
+"""(0.15.0) 시험 보조: vupdate 의 --out 을 없앴다(결과는 도구 폴더의 out). 시험은 실행마다 다른 폴더에 결과를 두어야 하므로,
+subprocess 로 vupdate.py 의 run·preflight·llmcheck 를 부를 때 --out 값을 시험 전용 환경변수 VUPDATE_TEST_OUT 으로 옮긴다."""
+import os
+import subprocess
+
+_RUN = subprocess.run
+_CMDS = ("run", "preflight", "llmcheck")
+
+
+def _run(cmd, *a, **k):
+    if isinstance(cmd, (list, tuple)) and any(str(x).endswith("vupdate.py") for x in cmd) and "--out" in cmd \
+            and any(c in cmd for c in _CMDS) and "options-example" not in cmd:
+        cmd = list(cmd)
+        i = cmd.index("--out")
+        out = cmd[i + 1]
+        del cmd[i:i + 2]
+        env = dict(k.get("env") or os.environ)
+        env["VUPDATE_TEST_OUT"] = os.path.abspath(os.path.join(k.get("cwd") or ".", out))
+        k["env"] = env
+    return _RUN(cmd, *a, **k)
+
+
+subprocess.run = _run
+
+
+# (0.15.0) --impact, --force-fix, --scrt-track 을 --fix-level 하나로 묶었다(기본 3).
+# 그 앞에 만든 시험은 옛 기본값(영향도 report, 정의 없이 수정 안 함, 보안 함수 추적 없음)과 옛 인자(impact=, force_fix=, scrt_track=)로
+# 짜여 있다. 같은 프로세스에서 부르는 _make_ctx 를 감싸, --fix-level 을 주지 않은 시험은 옛 값으로 돌린다(run.json 에도 적어 재처리가 이어받는다).
+# 단계별 동작 자체는 test_v150 이 본다.
+try:
+    import vupdate as _V
+except ImportError:
+    _V = None
+
+
+def _legacy(ctx, args):
+    if getattr(args, "fix_level", None) is not None:
+        return
+    retry = getattr(args, "retry", None)
+    vals = {}
+    for k in ("impact", "force_fix", "scrt_track"):
+        v = getattr(args, k, None)
+        if v is not None:
+            vals[k] = v
+        elif not retry:
+            vals[k] = {"impact": "report", "force_fix": "false", "scrt_track": "none"}[k]
+    if not vals:
+        return
+    if "force_fix" in vals:
+        vals["force_fix"] = str(vals["force_fix"]).lower() == "true"
+    if "scrt_track" in vals and not isinstance(vals["scrt_track"], dict):
+        vals["scrt_track"] = _V.parse_scrt_track(vals["scrt_track"])
+    ctx.opts.update(vals)
+    p = ctx.p("run.json")
+    if os.path.isfile(p):
+        import json
+        info = json.load(open(p, encoding="utf-8"))
+        info["opts"] = ctx.opts
+        open(p, "w", encoding="utf-8").write(json.dumps(info, ensure_ascii=False, indent=2))
+
+
+if _V is not None and not getattr(_V, "_vtest_legacy", False):
+    _ORIG_MAKE = _V._make_ctx
+
+    def _make_ctx(args, need_env=True):
+        ctx = _ORIG_MAKE(args, need_env)
+        _legacy(ctx, args)
+        return ctx
+
+    _V._make_ctx = _make_ctx
+    _V._vtest_legacy = True
+
+
+# (0.15.0) 호출 예산(--max-calls)을 없앴다. 예산으로 멈춘 뒤의 재처리를 보던 옛 시험은 max_calls=N 을 넘긴다.
+# 그 실행에서는 N 번째 뒤의 sLLM 호출을 '서버가 계속 바쁨'으로 돌려 같은 상황(남은 작업이 대기, 종료 코드 4)을 만든다.
+_BUDGET = {"left": None}
+if _V is not None and not getattr(_V, "_vtest_budget", False):
+    _ORIG_CHAT = _V.llm_chat
+    _ORIG_MAKE2 = _V._make_ctx
+
+    def _chat(llm_cfg, system, user):
+        import threading
+        with _LOCK:
+            if _BUDGET["left"] is not None:
+                if _BUDGET["left"] <= 0:
+                    return False, "과부하 응답이 계속됨", 0, {"kind": "busy"}
+                _BUDGET["left"] -= 1
+        return _ORIG_CHAT(llm_cfg, system, user)
+
+    def _make_ctx2(args, need_env=True):
+        mc = getattr(args, "max_calls", None)
+        _BUDGET["left"] = int(mc) if mc and not getattr(args, "retry", None) else None
+        # (0.15.0) --retry-list 를 없앴다(목록은 늘 기준 실행의 out/retry_list.md). 옛 시험이 따로 고친 목록을 주면
+        # 기준 실행의 목록 자리에 잠시 넣어 읽게 하고 원래 목록으로 되돌린다(같은 기준으로 여러 번 시험한다)
+        rl, base = getattr(args, "retry_list", None), getattr(args, "retry", None)
+        if not (rl and base):
+            return _ORIG_MAKE2(args, need_env)
+        dst = os.path.join(os.path.abspath(base), "out", "retry_list.md")
+        keep = open(dst, "rb").read() if os.path.isfile(dst) else None
+        if os.path.abspath(rl) != os.path.abspath(dst):
+            if os.path.isfile(rl):
+                open(dst, "wb").write(open(rl, "rb").read())
+            elif os.path.isfile(dst):
+                os.remove(dst)
+        try:
+            return _ORIG_MAKE2(args, need_env)
+        finally:
+            if keep is not None:
+                open(dst, "wb").write(keep)
+
+    import threading as _th
+    _LOCK = _th.Lock()
+    _V.llm_chat = _chat
+    _V._make_ctx = _make_ctx2
+    _V._vtest_budget = True

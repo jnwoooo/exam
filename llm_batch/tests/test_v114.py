@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+import vtest_shim  # noqa: F401  (0.15.0) 옛 시험은 옛 기본값으로
 
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
@@ -326,7 +327,7 @@ rr = run("a1_report", pk, m, ask=["MakeKey 에 크기 인자 int nSize 를 더�
 m.close()
 check("A1 report(가): 묻지 않고 A 의 변경을 받으며, B 를 '묻지 않음'으로 impact.md 에 적음",
       "MakeKey(char* pOut, int nSize)" in (changed(rr, "A/Src/Key.cpp") or "") and changed(rr, "B/Src/Key.cpp") is None
-      and "묻지 않음(--impact report 는 적기만 함)" in sec(rr) and "[같은 요청의 다른 범위]" not in "".join(m.prompts))
+      and "묻지 않음(영향도 report 는 적기만 함. --fix-level 3 이면 고친다)" in sec(rr) and "[같은 요청의 다른 범위]" not in "".join(m.prompts))
 
 # ---- C1: 인자의 종류
 UH = """#pragma once

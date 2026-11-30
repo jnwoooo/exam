@@ -235,6 +235,8 @@ shutil.rmtree(work, ignore_errors=True)
 over = dict(from_vs=from_vs, no_compile=nocl, max_parallel=int(os.environ.get("MP","2")), ask=[(os.environ.get("Q1ALT") or Q[k]) if k == "Q1" else Q[k] for k in ("Q1", "Q2", "Q3", "Q4") + (() if noq5 else ("Q5",))])
 if keep:
     over["backups"] = "keep"
+if os.environ.get("SCRT"):
+    over["scrt_track"] = os.environ["SCRT"]
 if impact and impact != "-":
     over["impact"] = impact
 if cursor:                                                     # 전문 버퍼를 요청 파일로(cursor: replace), Q1 은 호환 의도만
@@ -243,6 +245,10 @@ if cursor:                                                     # 전문 버퍼�
     open(req, "w", encoding="utf-8").write(json.dumps({"features": [{"id": "REQ-BUF", "type": "buffer_fields", "cursor": "replace"},
                                                                      {"id": "REQ-REC", "type": "record_group"}]}))
     over["request"] = req
+if os.environ.get("FIXLV"):                                   # (0.15.0) 수정 단계
+    over["fix_level"] = os.environ["FIXLV"]
+if os.environ.get("CFG"):                                     # (0.15.0) 설정 파일(단계 안의 값을 따로 줄 때)
+    over["server_config"] = os.environ["CFG"]
 ctx = V._make_ctx(V._selftest_ns(work, pkg, mock.url, **over))
 code = V.run_pipeline(ctx, [s for s, _n in V.STAGES])
 st = ctx.store

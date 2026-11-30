@@ -23,7 +23,7 @@
     "chunk_ledger_chars": 1500,
     "chunk_head_lines": 25,
     "compile_timeout_sec": 180,
-    "compile_parallel": 0,
+    "fix_level": 3,
     "keep_work": false,
     "ask_max_sites": 0,
     "task_max_targets": 8,

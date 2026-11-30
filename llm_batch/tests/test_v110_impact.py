@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+import vtest_shim  # noqa: F401  (0.15.0) 옛 시험은 옛 기본값으로
 
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
@@ -81,6 +82,14 @@ class Mock:
                 except Exception as e:
                     out = "NO_CHANGE"
                     print("모의 응답 오류:", e)
+                if isinstance(out, tuple):                 # (0.15.0) ("busy",) 면 503(서버 과부하)
+                    b = json.dumps({"error": {"message": "server busy"}}).encode()
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(b)))
+                    self.end_headers()
+                    self.wfile.write(b)
+                    return
                 self._send({"choices": [{"message": {"content": out}, "finish_reason": "stop"}],
                             "usage": {"prompt_tokens": 100, "completion_tokens": 20}})
 
@@ -285,7 +294,7 @@ check("report(기본): 머리를 바꾼 수정을 받고, impact.md 에 영향�
       rr["summary"] and rr["summary"]["mode"] == "report" and "int Calc(int nVal, int nMode)" in (changed(rr, "Src/A.cpp") or "")
       and "| Src/A.cpp:5 |" in rr["impact"] and "함수 머리 | Calc |" in rr["impact"] and "2곳(파일 2개: Src/B.cpp, Src/Calc.h)" in rr["impact"]
       and "받음(보고만)" in rr["impact"])
-check("report: 보고서에 영향도 요약 줄", "### 수정의 영향도와 수정 뒤 검사" in rr["report"] and "영향도(--impact report)" in rr["report"])
+check("report: 보고서에 영향도 요약 줄", "### 수정의 영향도와 수정 뒤 검사" in rr["report"] and "영향도(report)" in rr["report"])
 
 m = Mock(imp_answer())
 rl = run("lim", pk1, m, ask=[ASK], only=["Src/A.cpp"], impact="limit")
@@ -329,7 +338,7 @@ check("propagate: 수정 대상을 --only Src/A.cpp 로 고정해도, 사이드�
       "int Calc(int nVal, int nMode)" in (changed(ro, "Src/A.cpp") or "") and "int Calc(int nVal, int nMode);" in (changed(ro, "Src/Calc.h") or "")
       and "Calc(5, 0)" in (changed(ro, "Src/B.cpp") or ""))
 check("propagate: 범위 밖인데 영향 전파로 바꾼 파일을 impact.md 와 보고서에 따로 적고, 그 파일의 다른 탐지 결과는 처리하지 않음",
-      "## 처리 범위(--only, --exclude) 밖인데 영향 전파로 바꾼 파일" in ro["impact"] and "- `Src/B.cpp`" in ro["impact"] and "- `Src/Calc.h`" in ro["impact"]
+      "## 처리 범위(--only) 밖인데 영향 전파로 바꾼 파일" in ro["impact"] and "- `Src/B.cpp`" in ro["impact"] and "- `Src/Calc.h`" in ro["impact"]
       and "처리 범위 밖인데 영향 전파로 바꾼 파일 2개" in ro["report"]
       and not any(e["origin"] == "rule" and e["path"] in ("Src/B.cpp", "Src/Calc.h") for e in ro["edits"]))
 
@@ -475,10 +484,20 @@ check("재검토가 지적한 규칙 수정은 넣은 채 수동 검토로(규�
       and rv["summary"]["post"]["rule_flag"] == 1)
 check("재검토 결과가 impact.md 와 보고서에 남음", "sLLM 재검토(--post-check true): 1파일" in rv["impact"] and "--post-check true" in rv["report"])
 
-# ---------------------------------------------------------------- 7. 호출 예산으로 멈춘 전파와 이어서 실행
-m = Mock(imp_answer())
+# ---------------------------------------------------------------- 7. 서버가 바빠 멈춘 전파와 재처리
+# (0.15.0) 호출 예산(--max-calls)을 없앴다. 세 번째 호출부터 서버가 바쁘다고 답하게 해 전파를 대기로 남긴다
+_ans, _busy = imp_answer(), {"on": True, "n": 0}
+
+
+def _busy_after3(user):
+    _busy["n"] += 1
+    return ("busy",) if _busy["on"] and _busy["n"] > 3 else _ans(user)
+
+
+m = Mock(_busy_after3)
 ctx = V._make_ctx(V._selftest_ns(os.path.join(work, "res"), pk1, m.url, from_vs="2008", no_compile=True, max_parallel=1,
-                                 ask=[ASK], only=["Src/*"], impact="propagate", max_calls=3))
+                                 ask=[ASK], only=["Src/*"], impact="propagate"))
+ctx.cfg["llm"]["busy_retries"] = 0
 try:
     code1 = V.run_pipeline(ctx, [s for s, _n in V.STAGES])
     run_dir = ctx.run_dir
@@ -491,6 +510,7 @@ n_mid = len(m.prompts)
 lst = os.path.join(run_dir, "out", "retry_list.md")              # (0.14.0) 이어서 실행 대신 재처리: 모든 주제에 '예'
 txt = open(lst, encoding="utf-8").read().replace("- 다시: \n", "- 다시: 예\n")
 open(lst, "w", encoding="utf-8").write(txt)
+_busy["on"] = False
 ns = V._selftest_ns(os.path.join(work, "res"), None, m.url, max_parallel=1, retry=run_dir)
 ctx = V._make_ctx(ns)
 try:
@@ -501,7 +521,7 @@ finally:
     V._SINK.close()
 m.close()
 a_end, b_end, h_end = changed({"run": run_dir2}, "Src/A.cpp"), changed({"run": run_dir2}, "Src/B.cpp"), changed({"run": run_dir2}, "Src/Calc.h")
-check("재처리(0.14.0): 예산으로 전파가 멈추면(종료 코드 4) 처음 수정도 이번 결과에 넣지 않고(held), 그 주제(F1)를 고른 --retry 에서 전파를 마치고 함께 넣음",
+check("재처리(0.14.0): 서버가 바빠 전파가 멈추면(종료 코드 4) 처음 수정도 이번 결과에 넣지 않고(held), 그 주제(F1)를 고른 --retry 에서 전파를 마치고 함께 넣음",
       code1 == 4 and (held >= 1 or a_mid is None) and (a_mid is None or "nMode" not in a_mid) and code2 in (0, 1)
       and a_end and "int Calc(int nVal, int nMode)" in a_end and b_end and "Calc(5, 0)" in b_end and h_end and "int Calc(int nVal, int nMode);" in h_end
       and len(m.prompts) > n_mid)

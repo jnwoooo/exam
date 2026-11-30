@@ -14,7 +14,7 @@ vupdate.py  -  C++ 버전 업데이트 대응 자동화 (단일 파일 실행본
                       한 함수의 지역 병렬 배열을 구조체의 배열로 바꾼다. 확정한 것은 규칙으로 바꾼다(0.10.3 부터 전문 버퍼의 남은 자리는 sLLM 에 맡긴다).
                       요청 파일의 buffer_fields, record_group. 24_검토_전문버퍼_병렬배열.md, 25_추가_0.10.0.md
               0.10.1: 백업으로 보이는 폴더와 파일(bak, backup, 백업, 복사본, old 폴더, _old·날짜를 붙인 사본 등)을 처리 대상에서 뺀다(기본).
-                      쓰이고 있는 것(프로젝트 파일이 참조, 소스가 include)은 빼지 않는다. --backups keep 으로 끈다. 26_추가_0.10.1.md
+                      쓰이고 있는 것(프로젝트 파일이 참조, 소스가 include)은 빼지 않는다. 끄는 옵션은 없다(0.15.0 에서 --backups 를 없앴다). 26_추가_0.10.1.md
               0.10.2: 요청문의 의미 분석 답(원문)과 해석 결과, 의도별 처리 건수(대상, 규칙 수정, sLLM 수정 요청, 미수정과 비고),
                       처리 단계(--compat-llm 1·2·3)별 건수를 run.log, 보고서, out/ask_trace.md 에 남긴다. 동작은 바꾸지 않았다. 28_추가_0.10.2.md
               0.10.3: --compat-llm 3 은 1, 2단계 뒤에 남은 사용 중단 경고 줄을 모두 sLLM 에 보낸다. 요청문의 구조 변환은 규칙이 못 정한
@@ -50,17 +50,15 @@ vupdate.py  -  C++ 버전 업데이트 대응 자동화 (단일 파일 실행본
   vupdate preflight --package D:\\src\\PKG_A      (환경 점검만)
   vupdate selftest                               (설치 확인용 자체 시험)
   vupdate llmcheck                               (실제 sLLM 서버가 기대대로 답하는지 점검)
-  vupdate run --package D:\\src\\PKG_A --from-vs 2008 --to-vs 2022 --max-calls 200   (호출 200회까지만. 남으면 종료 코드 4)
   vupdate run --retry <실행 폴더>                  (끝난 실행의 out/retry_list.md 에서 '다시: 예'로 고른 실패만 다시 처리. 새 실행 폴더에 낸다)
   vupdate run ... --ask "WriteLog 호출에 줄 번호 인자를 추가하고 g_data 배열을 구조체로 바꾼다"   (요청문. 형식 없이 글로 적는다)
   vupdate run ... --compat-llm 3                  (환경 호환성 항목의 처리 깊이. 1: 기계적 변경만(기본), 2: 1 + 선언을 읽어 판정하는
                                                    기계적 변환(지역 배열에 쓰는 보안 CRT 호출), 3: 2 + 남은 것을 sLLM 의 판단에 맡김)
   vupdate run ... --request req.json              (요청 파일. 전문 버퍼의 위치 접근을 기존 구조체의 필드로(buffer_fields),
                                                    지역 병렬 배열을 구조체의 배열로(record_group). 규칙만 쓴다. 25_추가_0.10.0.md)
-  vupdate run ... --backups keep                  (백업으로 보이는 폴더와 파일도 처리한다. 기본은 skip: 빼고 out/backup_excluded.md 에 목록을 낸다)
-  vupdate run ... --compat-llm 3 --impact limit          (다른 곳이 쓰는 선언을 바꾼 sLLM 수정은 받지 않는다. propagate 면 영향받는 곳까지 고친다)
+  vupdate run ... --compat-llm 3 --fix-level 1         (수정 단계. 3(기본) 적극 / 2 보수에 가깝게 / 1 완전 보수. 영향도, 보안 함수 추적,
+                                                   정의 없이 수정의 세 값을 함께 정한다. 0.15.0)
   vupdate run ... --no-compile --post-check true        (빌드할 수 없는 PC: 수정 범위 모두를 sLLM 이 재검토하고 걸린 것은 다시 고치게 한다)
-  vupdate run ... --compat-llm 3 --force-fix true       (모델이 요청한 정의를 못 찾아도 그 이름에 기대지 않는 수정만 하라고 다시 묻는다)
   vupdate run ... --ask "..." --ask-match 3      (요청문의 이름을 넓혀 찾는다. 1 정확히(기본) / 2 대소문자 무시 / 3 낱말 단위 / 4 글자 포함.
                                                    무엇이 잡혔는지는 out/ask_trace.md 에서 본다)
   vupdate examples                               (옵션별 사용 예 전체)
@@ -142,7 +140,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.14.6"
+VERSION = "0.15.0"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -163,7 +161,6 @@ class _Sink:
         self.lock = threading.Lock()
         self.fh = None
         self.early = []
-        self.console_debug = False
 
     def open(self, path):
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -182,7 +179,7 @@ class _Sink:
 
     def write(self, level, line):
         with self.lock:
-            if level != "DEBUG" or self.console_debug:
+            if level != "DEBUG":
                 try:
                     print(line, flush=True)
                 except Exception:
@@ -442,7 +439,7 @@ DEFAULT_SERVER = {
         "cluster_gap_lines": 30,     # 이 줄 수 안의 수정 지점은 한 작업으로 묶는다
         "chunk_enabled": True,       # 한도를 넘는 구간을 나눠 순서대로 처리(분할 순차). False 면 수동 검토로 보낸다
         "chunk_ledger_chars": 1500,  # 뒤 조각에 넘기는 "앞 조각에서 바꾼 내용"의 최대 글자 수
-        "ask_max_sites": 0,          # 사용자 요청문 하나가 sLLM 에 맡길 줄 수의 상한. 0 이면 두지 않는다(양은 --max-calls 로 조절한다)
+        "ask_max_sites": 0,          # 사용자 요청문 하나가 sLLM 에 맡길 줄 수의 상한. 0 이면 두지 않는다(0.15.0 부터 호출 예산 옵션은 없다)
         "task_max_targets": 8,       # 독립 수정: 작업 하나에 넣는 수정 지점의 최대 수. 0 이면 나누지 않는다(0.7.1 방식)
         "task_max_lines": 150,       # 독립 수정: 작업 하나의 첫 지점과 끝 지점 사이의 최대 줄 수. 0 이면 보지 않는다
         "ref_decl": True,            # 대상 줄에 쓰인 이름의 선언과 감싼 구문의 머리를 [참고]로 붙인다
@@ -453,12 +450,11 @@ DEFAULT_SERVER = {
         "word_suffixes": ["s", "er", "ger", "ing", "ging", "ed", "ged"],   # 요청문: 낱말 뒤에 붙어도 같은 낱말로 보는 꼴(log -> logs, logger, logging)
         "ask_max_candidates": 600,   # 요청문: 낱말로 고른 후보 이름의 최대 수(많이 쓰인 순서로 자른다)
         "ask_check_over": 8,         # 요청문: 낱말로 고른 후보가 이 수를 넘으면 sLLM 에 번호로 추리게 한다. 0 이면 묻지 않고 전부 대상으로 한다
-        "scrt_track": {"global": False, "elem2d": False, "member": False, "pointer": False, "param": False},   # (0.14.5) 보안 함수 보류 조건의 추적. --scrt-track
         "llm_prejudge": True,        # (0.14.6) 도구가 [근거]로 이미 판정한 보안 함수 줄(보류, 고칠 대상 아님)은 sLLM 에 보내지 않는다
         "db_odbc_driver": "ODBC Driver 17 for SQL Server",   # (0.14.6) R-T2-DB-ODBC-SNAC 가 SNAC 대신 넣는 드라이버(17 은 암호화 기본값이 SNAC 와 같다)
-        "impact_mode": "report",     # (0.11.0) 수정의 영향도: report(받고 목록만) / limit(바깥에 영향을 주는 sLLM 수정을 막음) / propagate(영향받는 곳까지 고침). --impact
+        "fix_level": 3,              # (0.15.0) 수정 단계(--fix-level 1|2|3). 영향도(impact_mode), 보안 함수 추적(scrt_track), 정의 없이 수정(force_fix)을 함께 정한다.
+                                     # 이 세 키를 설정 파일에 따로 적으면 그 값이 단계의 값보다 앞선다(명령줄의 --fix-level 이 가장 앞선다)
         "post_check": False,         # (0.11.0) 빌드로 확인할 수 없는 파일의 수정을 sLLM 이 재검토한다. --post-check
-        "force_fix": False,          # (0.11.0) 모델이 요청한 정의를 찾지 못했을 때: False 면 수동 검토로, True 면 그 이름에 기대지 않는 수정만 하라고 다시 묻는다(--force-fix)
         "ask_match_level": 1,        # 요청문: 이름을 찾는 범위. 1 정확히 같은 이름만 / 2 대소문자만 다른 이름까지 / 3 그 낱말이 든 모든 이름까지 / 4 그 글자가 든 모든 이름까지(--ask-match 가 우선)
         "ask_widen_max": 30,         # 요청문: 이름 하나를 넓혀 찾았을 때 대상으로 삼는 이름의 최대 수(많이 쓰인 순서로 자른다)
         "progress_every": 10,        # sLLM 단계: 응답을 이만큼 받을 때마다 진행 상황을 로그에 적는다
@@ -471,7 +467,6 @@ DEFAULT_SERVER = {
         "rule_candidate_min": 3,     # 보고서의 규칙 후보: sLLM 이 같은 수정을 이 횟수 이상 했을 때 알린다
         "chunk_head_lines": 25,      # 뒤 조각에 참고로 붙이는 함수 앞부분 줄 수
         "compile_timeout_sec": 180,
-        "compile_parallel": 0,       # 컴파일 검사 동시 수. 0 이면 CPU 수에 맞춘다(--compile-parallel 로도 지정)
         "keep_work": False,          # (0.14.2) 끝난 실행의 snapshot, work 를 남긴다. 기본은 지운다(문제를 직접 컴파일해 볼 때만 true)
     },
     "compile": {"mode": "changed"},  # off | changed (변경 파일만 검사)
@@ -562,8 +557,8 @@ def build_env(args):
         f["vs"] = args.from_vs
     if getattr(args, "to_vs", None):
         t["vs"] = args.to_vs
-    if getattr(args, "cpp_standard", None):
-        t["cpp_standard"] = args.cpp_standard
+    if getattr(args, "to_cpp", None):           # (0.15.0) --cpp-standard 를 --to-cpp 로 바꿨다. 값을 넣는 키는 그대로 cpp_standard
+        t["cpp_standard"] = args.to_cpp
     for key in ("platform", "conformance", "charset"):
         if getattr(args, key, None):
             t[key] = getattr(args, key)
@@ -585,10 +580,18 @@ def build_env(args):
         if std not in STD_ORDER:
             raise UserInputError("C++ 언어 표준 값이 올바르지 않습니다: %r. 사용할 수 있는 값: %s. %s"
                                  % (t.get("cpp_standard"), ", ".join(STD_ORDER), _AXIS_HELP))
-    from_std = str(getattr(args, "from_cpp_standard", None) or f.get("cpp_standard") or "").strip().lower() or None
-    if from_std and from_std not in STD_ORDER:
-        raise UserInputError("원본 쪽 C++ 언어 표준 값이 올바르지 않습니다: %r. 사용할 수 있는 값: %s"
-                             % (from_std, ", ".join(STD_ORDER)))
+    # (0.15.0) 원본의 언어 표준(--from-cpp). VS2015 부터 고를 수 있고 기본은 c++14 다. 그 앞의 VS 는 고를 수 없다(C++03 수준)
+    from_std = str(getattr(args, "from_cpp", None) or "").strip().lower() or None
+    if from_vs < 2015:
+        if from_std:
+            raise UserInputError("원본 VS %d 에는 언어 표준을 고르는 설정이 없습니다(VS2015 부터). --from-cpp 를 빼세요" % from_vs)
+    else:
+        from_std = from_std or "c++14"
+        if from_std not in STD_ORDER:
+            raise UserInputError("원본 C++ 언어 표준(--from-cpp) 값이 올바르지 않습니다: %r. 사용할 수 있는 값: %s"
+                                 % (from_std, ", ".join(STD_ORDER)))
+        if std and std_rank(from_std) > std_rank(std):
+            raise UserInputError("대상 언어 표준(--to-cpp %s)이 원본(--from-cpp %s)보다 낮습니다" % (std, from_std))
     toolset = VERSION_MAP[to_vs]["toolset"]
     if t.get("toolset"):
         ts = str(t["toolset"]).strip().lower()
@@ -607,19 +610,19 @@ def build_env(args):
         return v
 
     env = {
-        "from_vs": from_vs, "to_vs": to_vs, "from_std": from_std,
+        "from_vs": from_vs, "to_vs": to_vs,
         "from_toolset": VERSION_MAP[from_vs]["toolset"], "to_toolset": toolset,
-        "cpp_standard": std,
+        "cpp_standard": std,             # 대상 언어 표준(--to-cpp)
+        "from_std": from_std,            # (0.15.0) 원본 언어 표준(--from-cpp). VS2013 이전이면 None
         "conformance": pick(t, "conformance", ["off", "on"], "off"),
         "platform": pick(t, "platform", ["keep", "x86", "x64"], "keep"),
         "charset": pick(t, "charset", ["keep", "mbcs", "unicode"], "keep"),
-        "policy": {"deprecated_warnings": pick(pol, "deprecated_warnings", ["suppress", "fix"], "suppress")},
+        "policy": {"deprecated_warnings": pick(pol, "deprecated_warnings", ["suppress", "fix"], "fix")},   # (0.15.0) 기본 fix
         # OS 와 DB 의 원본/대상(선택). 제품 이름과 판을 글로 적는다(예: "Windows 7", "Oracle 19c"). 쓰이는 곳:
         # 모든 sLLM 요청의 [환경], 보고서, WINVER 를 올릴 값(to_os), 규칙의 발동 조건(when 의 os, db, os_changed, db_changed)
         "os": {"from": _env_text(args, "from_os"), "to": _env_text(args, "to_os")},
         "compat": compat_level_of(getattr(args, "compat_llm", None)),     # 환경 호환성 항목의 처리 깊이(1, 2, 3). 규칙의 조건(when 의 compat)에 쓴다
         "db": {"from": _env_text(args, "from_db"), "to": _env_text(args, "to_db")},
-        "db_compat": compat_level_of(getattr(args, "db_compat", None), None),   # (0.14.6) DB 규칙의 처리 깊이. 주지 않으면 --compat-llm 을 따른다
     }
     fv, tv = mssql_ver(env["db"]["from"]), mssql_ver(env["db"]["to"])
     if fv is not None and tv is not None and tv < fv:
@@ -632,10 +635,18 @@ def build_env(args):
         LOGC.warn("언어 표준 %s 은(는) 준수 모드(/permissive-)를 함께 켠다(VS2019 16.11 부터). 준수 모드를 켠 것으로 처리한다. "
                   "끄려면 프로젝트에 /permissive 를 따로 줘야 한다" % std)
     LOGC.info("환경값 확정: VS %d(%s) -> VS %d(%s), 언어 표준 %s, 준수 모드 %s, 플랫폼 %s, 문자셋 %s, "
-              "deprecated 경고 %s" % (from_vs, env["from_toolset"], to_vs, toolset, std or "(선택 없음)",
+              "deprecated 경고 %s" % (from_vs, env["from_toolset"], to_vs, toolset, std_text(env),
                                     env["conformance"], env["platform"], env["charset"],
                                     env["policy"]["deprecated_warnings"]))
     return env
+
+
+def std_text(env):
+    """(0.15.0) 언어 표준을 한 줄로. 원본 표준이 있고 대상과 다르면 '원본 -> 대상'"""
+    to, fr = env.get("cpp_standard"), env.get("from_std")
+    if not to:
+        return "(선택 없음)"
+    return "%s -> %s" % (fr, to) if fr and fr != to else to
 
 
 def env_summary_lines(env):
@@ -643,7 +654,7 @@ def env_summary_lines(env):
     lines = [
         "VS 제품: %d -> %d" % (env["from_vs"], env["to_vs"]),
         "툴셋: %s -> %s" % (env["from_toolset"], env["to_toolset"]),
-        "C++ 언어 표준: %s" % (env["cpp_standard"] or "(선택 없음)"),
+        "C++ 언어 표준: %s" % std_text(env),
         "준수 모드(/permissive-): %s" % env["conformance"],
         "플랫폼: %s" % env["platform"],
         "문자셋: %s" % env["charset"],
@@ -661,7 +672,7 @@ def _load_request_file(args):
     features: 기능 변경(배열 -> 구조체 등). 규칙으로 처리할 수 있는 부분은 규칙으로 처리한다.
     common  : 공통 요청. 문장 목록이며 sLLM 에 보내는 모든 조각의 [수정 지침] 뒤에 붙는다. 규칙 수정에는 영향이 없다."""
     if not getattr(args, "request", None):
-        return {"features": [], "common": [], "_asks_raw": []}
+        return {"features": [], "common": []}
     path = find_config(args.request, "requests")
     req = load_json(path, "요청사항")
     feats = req.get("features") or []
@@ -713,11 +724,10 @@ def _load_request_file(args):
     common = [" ".join(str(x).split()) for x in common if str(x).strip()]
     if sum(len(x) for x in common) > 1500:
         raise UserInputError("공통 요청(common)이 너무 깁니다(합계 1,500자 이내). 모든 sLLM 요청에 붙으므로 짧게 적습니다.")
+    if req.get("asks"):                       # (0.15.0) 요청문은 --ask 로만 준다
+        raise UserInputError("요청 파일의 asks 는 0.15.0 에서 없앴습니다. 요청문은 --ask 로 줍니다(JSON 옵션 파일이면 \"ask\": [\"…\"]): %s" % path)
     LOGC.info("요청사항 읽음: %s (기능 변경 %d건, 공통 요청 %d건)" % (path, len(feats), len(common)))
-    raw = []                                  # 요청 파일의 asks: 요청문 글의 목록(글 또는 {"text"})
-    for it in req.get("asks") or []:
-        raw.append(str(it.get("text", "")) if isinstance(it, dict) else str(it))
-    return {"features": feats, "common": common, "_asks_raw": raw}
+    return {"features": feats, "common": common}
 
 
 # ----------------------------------------------------------------------------
@@ -789,20 +799,13 @@ _ASK_MAX_CHARS = 4000
 
 def load_request(args):
     """요청사항 전체를 읽는다.
-      - 요청 파일(--request)의 정형 요청(features: 배열 -> 구조체), 공통 요청(common), 요청문(asks: 글의 목록)
-      - 명령줄의 요청문(--ask. 줄 때마다 요청 하나)과 요청문 파일(--ask-file. 파일 전체가 요청 하나. # 으로 시작하는 줄은 뺀다)
+      - 요청 파일(--request)의 정형 요청(features: 배열 -> 구조체), 공통 요청(common)
+      - 요청문(--ask. 줄 때마다 요청 하나). (0.15.0) 요청문 파일(--ask-file)과 요청 파일의 asks 는 없앴다
     요청문에는 정해진 형식이 없다. 적힌 글을 그대로 sLLM 의 의미 분석에 보내고(S5 의 _analyze_asks), 거기서 의도별로 나뉜다.
     돌려주는 값: {"features", "common", "common_base", "asks_raw": [{"id", "text"}], "asks": []}. 실행 정보에 저장된다."""
     req = _load_request_file(args)
-    texts = list(req.pop("_asks_raw", []))
-    path = getattr(args, "ask_file", None)
-    if path:
-        if not os.path.isfile(path):
-            raise UserInputError("요청문 파일이 없습니다: %s" % path)
-        body = "\n".join(l for l in read_log_text(path).splitlines() if not l.lstrip().startswith("#")).strip()
-        if body:
-            texts.append(body)
-    texts += [str(x) for x in (getattr(args, "ask", None) or [])]
+    asks = getattr(args, "ask", None) or []
+    texts = [str(x) for x in ([asks] if isinstance(asks, str) else asks)]      # 글 하나 또는 목록
     req["asks_raw"] = []
     for t in texts:
         t = str(t).replace("\ufeff", "").strip()
@@ -837,7 +840,7 @@ def default_caller():
 
 
 def _split_patterns(values):
-    """--only, --exclude 값(여러 번 주거나 쉼표로 이어 준 것)을 패턴 목록으로 만든다."""
+    """--only 값(여러 번 주거나 쉼표로 이어 준 것)을 패턴 목록으로 만든다."""
     out = []
     for v in values or []:
         for p in str(v).split(","):
@@ -847,7 +850,7 @@ def _split_patterns(values):
     return out
 
 
-def in_scope(rel, only, exclude):
+def in_scope(rel, only, exclude=None):
     """처리 범위에 드는 파일인가. 패턴은 패키지 기준 상대 경로에 대는 와일드카드(*, ?)이고 대소문자를 가리지 않는다.
     와일드카드 없이 폴더나 파일 이름만 줘도 된다(Src/Net, Main.cpp)."""
     r = rel.lower()
@@ -864,8 +867,9 @@ def collect_opts(args, saved=None):
     """실행 옵션 묶음(ctx.opts)을 만든다.
     재처리할 때(saved 가 None 이 아닐 때)는 기준 실행의 값에서 시작하고, 명령줄에 다시 준 값만 덮어쓴다(_make_ctx 가 RETRY_OPTS_OK 밖의 값은 되돌린다).
     처리 범위(only, exclude)와 호출자는 처음 실행의 값을 그대로 쓴다(중간에 바꾸면 앞 단계 결과와 어긋난다)."""
-    o = {"no_llm": False, "no_compile": False, "compat_llm": 1, "only": [], "exclude": [], "caller": "",
-         "max_parallel": 0, "compile_parallel": -1, "disable_rules": [], "exceptions": "", "backups": "skip", "ask_match": 0, "force_fix": None, "impact": None, "post_check": None, "scrt_track": None}
+    o = {"no_llm": False, "no_compile": False, "compat_llm": 1, "only": [], "caller": "",
+         "max_parallel": 0, "disable_rules": [], "exceptions": "", "backups": "skip", "ask_match": 0,
+         "fix_level": None, "force_fix": None, "impact": None, "post_check": None, "scrt_track": None}
     if saved is not None:
         o.update({k: saved[k] for k in o if k in saved})
     for k in ("no_llm", "no_compile"):
@@ -878,50 +882,36 @@ def collect_opts(args, saved=None):
         if int(v) < 1:
             raise UserInputError("--max-parallel 은 1 이상이어야 합니다: %s" % v)
         o["max_parallel"] = int(v)
-    v = getattr(args, "compile_parallel", None)
-    if v is not None:
-        if int(v) < 0:
-            raise UserInputError("--compile-parallel 은 0(자동) 이상이어야 합니다: %s" % v)
-        o["compile_parallel"] = int(v)
-    v = getattr(args, "max_calls", None)      # 호출 예산은 실행할 때마다 새로 준다(재처리할 때 앞의 값을 물려받지 않는다)
-    if v is not None and int(v) < 1:
-        raise UserInputError("--max-calls 는 1 이상이어야 합니다: %s" % v)
-    o["max_calls"] = int(v) if v is not None else 0
-    if saved is None:                         # 예외 파일도 처음 실행의 값을 그대로 쓴다
-        o["disable_rules"] = [x.strip() for v in (getattr(args, "disable_rule", None) or []) for x in str(v).split(",") if x.strip()]
-        for key, what in (("exceptions", "예외 파일"),):
-            p = getattr(args, key, None) or ""
-            if p and not os.path.isfile(p):
-                raise UserInputError("%s이 없습니다: %s" % (what, p))
-            o[key] = os.path.abspath(p) if p else ""
+    # (기능보류:1130) --disable-rule, --exceptions 의 설정 읽기. 다시 쓰려면 주석을 푼다(명령줄 옵션도 함께)
+    # if saved is None:                         # 예외 파일도 처음 실행의 값을 그대로 쓴다
+    #     o["disable_rules"] = [x.strip() for v in (getattr(args, "disable_rule", None) or []) for x in str(v).split(",") if x.strip()]
+    #     for key, what in (("exceptions", "예외 파일"),):
+    #         p = getattr(args, key, None) or ""
+    #         if p and not os.path.isfile(p):
+    #             raise UserInputError("%s이 없습니다: %s" % (what, p))
+    #         o[key] = os.path.abspath(p) if p else ""
     v = getattr(args, "ask_match", None)       # 요청문의 이름을 찾는 범위(1~4). 주지 않으면 설정(limits.ask_match_level)을 쓴다. 이어서 실행할 때 다시 줄 수 있다
     if v is not None:
         if str(v) not in ("1", "2", "3", "4"):
             raise UserInputError("--ask-match 는 1, 2, 3, 4 가운데 하나입니다: %s" % v)
         o["ask_match"] = int(v)
-    v = getattr(args, "force_fix", None)       # (0.11.0) 주지 않으면 설정(limits.force_fix)을 쓴다. 이어서 실행할 때 다시 줄 수 있다
+    v = getattr(args, "fix_level", None)       # (0.15.0) 수정 단계. 주면 영향도·보안 함수 추적·정의 없이 수정의 값을 함께 정한다. 주지 않으면 설정(limits)
     if v is not None:
-        o["force_fix"] = str(v).lower() == "true"
-    v = getattr(args, "impact", None)          # (0.11.0) 수정의 영향도. 주지 않으면 설정(limits.impact_mode)
-    if v is not None:
-        o["impact"] = str(v)
-    v = getattr(args, "scrt_track", None)      # (0.14.5) 보안 함수 보류 조건의 추적. 주지 않으면 설정(limits.scrt_track)
-    if v is not None:
-        o["scrt_track"] = parse_scrt_track(v)
+        if str(v) not in ("1", "2", "3"):
+            raise UserInputError("--fix-level 은 1, 2, 3 가운데 하나입니다: %s" % v)
+        o["fix_level"] = int(v)
+        o.update(fix_level_values(int(v)))
     v = getattr(args, "post_check", None)      # (0.11.0) 수정 뒤 sLLM 재검토. 주지 않으면 설정(limits.post_check)
     if v is not None:
         o["post_check"] = str(v).lower() == "true"
-    only, excl = _split_patterns(getattr(args, "only", None)), _split_patterns(getattr(args, "exclude", None))
-    bk = getattr(args, "backups", None)
+    only = _split_patterns(getattr(args, "only", None))
     if saved is not None:
-        if (only and only != o["only"]) or (excl and excl != o["exclude"]):
-            LOGC.warn("재처리에서는 처리 범위(--only, --exclude)를 바꿀 수 없습니다. 기준 실행의 값을 씁니다")
-        if bk and bk != o["backups"]:
-            LOGC.warn("재처리에서는 백업 처리(--backups)를 바꿀 수 없습니다. 기준 실행의 값(%s)을 씁니다" % o["backups"])
+        if only and only != o["only"]:
+            LOGC.warn("재처리에서는 처리 범위(--only)를 바꿀 수 없습니다. 기준 실행의 값을 씁니다")
         o["caller"] = o["caller"] or default_caller()
     else:
-        o["only"], o["exclude"] = only, excl
-        o["backups"] = bk or "skip"                # 백업으로 보이는 폴더와 파일: skip(빼기, 기본) / keep(그대로 처리)
+        o["only"] = only
+        o["backups"] = "skip"                      # (0.15.0) 백업으로 보이는 폴더와 파일은 늘 뺀다(--backups 를 없앴다)
         o["caller"] = (getattr(args, "caller", None) or "").strip() or default_caller()
     return o
 
@@ -2060,7 +2050,7 @@ RULES = [
     {"id": "R-T0-DB-ESQL-GENERATED", "tier": "T0", "category": "DB", "collapse": True, "detector": "tech",
      "title": "[DB] 선행 컴파일러가 만든 파일(Pro*C 출력)", "code": r"\bsqlcxt\s*\(|\bsqlcud0\b",
      "setting": "이 파일은 .pc 에서 만들어진다. 이 도구가 여기서 고친 내용은 다시 선행 컴파일하면 사라진다. 원본(.pc)을 고치고 다시 만든다. "
-                "이 파일은 --exclude 로 빼는 것이 좋다"},
+                "이 파일은 --only 로 처리 범위를 좁혀 빼는 것이 좋다"},
     {"id": "R-T0-DB-OCI", "tier": "T0", "category": "DB", "collapse": True, "detector": "tech",
      "title": "[DB] Oracle OCI 사용", "include": r"(?i)^(?:oci|ociap|ocidfn|oratypes)\.h$", "code": r"\bOCI(?:EnvCreate|Initialize|Logon2?|ServerAttach)\s*\(",
      "setting": "Oracle 클라이언트와 oci.lib 을 대상 판과 같은 비트(x64 면 64비트 클라이언트)로 맞춘다. 10g 이하의 클라이언트는 "
@@ -2083,7 +2073,7 @@ RULES = [
               "ODBC Driver 17(암호화 기본값이 같다) 또는 18(암호화가 기본)로 바꾼다",
      "strings": r"(?i)SQL Server Native Client \d+\.\d+|\{SQL Native Client\}"},
     # ---- (0.14.6) SQL Server 판(2008~2025)의 변경. --from-db/--to-db 에 SQL Server 판을 줄 때만 켜진다(db_since). ------------------
-    # 처리 깊이(--db-compat, 기본은 --compat-llm): 1 설정·수동 목록, 2 기계적 변환, 3 남은 것을 sLLM 에. T-SQL 은 C++ 문자열 리터럴 안을 본다.
+    # 처리 깊이(--compat-llm): 1 설정·수동 목록, 2 기계적 변환, 3 남은 것을 sLLM 에. T-SQL 은 C++ 문자열 리터럴 안을 본다.
     # 근거: MS 문서 'Discontinued Database Engine Functionality in SQL Server 2012', 'Discontinued … in SQL Server'(2014·2016),
     #       SQL Server 2019 의 잘림 오류 2628(호환성 수준 150), SQL Server 2022 의 SNAC 제거, ODBC Driver 18 의 암호화 기본값(Encrypt=Yes)
     {"id": "R-T2-DB-ODBC-SNAC", "tier": "T2", "category": "DB", "review": True, "detector": "str_replace", "when": {"db_since": 2022, "db_compat": 2},
@@ -2246,7 +2236,7 @@ def rule_state(rule, env):
             return False, "원본 VS %d 에서 이미 겪은 문제(VS %d 부터)" % (env["from_vs"], y)
     if "min_std" in w and std_rank(env["cpp_standard"]) < std_rank(w["min_std"]):
         return False, "언어 표준 %s 이상에서만 해당(지금 %s)" % (w["min_std"], env["cpp_standard"] or "선택 없음")
-    if "min_std" in w and env.get("from_std") and std_rank(env["from_std"]) >= std_rank(w["min_std"]):
+    if "min_std" in w and env.get("from_std") and std_rank(env["from_std"]) >= std_rank(w["min_std"]):     # (0.15.0) --from-cpp
         return False, "원본도 이미 언어 표준 %s 이상으로 빌드하던 코드(원본 %s)" % (w["min_std"], env["from_std"])
     if "platform" in w and env["platform"] != w["platform"]:
         return False, "플랫폼 %s 에서만 해당(지금 %s)" % (w["platform"], env["platform"])
@@ -2269,9 +2259,9 @@ def rule_state(rule, env):
                 return False, "원본 SQL Server %s 에서 이미 겪은 문제(SQL Server %s 부터)" % (_mssql_txt(f), _mssql_txt(y))
         lv = int(env.get("db_compat") or env.get("compat") or 1)
         if "db_compat" in w and lv < int(w["db_compat"]):
-            return False, "--db-compat %d 이상에서만 해당(지금 %d)" % (int(w["db_compat"]), lv)
+            return False, "--compat-llm %d 이상에서만 해당(지금 %d)" % (int(w["db_compat"]), lv)
         if "db_compat_max" in w and lv > int(w["db_compat_max"]):
-            return False, "--db-compat %d 이하에서만 해당(지금 %d. 더 깊은 단계의 규칙이 맡는다)" % (int(w["db_compat_max"]), lv)
+            return False, "--compat-llm %d 이하에서만 해당(지금 %d. 더 깊은 단계의 규칙이 맡는다)" % (int(w["db_compat_max"]), lv)
     if "unless" in w:                              # (0.14.6) 다른 규칙이 켜지면 꺼진다(같은 곳을 그 규칙이 맡는다)
         if not _RULE_INDEX:
             _RULE_INDEX.update({r["id"]: r for r in RULES})
@@ -2306,9 +2296,9 @@ def rule_when_text(rule):
     if "db_since" in w:
         parts.append("SQL Server %s부터%s" % (_mssql_txt(float(w["db_since"])), "(원본이 그 뒤여도)" if w.get("db_standing") else ""))
     if "db_compat" in w:
-        parts.append("--db-compat>=%s" % w["db_compat"])
+        parts.append("--compat-llm>=%s" % w["db_compat"])
     if "db_compat_max" in w:
-        parts.append("--db-compat<=%s" % w["db_compat_max"])
+        parts.append("--compat-llm<=%s" % w["db_compat_max"])
     for key, label in ENV_AXES:
         if key in w:
             parts.append("%s~%s" % (label, w[key]))
@@ -3210,14 +3200,14 @@ def rule_hits(rule, doc, env=None):
 KNOWN_CHANGES = [
     # (0.14.6) SQL Server(--from-db/--to-db 에 판을 줄 때). 기준 칸은 SQL Server 판이다
     ("SQL2012", "DB", "비 ANSI 외부 조인, 옛 RAISERROR, FASTFIRSTROW, sp_dboption, DATABASEPROPERTY 제거", "규칙",
-     "R-T3-DB-OUTERJOIN, R-T3-DB-RAISERROR, R-T3-DB-FASTFIRSTROW, R-T3-DB-DBOPTION, R-T3-DB-DBPROPERTY", "--db-compat 3 이면 sLLM, 그보다 낮으면 수동"),
-    ("SQL2012", "DB", "(위의 수동 짝) --db-compat 2 이하에서 수동 목록에 올린다", "규칙",
+     "R-T3-DB-OUTERJOIN, R-T3-DB-RAISERROR, R-T3-DB-FASTFIRSTROW, R-T3-DB-DBOPTION, R-T3-DB-DBPROPERTY", "--compat-llm 3 이면 sLLM, 그보다 낮으면 수동"),
+    ("SQL2012", "DB", "(위의 수동 짝) --compat-llm 2 이하에서 수동 목록에 올린다", "규칙",
      "R-T3-DB-OUTERJOIN-M, R-T3-DB-RAISERROR-M, R-T3-DB-FASTFIRSTROW-M, R-T3-DB-DBOPTION-M, R-T3-DB-DBPROPERTY-M", "수동"),
     ("SQL2012", "DB", "COMPUTE, SQL-DMO, 호환성 수준 80 제거", "규칙", "R-T3-DB-COMPUTE, R-T3-DB-SQLDMO, R-T3-DB-COMPAT80", "수동"),
     ("SQL2014", "DB", "호환성 수준 90 제거(최소 100)", "규칙", "R-T3-DB-COMPAT90", "수동"),
-    ("SQL2019", "DB", "문자열 잘림 오류 8152 -> 2628(호환성 수준 150)", "규칙", "R-T3-DB-TRUNC2628, R-T3-DB-TRUNC2628-M", "--db-compat 3 이면 sLLM, 그보다 낮으면 수동"),
+    ("SQL2019", "DB", "문자열 잘림 오류 8152 -> 2628(호환성 수준 150)", "규칙", "R-T3-DB-TRUNC2628, R-T3-DB-TRUNC2628-M", "--compat-llm 3 이면 sLLM, 그보다 낮으면 수동"),
     ("SQL2022", "DB", "SQL Server Native Client 제거, 새 드라이버의 암호화 기본값", "규칙", "R-T2-DB-ODBC-SNAC, R-T0-DB-ENCRYPT, R-T3-DB-SQLNCLI, R-T3-DB-SNAC-ODBC",
-     "ODBC 연결 문자열의 SNAC 이름은 --db-compat 2 부터 기계적으로 바꾼다"),
+     "ODBC 연결 문자열의 SNAC 이름은 --compat-llm 2 부터 기계적으로 바꾼다"),
     # (기준, 분류, 변경 항목, 처리 방식, 규칙 ID 또는 오류 코드, 비고)
     ("2005", "CRT", "보안 CRT 함수 사용 중단 경고(C4996)", "설정", "R-T0-CRT-SECURE, R-T2-CRT-SECURE-LOCAL, R-T3-CRT-SECURE-REST",
      "설정으로 경고를 끈다. --compat-llm 2 이상이면 지역 char 배열에 쓰는 호출만 규칙으로 바꾸고, 3 이면 남은 호출을 sLLM 의 판단에 맡긴다"),
@@ -3334,7 +3324,7 @@ _DB_LLM_SPECS = [   # (0.14.6) (ID 꼬리, SQL Server 판, 제목, 문자열 정
 
 
 def _db_llm_rules():
-    """(0.14.6) DB 의 sLLM 규칙과 그 수동 짝. --db-compat 3 이면 sLLM 에(지침), 그보다 낮으면 수동 목록에 올린다"""
+    """(0.14.6) DB 의 sLLM 규칙과 그 수동 짝. --compat-llm 3 이면 sLLM 에(지침), 그보다 낮으면 수동 목록에 올린다"""
     out = []
     for tail, ver, title, srx, crx, guide in _DB_LLM_SPECS:
         base = {"category": "DB", "detector": "tech", "title": "[DB] " + title}
@@ -3345,7 +3335,7 @@ def _db_llm_rules():
         out.append(dict(base, id="R-T3-DB-%s" % tail, tier="T3", llm=True, when={"db_since": ver, "db_compat": 3},
                         guidance="SQL Server %s 이후의 변경이다(대상 판은 [환경]의 DB). %s" % (_mssql_txt(float(ver)), guide)))
         out.append(dict(base, id="R-T3-DB-%s-M" % tail, tier="T3", collapse=True, when={"db_since": ver, "db_compat_max": 2},
-                        title=base["title"] + ". --db-compat 3 이면 sLLM 이 고친다"))
+                        title=base["title"] + ". --compat-llm 3 이면 sLLM 이 고친다"))
     return out
 
 
@@ -4230,7 +4220,7 @@ class Ctx:
         self._scrt_raw = None                     # 바이트 단위 함수의 정규식(내장 목록 + 설정의 scrt_raw_calls)
         self._snips = {}                          # 심볼 정의 조각의 기억
         self._sx_const = self._sx_st = self._sx_res = None   # 구조 분석: 정수 상수, 구조체 표, 함수별 분석 결과(처음 필요할 때 만든다)
-        self.llm_calls = 0                        # 이번 실행에서 실제로 보낸 sLLM 호출 수(--max-calls 예산에 쓴다)
+        self.llm_calls = 0                        # 이번 실행에서 실제로 보낸 sLLM 호출 수(보고서와 기록에 쓴다)
 
     def p(self, *parts):
         return os.path.join(self.run_dir, *parts)
@@ -4297,8 +4287,8 @@ def decide_grade(tools):
 # 되살림: 이름은 백업 같아도 쓰이고 있으면 빼지 않는다(s0_prepare).
 #       (1) 백업이 아닌 프로젝트 파일(.sln, .vcxproj, .vcproj, .dsp)이 그 파일을 참조한다
 #       (2) 백업이 아닌 소스가 그 헤더를 include 하고, 같은 이름의 헤더가 백업 밖에는 없다
-# 끄기: --backups keep.  산출: files(kind='backup', status='백업제외'), meta(backup_stat), out/backup_excluded.md
-# 한계: 이름으로만 본다. 이름에 표시가 없는 백업(예: Src2)은 못 찾는다. 그런 것은 --exclude 로 뺀다.
+# 끄기: 없음(0.15.0).  산출: files(kind='backup', status='백업제외'), meta(backup_stat), out/backup_excluded.md
+# 한계: 이름으로만 본다. 이름에 표시가 없는 백업(예: Src2)은 못 찾는다. 그런 것은 --only 로 처리 범위를 좁힌다.
 # ----------------------------------------------------------------------------
 _BK_TOKEN_RX = re.compile(r"^(?:bak\d*|bkup\d*|backup\d*|backups)$")
 _BK_KO = ("백업", "복사본", "구버전")
@@ -4381,7 +4371,7 @@ def _bk_write_report(ctx, stat):
          "- 이름만 보고 판정했다. 확실한 표시(bak, backup, 백업, 복사본, 'Copy of', 이중 확장자, old 폴더)는 그것만으로, 약한 표시(_old, _org, 날짜, (2) 등)는 "
          "그 표시를 뗀 이름이 같은 폴더에 있을 때만 백업으로 봤다.",
          "- 여기 있는 파일은 읽지 않았다(탐지, 수정, 구조 분석, 이름 색인 모두). 스냅샷에도 복사하지 않았다.",
-         "- 잘못 뺀 것이 있으면 `--backups keep` 으로 전부 처리하고, 진짜 백업은 `--exclude` 로 뺀다.", "",
+         "- 잘못 뺀 것이 있으면 그 파일·폴더의 이름에서 백업 표시를 뗀다.", "",
          "파일 %d개(소스 %d개)를 뺐다." % (stat["files"], stat["source"]), ""]
     if stat["dirs"]:
         L += ["## 폴더", ""] + _table(["폴더", "파일 수", "까닭"], [(d, n, w) for d, w, n in stat["dirs"]]) + [""]
@@ -4517,17 +4507,17 @@ def s0_prepare(ctx):
         LOG0.warn("패키지 폴더의 이름이 백업으로 보입니다(%s). 지정한 폴더이므로 그대로 처리합니다" % root_why)
     if not skip_bk:
         if stat["seen"]:
-            LOG0.info("백업으로 보이는 파일 %d개(소스 %d개)가 있습니다. --backups keep 이어서 그대로 처리합니다" % (stat["seen"], stat["seen_source"]))
+            LOG0.info("백업으로 보이는 파일 %d개(소스 %d개)가 있습니다. 그대로 처리합니다" % (stat["seen"], stat["seen_source"]))
     elif stat["files"] or stat["kept"]:
         _bk_write_report(ctx, stat)
-        LOG0.warn("백업으로 보이는 파일 %d개(소스 %d개, 폴더 %d곳 포함)를 처리 대상에서 뺐습니다. 목록과 까닭: %s (빼지 않으려면 --backups keep)"
+        LOG0.warn("백업으로 보이는 파일 %d개(소스 %d개, 폴더 %d곳 포함)를 처리 대상에서 뺐습니다. 목록과 까닭: %s (잘못 뺐으면 그 파일·폴더의 이름을 바꾼다)"
                   % (stat["files"], stat["source"], len(stat["dirs"]), ctx.p("out", "backup_excluded.md")))
         for d, w, n in stat["dirs"][:8]:
             LOG0.info("  백업 폴더: %s (%s, 파일 %d개)" % (d, w, n))
         if stat["kept"]:
             LOG0.info("이름은 백업 같지만 쓰이고 있어 처리하는 파일 %d개(예: %s)" % (len(stat["kept"]), stat["kept"][0][0]))
         if stat["source"] and not any(r[3] == "source" for r in rows):
-            LOG0.warn("소스가 모두 백업으로 판정됐습니다. 판정이 틀렸으면 --backups keep 으로 다시 실행합니다")
+            LOG0.warn("소스가 모두 백업으로 판정됐습니다. 판정이 틀렸으면 폴더·파일의 백업 표시(bak, old, 날짜 등)를 떼고 다시 실행합니다")
 
 
 # ============================================================================
@@ -4664,7 +4654,7 @@ def s1_inventory(ctx):
         st.x("DELETE FROM %s" % tbl)
     big = ctx.cfg["limits"]["big_init_chars"]
     projects, n_src, n_bad, n_ro, n_fn, n_big, n_parse_fail, n_out = {}, 0, 0, 0, 0, 0, 0, 0
-    only, exclude = ctx.opts.get("only") or [], ctx.opts.get("exclude") or []
+    only, exclude = ctx.opts.get("only") or [], []      # (0.15.0) --exclude 를 없앴다
     for r in st.q("SELECT path, kind FROM files WHERE kind IN ('source','project','text') ORDER BY path"):
         rel, kind = r["path"], r["kind"]
         data = read_bytes(ctx.snap(rel))
@@ -4697,7 +4687,7 @@ def s1_inventory(ctx):
             n_ro += 1
         if not in_scope(rel, only, exclude):
             # 처리 범위 밖: 탐지와 수정은 하지 않는다. 스냅샷과 include 조사는 그대로 한다(다른 파일이 참조하므로)
-            status, note = "범위제외", "--only/--exclude 로 정한 처리 범위 밖"
+            status, note = "범위제외", "--only 로 정한 처리 범위 밖"
             n_out += 1
         if not d.parse_ok:
             n_parse_fail += 1
@@ -9050,11 +9040,67 @@ def analyze_ask(ctx, ask):
 _ASK_MATCH = OrderedDict(((1, "정확히 같은 이름만"), (2, "대소문자만 다른 이름까지"), (3, "그 낱말이 든 모든 이름까지"), (4, "그 글자가 들어 있는 모든 이름까지")))
 
 
-def force_fix_on(ctx):
-    """--force-fix 의 값. 명령줄(또는 처음 실행의 값)이 있으면 그 값, 없으면 설정 limits.force_fix, 그것도 없으면 False"""
-    v = (ctx.opts or {}).get("force_fix")
+# (0.15.0) 수정 단계(--fix-level). 얼마나 적극적으로 자동 수정하는지를 세 값으로 함께 정한다.
+#   impact    : sLLM 수정이 다른 곳이 쓰는 선언을 바꿀 때. limit 막고 다시 묻는다 / propagate 영향받는 곳까지 고친다(못 고치면 모두 되돌린다)
+#   scrt_track: 보안 함수 변환에서 바로 보류하던 조건 가운데 따라가 볼 종류(SCRT_TRACK)
+#   force_fix : 모델이 요청한 정의를 찾지 못했을 때 그 이름에 기대지 않는 수정만 하라고 다시 묻는다(받은 것은 '근거 없이 강제 수정'으로 표시)
+FIX_LEVELS = {
+    1: {"impact": "limit", "scrt_track": {}, "force_fix": False},                                           # 완전 보수
+    2: {"impact": "limit", "scrt_track": {"global": True, "elem2d": True}, "force_fix": False},             # 보수에 가깝게(위험도 낮은 추적만)
+    3: {"impact": "propagate", "scrt_track": {"global": True, "elem2d": True, "member": True, "pointer": True, "param": True},
+        "force_fix": True},                                                                                 # 적극(기본)
+}
+FIX_LEVEL_NAMES = {1: "완전 보수", 2: "보수에 가깝게", 3: "적극(기본)"}
+
+
+def fix_level_values(n):
+    """단계 n 의 {impact, scrt_track, force_fix}. scrt_track 은 모든 종류를 담은 dict 로"""
+    lv = FIX_LEVELS[int(n)]
+    return {"impact": lv["impact"], "force_fix": lv["force_fix"],
+            "scrt_track": {k: bool(lv["scrt_track"].get(k)) for k in SCRT_TRACK}}
+
+
+def fix_level_of(ctx):
+    """수정 단계(1~3). 명령줄(또는 처음 실행의 값), 설정 limits.fix_level, 3 순서"""
+    v = (getattr(ctx, "opts", None) or {}).get("fix_level")
     if v is None:
-        v = ctx.cfg["limits"].get("force_fix", False)
+        v = (((getattr(ctx, "cfg", None) or {}).get("limits") or {}).get("fix_level")) or 3
+    try:
+        return min(3, max(1, int(v)))
+    except (TypeError, ValueError):
+        return 3
+
+
+def _fix_value(ctx, key, cfg_key):
+    """단계에 묶인 값 하나. 명령줄의 --fix-level(ctx.opts) > 설정 파일에 따로 적은 키(limits.cfg_key) > 단계의 값"""
+    v = (getattr(ctx, "opts", None) or {}).get(key)
+    if v is None:
+        v = (((getattr(ctx, "cfg", None) or {}).get("limits") or {}).get(cfg_key))
+    if v is None:
+        v = fix_level_values(fix_level_of(ctx))[key]
+    return v
+
+
+def _fix_desc(opt, v):
+    """재처리 안내에 쓰는 설정 값 하나의 글. 값이 없으면 기본값"""
+    if opt == "impact":
+        return "영향도 %s" % (v or "기본값")
+    if opt == "force_fix":
+        return "정의 없이 수정 %s" % ("기본값" if v is None else ("예" if v else "아니오"))
+    return "%s %s" % (opt, v)
+
+
+def fix_level_text(ctx):
+    """보고서와 로그에 적는 수정 단계 한 줄"""
+    n = fix_level_of(ctx)
+    tr = sorted(scrt_track(ctx), key=list(SCRT_TRACK).index)
+    return "%d %s (영향도 %s, 보안 함수 보류 조건 추적 %s, 정의 없이 수정 %s)" % (
+        n, FIX_LEVEL_NAMES.get(n, ""), impact_mode(ctx), ", ".join(tr) or "없음", "예" if force_fix_on(ctx) else "아니오")
+
+
+def force_fix_on(ctx):
+    """정의 없이 수정(--fix-level 3). 명령줄(또는 처음 실행의 값), 설정 limits.force_fix, 단계의 값 순서"""
+    v = _fix_value(ctx, "force_fix", "force_fix")
     return bool(v) and str(v).lower() not in ("false", "0", "no", "")
 
 
@@ -9274,7 +9320,7 @@ def _ask_unresolved(ctx, rid, title, text, why, path="", line=0):
 
 
 def _analyze_asks(ctx, files):
-    """요청문(--ask, --ask-file, 요청 파일의 asks)을 분석해 ctx.request 의 asks(대상을 찾을 의도), features(배열 요청),
+    """요청문(--ask)을 분석해 ctx.request 의 asks(대상을 찾을 의도), features(배열 요청),
     common(조건)에 넣는다. S5 의 처음에 부른다. 돌려주는 값: (변경 계약 요약 목록, 계획 기록 목록)"""
     st, req, lim = ctx.store, ctx.request, ctx.cfg["limits"]
     req["features"] = [f for f in req.get("features") or [] if not f.get("_auto")]
@@ -9715,8 +9761,8 @@ def _stage_extra(ctx):
     tr = scrt_track(ctx)
     if tr:                                                     # (0.14.5) 보안 함수 보류 조건의 추적
         got = ctx.store.get_meta("scrt_track_ok", {}) or {}
-        out.append("보안 함수 보류 조건을 따라가 봤다(--scrt-track %s). 따라가 받은 변환: %s" % (
-            ",".join("%s=true" % k for k in SCRT_TRACK if k in tr),
+        out.append("보안 함수 보류 조건을 따라가 봤다(--fix-level %d: %s). 따라가 받은 변환: %s" % (
+            fix_level_of(ctx), ", ".join(k for k in SCRT_TRACK if k in tr),
             ", ".join("%s(위험도 %s) %d" % (k, SCRT_TRACK[k][0], got.get(k, 0)) for k in SCRT_TRACK if k in tr)))
     cf = ctx.store.get_meta("scrt_stat", None) or {}
     if cf.get("seen"):
@@ -9773,7 +9819,7 @@ def _stage_report_lines(ctx):
     dbs = _stage_tally(ctx, db=True)                           # (0.14.6) DB 규칙(SQL Server 판)의 단계별 집계
     if dbs:
         a = ctx.env.get("db") or {}
-        L += ["", "### DB 규칙의 처리 단계별 집계(--db-compat %d, %s)" % (int(ctx.env.get("db_compat") or ctx.env.get("compat") or 1), env_axis_text(a) or "-"), ""]
+        L += ["", "### DB 규칙의 처리 단계별 집계(--compat-llm %d, %s)" % (int(ctx.env.get("db_compat") or ctx.env.get("compat") or 1), env_axis_text(a) or "-"), ""]
         L += _table(["처리 단계", "대상", "규칙 수정", "sLLM 수정 요청", "보낸 것(작업/호출)", "sLLM 수정", "설정으로 처리", "미수정"], [
             (name, t["targets"], t["rule_fixed"], t["llm_req"], "%d(%d/%d)" % (t["llm_sent"], t["tasks"], t["calls"]), t["llm_fixed"], t["absorbed"],
              t["left"]) for _k, name, t in dbs])
@@ -10806,13 +10852,13 @@ _SCRT_RAW_IN = ("memcpy", "memmove", "CopyMemory", "MoveMemory", "recv", "recvfr
 
 
 def parse_scrt_track(v):
-    """(0.14.5) --scrt-track 의 글을 {종류: bool} 로. all, none, 종류, 종류=true|false 를 쉼표로 잇는다"""
+    """(0.14.5) 추적 종류의 글을 {종류: bool} 로. all, none, 종류, 종류=true|false 를 쉼표로 잇는다(설정 파일의 limits.scrt_track 이 글일 때)"""
     out = {k: False for k in SCRT_TRACK}
     for part in [x.strip() for x in str(v).split(",") if x.strip()]:
         k, _, val = part.partition("=")
         k, val = k.strip().lower(), (val.strip().lower() or "true")
         if val not in ("true", "false", "1", "0", "yes", "no"):
-            raise UserInputError("--scrt-track 의 값은 true 또는 false 입니다: %s" % part)
+            raise UserInputError("scrt_track 의 값은 true 또는 false 입니다: %s" % part)
         on = val in ("true", "1", "yes")
         if k in ("all", "none"):
             for x in out:
@@ -10820,17 +10866,16 @@ def parse_scrt_track(v):
         elif k in out:
             out[k] = on
         else:
-            raise UserInputError("--scrt-track 의 종류는 %s, all, none 가운데 하나입니다: %s" % (", ".join(SCRT_TRACK), k))
+            raise UserInputError("scrt_track 의 종류는 %s, all, none 가운데 하나입니다: %s" % (", ".join(SCRT_TRACK), k))
     return out
 
 
 def scrt_track(ctx):
-    """(0.14.5) 켠 추적 종류의 집합. 명령줄(또는 처음 실행의 값), 설정 limits.scrt_track, 모두 꺼짐 순서"""
+    """(0.14.5) 켠 추적 종류의 집합. (0.15.0) --fix-level 이 정한다: 1 없음, 2 global·elem2d, 3 모두.
+    명령줄(또는 처음 실행의 값), 설정 limits.scrt_track, 단계의 값 순서"""
     if ctx is None:
         return frozenset()
-    v = (ctx.opts or {}).get("scrt_track")
-    if v is None:
-        v = ((ctx.cfg or {}).get("limits") or {}).get("scrt_track") or {}
+    v = _fix_value(ctx, "scrt_track", "scrt_track") or {}
     if isinstance(v, str):
         try:
             v = parse_scrt_track(v)
@@ -10841,7 +10886,10 @@ def scrt_track(ctx):
 
 def _scrt_track_hint(k):
     """보류 사유 끝에 붙이는 추적 안내"""
-    return " (따라가 볼 수 있다: --scrt-track %s=true, 위험도 %s)" % (k, SCRT_TRACK[k][0]) if k in SCRT_TRACK else ""
+    if k not in SCRT_TRACK:
+        return ""
+    lv = min(n for n in FIX_LEVELS if FIX_LEVELS[n]["scrt_track"].get(k))
+    return " (따라가 볼 수 있다: --fix-level %s, 위험도 %s)" % ("%d 이상" % lv if lv < max(FIX_LEVELS) else str(lv), SCRT_TRACK[k][0])
 
 
 def _idx_safe(x):
@@ -11419,7 +11467,7 @@ def _scrt_evidence(ctx, rel, aux, big, text1, ls1, members, vline_of, holds=None
                                                                                "member": "멤버", "field": "필드"}.get(f.get("kind"), f.get("kind") or "?"),
                                                     (", %d바이트" % f["size"]) if f.get("size") else ""))
             if f.get("cat"):
-                facts.append(("따라가 확인함(--scrt-track %s, 위험도 %s)" if not why else "따라가 봤으나 증명하지 못함(--scrt-track %s, 위험도 %s)")
+                facts.append(("따라가 확인함(추적 %s, 위험도 %s)" if not why else "따라가 봤으나 증명하지 못함(추적 %s, 위험도 %s)")
                              % (f["cat"], SCRT_TRACK[f["cat"]][0]))
             if f.get("src"):
                 facts.append("원본 " + f["src"])
@@ -11594,7 +11642,7 @@ def _blocked_header_lines(ctx):
         base = os.path.basename(h.replace("\\", "/")).lower()
         hit = names.get(base) or []
         if any(k == "backup" for _p, k, _s in hit):
-            what = "백업으로 보여 뺀 파일이다(%s). 쓰는 파일이면 --backups keep 으로 돌리거나 이름을 바꾼다" % next(p for p, k, _s in hit if k == "backup")
+            what = "백업으로 보여 뺀 파일이다(%s). 쓰는 파일이면 이름을 바꾼다(백업 표시를 뗀다)" % next(p for p, k, _s in hit if k == "backup")
         elif hit:
             what = ("패키지 안에 같은 이름이 %d곳 있다(%s%s). 컴파일한 파일의 폴더와 프로젝트의 include 폴더(/I) 가운데 어디에도 이 파일이 없다. "
                     "/I 목록은 logs/trace.log 의 C30(cl 명령), 풀지 못한 include 폴더는 project_settings.md 에 있다"
@@ -12456,9 +12504,10 @@ R2: ERROR 사유 한 줄
 
 
 def impact_mode(ctx):
-    """--impact 의 값(report, limit, propagate). 명령줄(또는 처음 실행의 값), 설정 limits.impact_mode, report 순서"""
-    v = (ctx.opts or {}).get("impact") or ctx.cfg["limits"].get("impact_mode") or "report"
-    return v if v in IMPACT_MODES else "report"
+    """영향도(report, limit, propagate). (0.15.0) --fix-level 이 정한다: 1·2 limit, 3 propagate.
+    명령줄(또는 처음 실행의 값), 설정 limits.impact_mode, 단계의 값 순서. report 는 설정 파일로만 고를 수 있다"""
+    v = _fix_value(ctx, "impact", "impact_mode")
+    return v if v in IMPACT_MODES else "limit"
 
 
 def post_check_on(ctx):
@@ -12664,8 +12713,8 @@ def _writable(ctx, rel):
 
 
 def _out_of_scope(ctx, rel):
-    """--only, --exclude 로 정한 처리 범위 밖인가"""
-    return not in_scope(rel, ctx.opts.get("only") or [], ctx.opts.get("exclude") or [])
+    """--only 로 정한 처리 범위 밖인가"""
+    return not in_scope(rel, ctx.opts.get("only") or [])
 
 
 def _export_names(ctx):
@@ -13154,7 +13203,7 @@ def _scope_report_lines(ctx):
     qs = getattr(ctx, "_scope_q", []) or []
     if impact_mode(ctx) != "propagate":
         try:
-            qs = [dict(x, result="묻지 않음(--impact %s 는 적기만 함)" % impact_mode(ctx)) for x in _scope_missing(ctx, getattr(ctx, "_all_tasks", {}) or {})]
+            qs = [dict(x, result="묻지 않음(영향도 %s 는 적기만 함. --fix-level 3 이면 고친다)" % impact_mode(ctx)) for x in _scope_missing(ctx, getattr(ctx, "_all_tasks", {}) or {})]
         except Exception as ex:
             LOG6.debug("같은 요청의 다른 범위를 찾지 못함(%s)" % ex)
             qs = []
@@ -13966,14 +14015,11 @@ def _post_review(ctx, rel, all_tasks, only_llm_refs=None):
         if not fits_limit(llm, count_tokens(llm, REVIEW_SYSTEM + prompt)):
             continue                                           # 한도를 넘는 묶음은 재검토하지 않는다(보고서에 남는다)
         jobs.append((prompt, items))
-    max_calls, found, n_call, why = int(ctx.opts.get("max_calls") or 0), {}, 0, ""
+    found, n_call, why = {}, 0, ""
     todo = []
     for prompt, items in jobs:
         key = sha256_bytes(("review\0" + llm["model"] + "\0" + REVIEW_SYSTEM + "\0" + prompt).encode("utf-8"))
         cached = st.one("SELECT response FROM llm_cache WHERE key=?", (key,))
-        if cached is None and max_calls and ctx.llm_calls >= max_calls:
-            why = "호출 예산(--max-calls %d)을 다 써서 재검토하지 못한 묶음이 있음" % max_calls
-            continue
         if cached is None:
             ctx.llm_calls += 1
             n_call += 1
@@ -14239,7 +14285,7 @@ def _impact_finish(ctx):
                     st.x("UPDATE edits SET note=? WHERE id=?", (((r["note"] or "") + "; " if r["note"] else "") + "수정 뒤 검사에서 걸려 재시도로 고침", r["id"]))
     rows = ctx._impacts or []
     mode = impact_mode(ctx)
-    L = ["# 수정의 영향도", "", "- 모드(--impact): %s" % mode,
+    L = ["# 수정의 영향도", "", "- 모드: %s (수정 단계 --fix-level %d)" % (mode, fix_level_of(ctx)),
          "- 판정: 수정 전후의 선언(함수 머리, 전역 변수, 매크로, typedef, 구조체·클래스)을 견준다. 함수 본문 안의 수정은 인터페이스를 바꾸지 않는 것으로 본다",
          "- 영향받는 곳: 같은 이름을 쓰는 곳(글자 수준). 자유 함수는 범위 안만 본다(static 은 그 파일, 그 밖은 그 파일이 드는 프로젝트. 0.11.3). "
          "범위 안에 같은 이름이 여럿이거나 소속을 모르는 것, 이름이 아닌 길로 불리는 것은 '판정 못 함'에 적는다",
@@ -14268,7 +14314,7 @@ def _impact_finish(ctx):
     out_files = sorted({r["path"] for r in st.q("SELECT DISTINCT e.path FROM edits e WHERE e.origin='llm' AND e.status IN (?,?,?,?)", _LIVE)
                         if _out_of_scope(ctx, r["path"])})
     if out_files:
-        L += ["", "## 처리 범위(--only, --exclude) 밖인데 영향 전파로 바꾼 파일", "",
+        L += ["", "## 처리 범위(--only) 밖인데 영향 전파로 바꾼 파일", "",
               "처리 범위 안의 수정이 바꾼 선언에 맞추는 줄만 고쳤다. 이 파일의 다른 탐지 결과는 처리하지 않았다.", ""]
         L += ["- `%s`" % x for x in out_files]
     if cs:
@@ -14292,7 +14338,7 @@ def _impact_finish(ctx):
     if ps["loose_list"]:
         L += ["", "### 어느 수정에도 붙이지 못한 새 컴파일 오류", ""] + ["- %s %d줄: %s" % (f or "(패키지 밖)", ln, m) for f, ln, m in ps["loose_list"][:20]]
     if ps["side_list"]:
-        L += ["", "### 고치지 않은 파일에 난 새 컴파일 오류(사이드이펙트. --impact %s 가 정함)" % mode, ""] + [
+        L += ["", "### 고치지 않은 파일에 난 새 컴파일 오류(사이드이펙트. 영향도 %s 가 정함)" % mode, ""] + [
             "- %s %d줄: %s" % (f, ln, m) for f, ln, m in ps["side_list"][:20]]
     write_text(ctx.p("out", "impact.md"), "\n".join(L) + "\n")
     st.set_meta("impact_summary", {"mode": mode, "changes": len(rows), "out_files": out_files, "blocked": sum(1 for r in rows if r["action"].startswith("기각")),
@@ -14313,7 +14359,7 @@ def _impact_report_lines(ctx):
         return []
     p = s["post"]
     L = _auto_include_lines(ctx) + ["", "### 수정의 영향도와 수정 뒤 검사", "",
-            "- 영향도(--impact %s): 인터페이스(함수 머리, 전역, 매크로, 구조체)를 바꾼 수정 %d건, 막은 것 %d건, 변경 묶음 %d개(실패 %d개). `impact.md`"
+            "- 영향도(%s): 인터페이스(함수 머리, 전역, 매크로, 구조체)를 바꾼 수정 %d건, 막은 것 %d건, 변경 묶음 %d개(실패 %d개). `impact.md`"
             % (s["mode"], s["changes"], s["blocked"], s["csets"], s["cset_failed"])]
     if s.get("out_files"):
         L.append("- **처리 범위 밖인데 영향 전파로 바꾼 파일 %d개**: %s" % (len(s["out_files"]), ", ".join(s["out_files"][:5])))
@@ -14428,7 +14474,6 @@ def _auto_inc_llm(ctx, rel, names, d, merged):
     llm = ctx.cfg["llm"]
     if not llm.get("endpoint") or ctx.opts.get("no_llm"):
         return None
-    max_calls = int(ctx.opts.get("max_calls") or 0)
     incs = [m.group(2) for m in _INC_RE.finditer(d.text)]
     diff = "".join(difflib.unified_diff(d.text.splitlines(True), merged.splitlines(True), n=1))[:6000]
     prompt = ("[파일] %s\n[지금 include]\n%s\n[새로 쓰인 이름]\n%s\n[바뀐 곳(diff)]\n%s\n이 이름들의 선언이 든 헤더를 고른다."
@@ -14436,8 +14481,6 @@ def _auto_inc_llm(ctx, rel, names, d, merged):
     key = sha256_bytes(("autoinc\0" + llm["model"] + "\0" + AUTO_INC_SYSTEM + "\0" + prompt).encode("utf-8"))
     cached = ctx.store.one("SELECT response FROM llm_cache WHERE key=?", (key,))
     if cached is None:
-        if max_calls and ctx.llm_calls >= max_calls:
-            return None
         ctx.llm_calls += 1
         ok, content, _ms, _info = llm_chat(llm, AUTO_INC_SYSTEM, prompt)
         if not ok:
@@ -14634,7 +14677,7 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
     n_off = 0
     if compat_level(ctx) < 3:                     # 1, 2단계: 환경 호환성 항목은 기계적 변경까지만 한다. 규칙의 sLLM 대상은 보내지 않는다
         n_off = st.one("SELECT COUNT(*) FROM issues WHERE source='rule' AND tier='T3' AND llm=1 AND status='open' AND rule_id NOT LIKE 'R-T3-DB-%'") or 0
-        if n_off:                                  # (0.14.6) DB 규칙은 --db-compat 이 정한다(규칙의 조건 db_compat)
+        if n_off:                                  # (0.14.6) DB 규칙은 규칙의 조건 db_compat(--compat-llm 의 값)이 정한다
             st.x("UPDATE issues SET status='manual', note=? WHERE source='rule' AND tier='T3' AND llm=1 AND status='open' AND rule_id NOT LIKE 'R-T3-DB-%'",
                  ("환경 호환성 항목을 sLLM 에 보내지 않음(--compat-llm %d. 3 을 주면 보낸다)" % compat_level(ctx),))
             LOG6.info("환경 호환성 규칙의 sLLM 대상 %d건은 보내지 않고 수동 검토로 둡니다(--compat-llm %d. 3 을 주면 보냅니다)" % (n_off, compat_level(ctx)))
@@ -14706,7 +14749,6 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
                  overhead_tokens(llm)))
     os.makedirs(ctx.p("logs", "llm"), exist_ok=True)
     pending, conn_fail, any_ok, n_replan, n_reject = tasks, 0, False, 0, 0
-    max_calls = int(ctx.opts.get("max_calls") or 0)        # 이번 실행에서 보낼 호출 수의 예산(0 이면 제한 없음)
     waiting, busy_streak, stop_why = [], 0, ""            # 대기로 남길 작업, 연속 과부하 횟수, 보내기를 멈춘 이유
     groups = {}                                   # 분할 묶음: 묶음 번호 -> 조각 작업 목록
     for t in tasks:
@@ -14767,17 +14809,7 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
                 send.append(t)
                 if t["cached"] is None:
                     jobs.append(t)
-            held = []
-            if max_calls:
-                room = max_calls - ctx.llm_calls
-                if room < len(jobs):                  # 예산이 모자란다. 넘치는 작업은 이번에 보내지 않는다
-                    held = jobs[max(0, room):]
-                    jobs = jobs[:max(0, room)]
-                    hold_ids = {t["id"] for t in held}
-                    send = [t for t in send if t["id"] not in hold_ids]
-                    for t in held:
-                        t["attempts"] -= 1            # 보내지 않았으므로 시도 횟수에서 뺀다
-                    stop_why = "호출 예산(--max-calls %d)을 다 씀" % max_calls
+            held = []                                 # (0.15.0) 호출 예산(--max-calls)을 없앴다. 대기는 서버 한도로만 생긴다
             LOG6.info("%d차 요청: 작업 %d건 (캐시 재사용 %d건, 다음 차례를 기다리는 작업 %d건)"
                       % (round_no, len(send), len(send) - len(jobs), len(pending) - len(ready)))
             ctx.llm_calls += len(jobs)
@@ -14887,7 +14919,7 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
                 else:
                     # 모델이 수정 불필요로 답했거나 끝내 고치지 못했다. 고치지 않아도 되는 대상이면 수동 검토로 올리지 않는다
                     if verdict == "변경없음" and t.get("forced"):    # (0.11.0) 정의 없이 물은 작업의 '고치지 않음'은 정의가 없어서일 수 있다. 건너뜀으로 두지 않는다
-                        note = "정의(%s)를 찾지 못한 채 물었고 sLLM 이 고치지 않음(--force-fix). 사람이 확인해야 함" % ", ".join(t["forced"])
+                        note = "정의(%s)를 찾지 못한 채 물었고 sLLM 이 고치지 않음(정의 없이 수정). 사람이 확인해야 함" % ", ".join(t["forced"])
                     if t.get("post_round"):                         # (0.11.0) 수정 뒤 검사에서 걸려 다시 물은 작업: 첫 수정은 뺐고 고친 답이 없다. 건너뜀으로 두지 않는다
                         note = ("수정 뒤 검사에서 걸려 다시 물었으나 고치지 못함(%s). 1차 수정의 문제: %s"
                                 % (note or verdict, "; ".join(t.get("post_err") or [])))[:500]
@@ -15740,15 +15772,15 @@ def _handle_response(ctx, t, ok, content, kind=""):
                 name = m.group(1).split("::")[-1].strip()
                 forced = t.setdefault("forced", [])
                 if not force_fix_on(ctx):
-                    return "수동", "요청한 정의를 찾지 못함(%s). --force-fix true 를 주면 이 이름에 기대지 않는 수정만 하라고 다시 묻는다" % m.group(1)
+                    return "수동", "요청한 정의를 찾지 못함(%s). --fix-level 3 이면 이 이름에 기대지 않는 수정만 하라고 다시 묻는다" % m.group(1)
                 if name in forced:
-                    return "수동", "요청한 정의를 찾지 못함(%s). 정의 없이 다시 물었으나 또 정의를 요청함(--force-fix)" % m.group(1)
+                    return "수동", "요청한 정의를 찾지 못함(%s). 정의 없이 다시 물었으나 또 정의를 요청함(정의 없이 수정)" % m.group(1)
                 forced.append(name)                    # (0.11.0) 정의 없이 다시 묻는다. 받은 수정은 이 이름에 기대지 않는지 본다(_forced_check)
                 t["ctx_rounds"] += 1
                 t["attempts"] -= 1
                 t["extra"] = (t["extra"] + "\n" + _FORCED_NOTE % (name, name)).strip()
-                LOG6.info("%s: 요청한 정의 %s 를 찾지 못해 정의 없이 다시 묻습니다(--force-fix true)" % (t["path"], name))
-                return "재요청", "정의 없음: %s. 정의 없이 다시 물음(--force-fix true)" % name
+                LOG6.info("%s: 요청한 정의 %s 를 찾지 못해 정의 없이 다시 묻습니다(--fix-level 3)" % (t["path"], name))
+                return "재요청", "정의 없음: %s. 정의 없이 다시 물음(--fix-level 3)" % name
             t["ctx_rounds"] += 1
             t["attempts"] -= 1                        # 정의 보강은 실패 횟수로 세지 않는다
             t["extra"] = (t["extra"] + "\n" + snippet).strip()
@@ -15882,7 +15914,7 @@ def _handle_response(ctx, t, ok, content, kind=""):
         return "수동", "보류(검사를 하지 못함): 영향도 판정에서 %s: %s" % (type(ex).__name__, str(ex)[:120])
     if imp_bad and len(imp_bad) == len(edits):
         t["feedback"] = "\n".join("- " + r for r in list(imp_bad.values())[:4])
-        return "재요청", "수정 블록 기각(영향도 --impact %s): %s" % (impact_mode(ctx), list(imp_bad.values())[0][:160])
+        return "재요청", "수정 블록 기각(영향도 %s): %s" % (impact_mode(ctx), list(imp_bad.values())[0][:160])
     if imp_bad:
         dropped += [(e, imp_bad[k]) for k, e in enumerate(edits) if k in imp_bad]
         keep_k = [k for k in range(len(edits)) if k not in imp_bad]
@@ -15892,7 +15924,7 @@ def _handle_response(ctx, t, ok, content, kind=""):
         bad = _forced_check(t, edits)
         if bad:
             t["feedback"] = "\n".join("- " + w for _k, w in bad[:4]) + "\n- 그 이름의 정의는 없다. 그 이름에 기대지 않는 수정만 하거나 NO_CHANGE 로 답한다."
-            return "재요청", "수정 블록 기각(--force-fix): " + "; ".join(list(OrderedDict.fromkeys(w for _k, w in bad))[:2])
+            return "재요청", "수정 블록 기각(정의 없이 수정): " + "; ".join(list(OrderedDict.fromkeys(w for _k, w in bad))[:2])
     try:                                          # (0.11.0) 전문 버퍼를 맡긴 작업: 줄 제한, 접근표 대조
         sx_bad, sx_memo = _sx_llm_check(ctx, t, edits)
     except Exception as ex:
@@ -16147,11 +16179,8 @@ def _compile_flags(ctx, rel):
 
 
 def compile_workers(ctx):
-    """컴파일 검사 동시 수. 설정(limits.compile_parallel)이 0 이면 CPU 수에 맞춘다(한 개는 남기고, 최대 8)."""
-    n = int(ctx.cfg["limits"].get("compile_parallel", 0) or 0)
-    if n <= 0:
-        n = min(8, (os.cpu_count() or 2) - 1)
-    return max(1, n)
+    """컴파일 검사 동시 수. (0.15.0) 하나로 고정했다(--compile-parallel 을 없앴다)"""
+    return 1
 
 
 def _compile_plan(ctx, rel):
@@ -17036,16 +17065,16 @@ def s9_report(ctx):
     lstat = st.get_meta("llm_stats", None) or {}
     o = ctx.opts
     opt_lines = ["호출자: %s" % (o.get("caller") or "-")]
-    if o.get("only") or o.get("exclude"):
-        opt_lines.append("처리 범위: only=%s, exclude=%s. 범위 밖 파일은 탐지와 수정을 하지 않았다(범위 안팎에 걸친 "
-                         "변경의 일관성은 확인하지 않는다)" % (", ".join(o.get("only") or []) or "(전체)",
-                                                    ", ".join(o.get("exclude") or []) or "(없음)"))
+    if o.get("only"):
+        opt_lines.append("처리 범위: only=%s. 범위 밖 파일은 탐지와 수정을 하지 않았다(범위 안팎에 걸친 "
+                         "변경의 일관성은 확인하지 않는다)" % ", ".join(o.get("only") or []))
+    opt_lines.append("수정 단계: %s" % fix_level_text(ctx))
     bks = st.get_meta("backup_stat", None) or {}
     if bks.get("mode") == "keep" and bks.get("seen"):
-        opt_lines.append("백업으로 보이는 파일 %d개(소스 %d개)도 그대로 처리했다(--backups keep)" % (bks["seen"], bks.get("seen_source", 0)))
+        opt_lines.append("백업으로 보이는 파일 %d개(소스 %d개)도 그대로 처리했다" % (bks["seen"], bks.get("seen_source", 0)))
     elif bks.get("files") or bks.get("kept"):
-        opt_lines.append("백업으로 보이는 파일 %d개(소스 %d개, 폴더 %d곳 포함)를 처리 대상에서 뺐다(--backups skip, 기본). 읽지 않았으므로 탐지와 수정, 구조 분석에 "
-                         "들지 않는다. 이름은 백업 같지만 쓰이고 있어 처리한 파일 %d개. 목록과 까닭: `backup_excluded.md`. 빼지 않으려면 --backups keep"
+        opt_lines.append("백업으로 보이는 파일 %d개(소스 %d개, 폴더 %d곳 포함)를 처리 대상에서 뺐다(기본). 읽지 않았으므로 탐지와 수정, 구조 분석에 "
+                         "들지 않는다. 이름은 백업 같지만 쓰이고 있어 처리한 파일 %d개. 목록과 까닭: `backup_excluded.md`. 잘못 뺐으면 그 파일·폴더의 이름을 바꾼다"
                          % (bks["files"], bks["source"], len(bks.get("dirs") or []), len(bks.get("kept") or [])))
     opt_lines.append("환경 호환성 항목의 처리 깊이(--compat-llm): %d단계. %s" % (compat_level(ctx), {
         1: "기계적 변경만 했다(기본). 규칙의 수정과 설정 처리까지다",
@@ -17135,7 +17164,7 @@ def s9_report(ctx):
               "sLLM 수정의 변경 범위: 함수 안 %d건, 파일 안(static) %d건, 파일 밖에 영향(헤더·전역·외부 함수 머리) %d건. "
               "범위③은 다른 파일의 빌드에 영향을 줄 수 있으므로 먼저 본다." % (g1, g2, g3)]
         if gf:
-            R += ["", "**근거 없이 강제 수정한 것 %d건(--force-fix true).** 모델이 요청한 정의를 찾지 못한 채 고친 것이다. "
+            R += ["", "**근거 없이 강제 수정한 것 %d건(--fix-level 3).** 모델이 요청한 정의를 찾지 못한 채 고친 것이다. "
                   "'확인할 점'에 적힌 이름의 타입과 크기를 확인한다." % gf]
         R += [""] + _table(
                   ["파일", "출처", "근거", "변경 전", "변경 후", "확인할 점"], [
@@ -17168,14 +17197,14 @@ def s9_report(ctx):
 #         있어, 곳(site)마다가 아니라 주제마다 고른다. 코멘트는 그 주제의 실패한 곳의 물음에만 붙는다.
 # ============================================================================
 RETRY_KEEP_STAGES = ("S0", "S1", "S2", "S3", "S4")       # 재처리에서 기준 실행의 결과를 그대로 쓰는 단계
-RETRY_OPTS_OK = ("max_calls", "max_parallel", "compile_parallel", "vs_path", "sdk_path",
-                 "impact", "force_fix")                       # (0.14.2) 설정 때문에 막힌 곳(F6)을 다른 설정으로 다시 묻는다. 기준 결과에는 쓰지 않는다   # 재처리에서 바꿀 수 있는 옵션
-RETRY_IGNORED_ARGS = (("package", "--package"), ("request", "--request"), ("ask", "--ask"), ("ask_file", "--ask-file"),
-                      ("profile", "--profile"), ("only", "--only"), ("exclude", "--exclude"), ("exceptions", "--exceptions"),
-                      ("disable_rule", "--disable-rule"), ("out", "--out"), ("dry_run", "--dry-run"))
+RETRY_OPTS_OK = ("max_parallel", "vs_path", "sdk_path", "post_check", "ask_match",
+                 "fix_level", "impact", "scrt_track", "force_fix")                       # (0.14.2) 설정 때문에 막힌 곳(F6)을 다른 설정으로 다시 묻는다. 기준 결과에는 쓰지 않는다   # 재처리에서 바꿀 수 있는 옵션
+RETRY_IGNORED_ARGS = (("package", "--package"), ("request", "--request"), ("ask", "--ask"),
+                      ("profile", "--profile"), ("only", "--only"), ("exceptions", "--exceptions"),
+                      ("disable_rule", "--disable-rule"), ("dry_run", "--dry-run"))
 RETRY_CATS = OrderedDict([("F1", "보내지 못함"), ("F2", "sLLM 수정 실패"), ("F3", "검사에서 빠짐"), ("F4", "묶여서 빠짐"),
                           ("F5", "요청을 이해하지 못함"), ("F6", "설정 때문에 막힘")])
-RETRY_F6_MARK = (("영향도 --impact limit", "impact"), ("--force-fix true 를 주면", "force_fix"))   # (0.14.2) 설정 때문에 막힌 사유와 그 설정
+RETRY_F6_MARK = (("영향도 limit", "impact"), ("--fix-level 3 이면 이 이름에", "force_fix"))   # (0.14.2) 설정 때문에 막힌 사유와 그 설정
 RETRY_EXCLUDE = ("보류(", "컴파일 오류 없이",                       # 가상 함수·콜백의 머리 변경(C-31·32): 사람이 판단한다
                  "보내지 않음(--compat-llm", "--no-llm", "sLLM 주소 미설정", "지원하지 않는 요청 유형", "사람이 확인함")
 RETRY_F4_MARK = ("함께 뺌", "함께 뺀", "변경 묶음", "같은 요청의 다른", "분할 순차", "같은 구간", "영향 전파")   # 다른 곳의 실패로 함께 빠짐
@@ -17378,9 +17407,8 @@ def _retry_list_text(ctx, topics):
             L += ["- 재처리 불가: 이 요청은 구조 분석(전문 버퍼·병렬 배열)이 필요해 재처리로 할 수 없다. 요청문을 고쳐 새로 실행한다", ""]
             continue
         if "F6" in t["cats"]:                                  # (0.14.2) 50: 설정 때문에 막힘
-            opts = [o for mk, o in RETRY_F6_MARK if any(mk in (x["note"] or "") for x in t["sites"])]
-            how = " / ".join("--impact propagate" if o == "impact" else "--force-fix true" for o in OrderedDict.fromkeys(opts))
-            L.append("- 안내: 설정 때문에 막혔다. '- 다시: 예' 로 두고 재처리할 때 %s 를 주면 이 주제의 곳만 그 설정으로 다시 묻는다"
+            how = "--fix-level 3"                                 # (0.15.0) 막은 설정(영향도 limit, 정의 없이 수정 안 함)은 모두 단계 3 이 푼다
+            L.append("- 안내: 설정 때문에 막혔다. '- 다시: 예' 로 두고 재처리할 때 %s 을 주면 이 주제의 곳만 그 설정으로 다시 묻는다"
                      "(기준 실행의 결과는 그대로). 설정을 그대로 두고 코멘트로 다른 방법을 적어도 된다" % how)
         L += ["- 다시: "] + ([] if "F5" in t["cats"] else ["- diff 함께: %s" % ("예" if t.get("diff") else "아니오")]) \
             + ["- 코멘트: %s" % (t.get("comment") or ""), ""]
@@ -17635,8 +17663,8 @@ def _retry_prepare(ctx, ri):
             why = _retry_site_why(x)
             for mk, opt in RETRY_F6_MARK:                      # (0.14.2) 막은 설정을 이번에 바꿨으면 지난 사유(선언을 바꾸지 말 것 등)는 붙이지 않는다
                 if mk in (x.get("note") or "") and ctx.opts.get(opt) not in (None, bopts.get(opt)):
-                    why = "지난번에는 설정(--%s %s) 때문에 이 수정을 받지 않았다. 이번에는 --%s %s 로 묻는다" % (
-                        opt.replace("_", "-"), bopts.get(opt) or "기본값", opt.replace("_", "-"), ctx.opts.get(opt))
+                    why = "지난번에는 설정(%s) 때문에 이 수정을 받지 않았다. 이번에는 %s(--fix-level %d)로 묻는다" % (
+                        _fix_desc(opt, bopts.get(opt)), _fix_desc(opt, ctx.opts.get(opt)), fix_level_of(ctx))
             h = {"comment": t["comment"] or "", "why": why, "diff": bool(t.get("diff")), "topic": t["id"]}
             LOGR.trace("C41", "주제=%s 곳=%s 코멘트=%s diff함께=%s 사유=%s" % (t["id"], x["key"], _tv(h["comment"], 200), h["diff"], _tv(why, 300)))
             if h["comment"] or h["why"] or h["diff"]:
@@ -18388,7 +18416,7 @@ def cmd_llmcheck(args):
                              % ENV_LLM_ENDPOINT)
     llm["endpoint"] = ep
     stamp = time.strftime("%Y%m%d_%H%M%S")
-    out_dir = os.path.join(os.path.abspath(getattr(args, "out", None) or os.path.join(os.getcwd(), "runs")), "_llmcheck", stamp)
+    out_dir = os.path.join(out_root(args), "_llmcheck", stamp)
     _SINK.open(os.path.join(out_dir, "llmcheck.log"))
     llm["_caller"] = (getattr(args, "caller", None) or "").strip() or default_caller()
     llm["_run_id"] = "llmcheck/" + stamp
@@ -18425,6 +18453,14 @@ def cmd_llmcheck(args):
 LOGA = Log("M11.명령줄")
 
 
+ENV_TEST_OUT = "VUPDATE_TEST_OUT"            # 시험 전용: 결과 폴더의 바탕을 바꾼다(문서에 싣지 않는다. 실제 사용은 늘 도구 폴더의 out)
+
+
+def out_root(args):
+    """(0.15.0) 실행 폴더를 만들 바탕: 도구(vupdate.py, exe)가 있는 폴더의 out. args.out 은 자체 시험만 쓴다"""
+    return os.path.abspath(getattr(args, "out", None) or os.environ.get(ENV_TEST_OUT, "").strip() or os.path.join(app_dir(), "out"))
+
+
 def _make_ctx(args, need_env=True):
     """run/preflight 공통: 실행 폴더를 만들고 ctx 를 채운다.
     값의 우선순위: 명령줄 > 환경변수 > (재처리할 때) 기준 실행의 값 > 서버 설정 파일 > 내장 기본값.
@@ -18436,7 +18472,7 @@ def _make_ctx(args, need_env=True):
     saved_opts, rinfo = None, None
     ctx.retry = None
     if retry:                                     # (0.14.0) 재처리: 기준 실행을 확인하고 목록을 읽는다(새 폴더를 만들기 전에)
-        rinfo = _retry_open_base(os.path.abspath(retry), getattr(args, "retry_list", None))
+        rinfo = _retry_open_base(os.path.abspath(retry), None)     # (0.15.0) 목록은 늘 기준 실행의 out/retry_list.md
         info = rinfo["info"]
         ctx.retry = rinfo
         ctx.package, ctx.env, ctx.request = info["package"], info["env"], info["request"]
@@ -18456,7 +18492,7 @@ def _make_ctx(args, need_env=True):
         else:
             ctx.env = {"from_vs": 2008, "to_vs": 2022, "from_toolset": "v90", "to_toolset": "v143",
                        "cpp_standard": "c++14", "conformance": "off", "platform": "keep", "charset": "keep",
-                       "policy": {"deprecated_warnings": "suppress"}}
+                       "policy": {"deprecated_warnings": "fix"}}
         ctx.dry_run = bool(getattr(args, "dry_run", False))
     ctx.opts = collect_opts(args, saved_opts)
     if saved_opts is not None:                    # (0.14.0) 재처리: 바꿀 수 없는 옵션은 기준 실행의 값으로 되돌린다
@@ -18464,15 +18500,15 @@ def _make_ctx(args, need_env=True):
             if k in ctx.opts and k not in RETRY_OPTS_OK and ctx.opts[k] != v:
                 LOGA.warn("재처리에서는 %s 를 바꿀 수 없습니다. 기준 실행의 값(%s)을 씁니다" % (k, v))
                 ctx.opts[k] = v
-            elif k in ("impact", "force_fix") and ctx.opts.get(k) is not None and ctx.opts.get(k) != v:
-                LOGA.info("재처리: --%s 를 %s 로 바꿉니다(기준 실행 %s). 다시 묻는 곳에만 쓰고, 기준 실행의 결과는 그대로 둡니다"
-                          % (k.replace("_", "-"), ctx.opts.get(k), v))
+            elif k == "fix_level" and ctx.opts.get(k) is not None and ctx.opts.get(k) != v:
+                LOGA.info("재처리: --fix-level 을 %s 로 바꿉니다(기준 실행 %s). 다시 묻는 곳에만 쓰고, 기준 실행의 결과는 그대로 둡니다"
+                          % (ctx.opts.get(k), v if v is not None else "설정값"))
     ctx.env["compat"] = ctx.opts["compat_llm"]
     ctx.pkg_name = os.path.basename(ctx.package.rstrip("\\/")) or "package"
     if rinfo:
         ctx.run_dir = _retry_new_dir(rinfo["base"])            # 기준 폴더 옆에 _r1, _r2 …
     else:
-        base = os.path.abspath(getattr(args, "out", None) or os.path.join(os.getcwd(), "runs"))
+        base = out_root(args)                                    # (0.15.0) 도구(vupdate.py, exe)가 있는 폴더의 out
         ctx.run_dir = _new_run_dir(os.path.join(base, ctx.pkg_name), time.strftime("%Y%m%d_%H%M%S"))
     os.makedirs(ctx.run_dir, exist_ok=True)
     if rinfo:
@@ -18481,10 +18517,11 @@ def _make_ctx(args, need_env=True):
     _CASES.open(ctx.p("logs", "review_cases.log"))           # (0.13.0) 실제 시험 뒤 확인할 사례
     _TRACE.open(ctx.p("logs", "trace.log"))                    # (0.14.2) 체크포인트 기록
     LOGA.info("실행 폴더: %s" % ctx.run_dir)
-    try:
-        write_run_options(ctx.p("out", "run_options.json"), args)   # (0.14.6) 이번 실행의 run 옵션 전체(Invoke-VupdateJson.ps1 로 다시 돌린다)
+    try:                                          # (0.15.0) 이번 실행의 run 옵션 전체. run.json 의 options 에 둔다(재처리면 기준 실행의 값에 다시 준 값을 덮어쓴다)
+        ctx.run_options = run_options_of(args, (rinfo["info"].get("options") or {}) if rinfo else None)
     except Exception as e:
-        LOGA.warn("실행 옵션(out/run_options.json)을 쓰지 못함: %s" % e)
+        ctx.run_options = OrderedDict()
+        LOGA.warn("실행 옵션을 모으지 못함: %s" % e)
     LOGA.info("호출자: %s" % ctx.opts["caller"])
 
     # --- 서버 설정 + 실행 옵션 ---
@@ -18498,7 +18535,7 @@ def _make_ctx(args, need_env=True):
             else:
                 ctx.cfg[k] = v
         ctx.cfg["llm"]["api_key"], ctx.cfg["llm"]["endpoint"] = key, ep0     # 비밀값과 주소는 지금의 값(주소는 아래에서 명령줄·환경변수·기준 실행 순)
-    llm, lim = ctx.cfg["llm"], ctx.cfg["limits"]
+    llm = ctx.cfg["llm"]
     ep_arg = getattr(args, "llm_endpoint", None)
     ep_env = os.environ.get(ENV_LLM_ENDPOINT, "").strip()
     ep = ep_arg or ep_env or (saved_ep if rinfo else "")
@@ -18512,8 +18549,6 @@ def _make_ctx(args, need_env=True):
     llm["max_parallel"] = min(want, allowed) if want else allowed
     if ctx.opts["no_compile"]:
         ctx.cfg["compile"]["mode"] = "off"
-    if ctx.opts["compile_parallel"] >= 0:
-        lim["compile_parallel"] = ctx.opts["compile_parallel"]
     ctx.opts["vs_path"] = getattr(args, "vs_path", None) or os.environ.get(ENV_VS_PATH, "").strip()
     ctx.opts["sdk_path"] = getattr(args, "sdk_path", None) or os.environ.get(ENV_SDK_PATH, "").strip()
     if not ctx.opts["sdk_path"] and os.environ.get(ENV_SDK_PATH_TYPO, "").strip():
@@ -18521,8 +18556,9 @@ def _make_ctx(args, need_env=True):
         LOGC.warn("환경변수 %s 의 값을 SDK 경로로 씁니다. 이름이 %s 의 오타로 보입니다. 바른 이름으로 고치세요" % (ENV_SDK_PATH_TYPO, ENV_SDK_PATH))
     ctx.exceptions = load_exceptions(ctx.opts.get("exceptions"))
     set_brace_macros(ctx.exceptions["brace_macros"])
-    if ctx.opts["only"] or ctx.opts["exclude"]:
-        LOGA.info("처리 범위: only=%s exclude=%s" % (ctx.opts["only"] or "(전체)", ctx.opts["exclude"] or "(없음)"))
+    if ctx.opts["only"]:
+        LOGA.info("처리 범위: only=%s" % ctx.opts["only"])
+    LOGA.info("수정 단계: %s" % fix_level_text(ctx))
 
     # --- 규칙: 이 환경값에서 켜지는 것만 고른다 ---
     all_rules = load_rules(getattr(args, "rules", None))
@@ -18549,6 +18585,7 @@ def _make_ctx(args, need_env=True):
     write_text(ctx.p("run.json"), json.dumps({
         "app": APP, "version": VERSION, "package": ctx.package, "env": ctx.env, "request": ctx.request,
         "dry_run": ctx.dry_run, "opts": ctx.opts, "config": safe_cfg,
+        "options": getattr(ctx, "run_options", None) or {},       # (0.15.0) run 옵션(옵션: 값). Invoke-VupdateJson.ps1 -Options run.json 으로 다시 돌린다
         "retry_base": rinfo["base"] if rinfo else "", "retry_list": rinfo["list"] if rinfo else "",
         "started": time.strftime("%Y-%m-%d %H:%M:%S"), "argv": sys.argv[1:]}, ensure_ascii=False, indent=2))
     llm["_caller"] = ctx.opts["caller"]           # 요청 머리말에 실어 보낸다(서버 기록용). 밑줄로 시작하는 값은 실행 중에만 쓴다
@@ -18836,7 +18873,7 @@ def _new_run_dir(parent, stamp):
 
 def _selftest_ns(work, pkg, url, **over):
     """자체 시험용 실행 인자. 명령줄에서 준 것과 같은 모양이다."""
-    ns = argparse.Namespace(package=pkg, request=None, from_vs="2008", to_vs="2022", cpp_standard=None,
+    ns = argparse.Namespace(package=pkg, request=None, from_vs="2008", to_vs="2022", to_cpp=None, from_cpp=None,
                             server_config=None, rules=None, out=os.path.join(work, "runs"), dry_run=False,
                             retry=None, retry_list=None, max_parallel=2, no_compile=False, llm_endpoint=url, compat_llm=3)
     for k, v in over.items():
@@ -19045,7 +19082,8 @@ def _selftest_v050(work, check):
         run_pipeline(ctx, [s for s, _n in STAGES])
         tr1 = ctx.rule_by_id["R-T1-TR1-NAMESPACE"]
         e17 = dict(ctx.env, cpp_standard="c++17")
-        std_ok = rule_state(tr1, e17)[0] and not rule_state(tr1, dict(e17, from_std="c++17"))[0]
+        std_ok = rule_state(tr1, e17)[0] and not rule_state(tr1, dict(e17, cpp_standard="c++14"))[0] \
+            and not rule_state(tr1, dict(e17, from_std="c++17"))[0]
     finally:
         ctx.store.close()
     out = os.path.join(ctx.run_dir, "out")
@@ -19056,10 +19094,9 @@ def _selftest_v050(work, check):
 
     old_c, report = rd("changed", "Src", "Old.cpp"), rd("report.md")
     off = {rid for rid, _t, _w in ctx.rules_off}
-    check("예외: 끈 규칙, 제외한 폴더, 소스의 표식(vupdate:skip, skip-next)을 지킴",
-          {"R-T3-GETVERSIONEX", "R-T3-OSVER-GLOBALS"} <= off and not os.path.isfile(os.path.join(out, "changed", "Legacy", "Keep.cpp"))
-          and old_c.count("make_pair<int, int>") == 2 and "p1 = std::make_pair(a, b)" in old_c and "예외로 건너뛴 탐지" in report)
-    check("원본 쪽 언어 표준: 원본도 c++17 이면 c++17 규칙을 끔", std_ok)
+    check("예외: 소스의 표식(vupdate:skip, skip-next)을 지킴(예외 파일·--disable-rule 은 기능보류:1130 로 명령줄에서 뺐다)",
+          old_c.count("make_pair<int, int>") == 2 and "p1 = std::make_pair(a, b)" in old_c and "예외로 건너뛴 탐지" in report)
+    check("언어 표준: c++17 규칙은 대상 표준(--to-cpp)이 c++17 이상이고 원본 표준(--from-cpp)이 c++17 보다 낮을 때만 켜짐", std_ok)
 
 
 def _selftest_v090(work, check):
@@ -19241,33 +19278,29 @@ def cmd_selftest(args):
 #       아니면 기본 명령(EX_BASE) 뒤에 붙이는 부분이다.
 # ============================================================================
 EX_BASE = "vupdate run --package {PKG} --from-vs 2010 --to-vs 2022"
-EX_PATHS = OrderedDict([("PKG", "D:\\src\\PKG_A"), ("OUT", "D:\\work\\runs"), ("ASKFILE", "D:\\work\\asks.txt"),
-                        ("REQ", "D:\\work\\request.json"), ("SERVER", "D:\\work\\server.json"), ("RULES", "D:\\work\\rules.json"),
-                        ("EXC", "D:\\work\\exceptions.json"), ("RUN", "D:\\work\\runs\\PKG_A\\20261126_093000")])
+EX_PATHS = OrderedDict([("PKG", "D:\\src\\PKG_A"), ("REQ", "D:\\work\\request.json"), ("SERVER", "D:\\work\\server.json"),
+                        ("RULES", "D:\\work\\rules.json"), ("RUN", "D:\\vupdate\\out\\PKG_A\\20261126_093000")])
 USAGE = [
     ("대상", [
         ("--package", "필수", "", "처리할 패키지 폴더. 원본은 읽기만 하고 결과는 실행 폴더의 out/ 에 쓴다"),
-        ("--out", "결과를 둘 곳 지정", "--out {OUT}", "실행 폴더를 만들 위치. 주지 않으면 지금 폴더의 runs"),
         ("--only", "일부만 처리", "--only Src/Net/*", "패키지 기준 경로의 와일드카드. 범위 밖 파일은 탐지도 수정도 하지 않는다"),
         ("--only", "범위 여럿", "--only Src/Net/*,Src/Ui/*", "쉼표로 잇거나 옵션을 여러 번 준다"),
-        ("--exclude", "일부를 뺌", "--exclude ThirdParty/*", "외부 라이브러리, 생성된 코드, HMI 스크립트 폴더 등을 뺄 때"),
         ("--ask-match", "2: 대소문자 무시", "--ask \"tc 처리를 고친다\" --ask-match 2", "요청문의 이름이 코드에 없을 때 대소문자만 다른 이름을 찾는다(tc -> TC). 1(기본)은 정확히 같은 이름만 찾는다"),
         ("--ask-match", "3: 낱말 단위", "--ask \"tc 처리를 고친다\" --ask-match 3", "2 에 더해 그 낱말이 든 모든 이름을 찾는다(tc -> szTc, m_nTc, MES_TC). 낱말 검색도 함수 이름에서 모든 이름으로 넓어진다"),
         ("--ask-match", "4: 글자 포함", "--ask \"lot 처리를 고친다\" --ask-match 4", "3 에 더해 그 글자가 들어 있는 모든 이름을 찾는다(3글자 이상). 가장 넓고 관계없는 이름이 많이 섞인다. out/ask_trace.md 에서 무엇이 잡혔는지 본다"),
-        ("--backups", "백업도 처리", "--backups keep", "skip(기본): 백업으로 보이는 폴더와 파일(bak, backup, 백업, 복사본, old 폴더, _old·날짜를 붙인 사본 등)을 처리 대상에서 빼고 out/backup_excluded.md 에 목록을 낸다. keep: 빼지 않는다"),
-        ("--backups", "일부 백업만 뺌", "--backups keep --exclude Backup/*", "자동 판정이 맞지 않을 때: 판정을 끄고 뺄 곳을 직접 적는다"),
     ]),
     ("환경값", [
         ("--from-vs, --to-vs", "필수", "", "2005, 2008, 2010, 2012, 2013, 2015, 2017, 2019, 2022 가운데 원본과 대상. 대상이 원본보다 뒤여야 한다"),
-        ("--cpp-standard", "C++17 로", "--cpp-standard c++17", "c++14(기본), c++17, c++20, c++latest. 대상이 2015 이상일 때만 뜻이 있다"),
-        ("--cpp-standard", "C++20 으로", "--cpp-standard c++20", "c++20 이상이면 준수 모드가 함께 켜진다"),
-        ("--from-cpp-standard", "원본이 이미 C++17", "--cpp-standard c++20 --from-cpp-standard c++17", "원본에서 이미 겪은 언어 표준 규칙을 끈다"),
+        ("--to-cpp", "C++17 로", "--to-cpp c++17", "대상 언어 표준. c++14(기본), c++17, c++20, c++latest. 대상 VS 가 2015 이상일 때만 뜻이 있다"),
+        ("--to-cpp", "C++20 으로", "--to-cpp c++20", "c++20 이상이면 준수 모드가 함께 켜진다"),
+        ("--from-cpp", "원본이 이미 C++17", "vupdate run --package {PKG} --from-vs 2017 --to-vs 2022 --from-cpp c++17 --to-cpp c++20",
+         "원본 언어 표준. 원본 VS 가 2015 이상일 때만 준다(기본 c++14). 원본에서 이미 맞춘 판의 규칙(c++17 규칙)은 끈다"),
         ("--platform", "x64 로 전환", "--platform x64", "keep(기본), x86, x64. x64 면 64비트 규칙이 켜진다"),
         ("--platform", "x86 을 명시", "--platform x86", "프로젝트 설정 안내에 x86 을 적는다. 64비트 규칙은 켜지지 않는다"),
         ("--conformance", "준수 모드 켬", "--conformance on", "off(기본), on. on 이면 /permissive- 에서 걸리는 규칙이 켜진다"),
         ("--charset", "유니코드로 전환", "--charset unicode", "keep(기본), mbcs, unicode"),
         ("--charset", "MBCS 를 명시", "--charset mbcs", "프로젝트 설정 안내에 멀티바이트를 적는다"),
-        ("--deprecated", "POSIX 이름을 코드에서 고침", "--deprecated fix", "suppress(기본): 설정으로 경고를 끈다. fix: strdup -> _strdup 처럼 이름을 고친다"),
+        ("--deprecated", "경고만 설정으로 끔", "--deprecated suppress", "fix(기본, 0.15.0): strdup -> _strdup 처럼 이름을 고친다. suppress: 코드는 두고 설정으로 경고를 끈다"),
         ("--from-os, --to-os", "OS 판 올림", "--from-os \"Windows 7\" --to-os \"Windows 11\"", "선택. sLLM 요청의 [환경]과 보고서에 들어가고, 낮은 WINVER 를 대상 OS 의 값으로 올린다"),
         ("--to-os", "대상 OS 만", "--to-os \"Windows Server 2022\"", "원본을 모르면 대상만 줘도 된다"),
         ("--from-db, --to-db", "DB 판 올림", "--from-db \"Oracle 11g\" --to-db \"Oracle 19c\"", "선택. sLLM 요청의 [환경]과 보고서에 들어간다"),
@@ -19277,8 +19310,7 @@ USAGE = [
         ("--ask", "한 글에 여러 일", "--ask \"g_data 배열을 구조체로 바꾸고, 주석의 문구는 바꾸지 않는다\"", "수정, 배열 → 구조체, 조건이 섞여 있어도 된다"),
         ("--ask", "찾기만", "--ask \"strtok 을 쓰는 곳을 찾아 목록으로 낸다\"", "고치지 않고 out/found_*.md 에 목록만 낸다"),
         ("--ask", "요청 둘(따로 분석)", "--ask \"WriteLog 호출에 줄 번호 인자를 추가한다\" --ask \"g_data 배열을 구조체로 바꾼다\"", "옵션을 여러 번 주면 각각 따로 분석한다"),
-        ("--ask-file", "긴 요청문", "--ask-file {ASKFILE}", "파일 전체가 요청 하나다. # 으로 시작하는 줄은 뺀다"),
-        ("--request", "요청 파일", "--request {REQ}", "배열 → 구조체의 필드 이름을 직접 정할 때 등. 형식은 config/requests/EXAMPLE.json"),
+        ("--request", "정형 요청 파일", "--request {REQ}", "배열 → 구조체의 필드 이름을 직접 정할 때. 형식과 예는 config/requests/EXAMPLE.json. 쓰지 않아도 된다"),
         ("--request", "전문 버퍼의 필드 접근", "--request {REQ}", "features 에 {\"type\": \"buffer_fields\"}. 버퍼의 위치 접근(숫자 인덱스, 포인터 위치, 커서 증가) 가운데 기존 구조체의 필드와 위치·길이가 같은 것을 필드 접근으로 바꾼다. 버퍼와 전문 길이는 그대로다. 규칙만 쓴다"),
         ("--request", "지역 병렬 배열의 묶음", "--request {REQ}", "features 에 {\"type\": \"record_group\"}. 한 함수에서 같은 레코드 번호로 함께 쓰는 지역 배열을 구조체의 배열 하나로 바꾼다. 규칙만 쓴다"),
         ("--ask", "전문 버퍼와 병렬 배열(이름 없이)", "--ask \"전문 버퍼의 위치 접근과 병렬 배열을 구조체로 개선한다\"", "배열 → 구조체 의도로 분석되면 구조 분석이 탐지한 전체를 대상으로 한다. 확실하게 하려면 요청 파일로 준다"),
@@ -19287,39 +19319,33 @@ USAGE = [
         ("--compat-llm", "1 (기본)", "--compat-llm 1", "기계적 변경만 한다. 규칙의 수정과 설정 처리까지다. 규칙이 못 고치는 것은 수동 검토 목록에 올린다. sLLM 을 부르지 않는다"),
         ("--compat-llm", "2", "--compat-llm 2", "1 에 더해, 선언을 읽어 판정하는 기계적 변환까지 한다(지역 char 배열에 쓰는 strcpy, strcat, sprintf 를 보안 CRT 함수로). sLLM 을 부르지 않는다. 조건은 22_추가_0.9.3.md"),
         ("--compat-llm", "3", "--compat-llm 3", "2 에 더해, 기계적 변경 뒤에 남은 항목을 sLLM 의 판단에 맡긴다: 고치지 않으면 컴파일되지 않는 것(없어진 gets, x64 의 SetWindowLong 등)과 남은 사용 중단 경고 줄(보안 CRT, Winsock). 도구가 확인할 수 있는 꼴의 수정만 받는다. 29_추가_0.10.3.md"),
-        ("--impact", "limit: 범위 안에서 닫음", "--compat-llm 3 --impact limit",
-         "다른 곳이 쓰는 선언(함수 머리, 전역, 매크로, 구조체)을 바꾼 sLLM 수정은 받지 않고, 선언을 바꾸지 말라고 다시 묻는다. 결과가 고친 곳 안에서 닫힌다"),
-        ("--impact", "propagate: 영향받는 곳까지", "--compat-llm 3 --impact propagate",
-         "선언을 바꾼 수정의 영향받는 곳(호출, 다른 선언, 정의)을 sLLM 이 함께 고친다. --only 범위 밖도 영향받는 줄만 고친다. 하나라도 못 고치면 처음 수정까지 모두 되돌린다. 결과는 out/impact.md"),
+        ("--fix-level", "3 (기본): 적극", "--compat-llm 3 --fix-level 3",
+         "선언을 바꾼 sLLM 수정은 영향받는 곳까지 함께 고치고(못 고치면 모두 되돌림), 보안 함수의 보류 조건을 모두 따라가 보고, 정의를 못 찾아도 그 이름에 기대지 않는 수정만 하라고 다시 묻는다"),
+        ("--fix-level", "2: 보수에 가깝게", "--compat-llm 3 --fix-level 2",
+         "다른 곳이 쓰는 선언을 바꾼 sLLM 수정은 받지 않는다. 보안 함수는 위험도 낮은 조건(전역, 2차원 배열)만 따라간다. 정의를 못 찾으면 수동 검토"),
+        ("--fix-level", "1: 완전 보수", "--compat-llm 3 --fix-level 1",
+         "2 와 같되 보안 함수의 보류 조건을 따라가지 않는다(바로 보류)"),
         ("--post-check", "빌드할 수 없는 PC", "--no-compile --post-check true",
          "컴파일로 확인할 수 없는 파일의 수정 범위 모두를 sLLM 이 재검토한다. 걸린 sLLM 수정은 오류를 붙여 한 번 더 고치게 한다. 호출이 늘어난다"),
-        ("--force-fix", "정의를 못 찾아도 다시 물음", "--compat-llm 3 --force-fix true",
-         "모델이 요청한 정의를 찾지 못한 지점을 수동 검토로 두지 않고, 그 이름에 기대지 않는 수정만 하라고 다시 묻는다. 받은 수정은 보고서 7절에 '근거 없이 강제 수정'으로 따로 센다"),
-        ("--compat-llm", "3 에서 보안 CRT 변환만 뺌", "--compat-llm 3 --disable-rule R-T2-CRT-SECURE-LOCAL", "sLLM 에는 보내되 2단계의 보안 CRT 변환은 하지 않는다"),
     ]),
     ("sLLM 서버", [
         ("--llm-endpoint", "주소를 명령줄로", "--llm-endpoint http://10.0.0.5:8000/v1", "주지 않으면 환경변수 VUPDATE_LLM_ENDPOINT, 그다음 서버 설정의 값"),
         ("--server-config", "서버 설정 파일", "--server-config {SERVER}", "주소, 토큰 한도, 허용 동시 수 등. 주지 않으면 config/server.json"),
         ("--max-parallel", "동시 요청 수", "--max-parallel 4", "1~8. 서버 설정의 허용 동시 수를 넘지 못한다"),
-        ("--max-calls", "호출 수 상한", "--max-calls 200", "다 쓰면 남은 작업을 대기로 두고 종료 코드 4 로 끝난다"),
         ("--no-llm", "sLLM 없이", "--no-llm", "규칙 수정만 한다. sLLM 대상은 수동 검토로 간다(요청문도 분석하지 못한다)"),
     ]),
     ("규칙", [
         ("--rules", "추가 규칙 파일", "--rules {RULES}", "제품별 변경을 규칙으로 더할 때. 주지 않으면 config/rules.json 이 있을 때 그것"),
-        ("--disable-rule", "규칙 하나 끔", "--disable-rule R-T2-WINVER-OLD", "규칙 ID 는 vupdate rules 로 본다"),
-        ("--disable-rule", "여럿 끔", "--disable-rule R-T2-WINVER-OLD,R-T1-TR1-NAMESPACE", "쉼표로 잇거나 옵션을 여러 번 준다"),
-        ("--exceptions", "예외 파일", "--exceptions {EXC}", "끌 규칙, 제외할 파일과 줄, 프로젝트 고유 매크로. 형식은 config/EXAMPLE_exceptions.json"),
     ]),
     ("실행 제어", [
         ("--dry-run", "탐지만", "--dry-run", "S0~S2 만 하고 보고서를 낸다. 무엇이 걸리는지 먼저 볼 때"),
         ("--retry", "실패만 다시", "vupdate run --retry {RUN}", "끝난 실행의 out/retry_list.md 에서 '- 다시: 예'로 고른 주제만 sLLM 에 다시 묻는다. "
-         "코멘트를 적으면 물음에 붙는다. 결과는 새 실행 폴더(기준 폴더 이름_r1)에 나온다. 기준 폴더는 바꾸지 않는다"),
-        ("--retry", "목록을 다른 곳에 두었을 때", "vupdate run --retry {RUN} --retry-list D:\\work\\retry_list.md", "고친 목록 파일을 직접 준다"),
-        ("--retry", "예산을 다시 주고", "vupdate run --retry {RUN} --max-calls 200", "--max-calls 는 이번 재처리에서 새로 보낼 호출 수다"),
+         "패키지와 옵션은 그 실행 폴더의 run.json 에서 읽는다. 코멘트를 적으면 물음에 붙는다. 결과는 새 실행 폴더(기준 폴더 이름_r1)에 나온다. 기준 폴더는 바꾸지 않는다"),
+        ("--retry", "설정 때문에 막힌 곳을 적극 단계로", "vupdate run --retry {RUN} --fix-level 3",
+         "F6(설정 때문에 막힘) 주제를 --fix-level 3 의 값으로 다시 묻는다. 기준 실행의 결과는 그대로 둔다"),
     ]),
     ("컴파일 검사", [
         ("--no-compile", "검사하지 않음", "--no-compile", "컴파일러가 있어도 파일 단위 컴파일 검사(L3)를 하지 않는다"),
-        ("--compile-parallel", "동시 수", "--compile-parallel 4", "0 은 CPU 수에 맞춘다(기본)"),
         ("--vs-path", "Visual Studio 위치", "--vs-path \"C:\\Program Files\\Microsoft Visual Studio\\2022\\Professional\"", "자동 탐지가 틀릴 때. 환경변수 VUPDATE_VS_PATH 도 된다"),
         ("--sdk-path", "Windows SDK 위치", "--sdk-path \"C:\\Program Files (x86)\\Windows Kits\\10\"", "환경변수 VUPDATE_SDK_PATH 도 된다"),
     ]),
@@ -19339,7 +19365,6 @@ USAGE = [
         ("처음 돌릴 때", "탐지만 먼저", "--dry-run", "보고서로 규모를 본 뒤 옵션 없이 다시 돌린다"),
         ("요청문", "분석을 확인하고 수정", "--ask \"WriteLog 호출에 줄 번호 인자를 추가한다\"", "out/ask_trace.md 를 본다. 이름을 잘못 잡았으면 retry_list.md 의 F5 주제에 바꾼 요청문을 코멘트로 적어 --retry"),
         ("구조 분석", "탐지 결과를 먼저 봄", "--request {REQ} --dry-run", "탐지 결과를 먼저 본다. 구조 분석의 결과는 실행 뒤 out/struct_scan.md 에 버퍼별 문장 표와 병렬 배열 묶음으로 나온다"),
-        ("호출을 나눠 보낼 때", "예산과 재처리", "--compat-llm 3 --max-calls 100", "종료 코드 4 면 retry_list.md 의 F1(보내지 못함)에 '예'를 적고 vupdate run --retry 실행폴더 --max-calls 100 을 되풀이한다"),
         ("x64 전환", "64비트 규칙과 sLLM", "--platform x64 --compat-llm 3", "SetWindowLong 계열은 3단계에서 sLLM 에 간다. 1, 2단계면 수동 검토 목록에 올린다"),
         ("컴파일러가 없는 PC", "정적 검사까지만", "--no-compile", "검증 수준이 L2 까지다"),
     ]),
@@ -19384,7 +19409,7 @@ def usage_text(md=False):
     return "\n".join(L)
 
 
-RUN_TOP_OPTS = ("console-encoding", "verbose")      # run 앞에 오는 옵션(Invoke-VupdateJson.ps1 이 run 앞에 둔다)
+RUN_TOP_OPTS = ("console-encoding",)      # run 앞에 오는 옵션(Invoke-VupdateJson.ps1 이 run 앞에 둔다)
 
 
 def _run_actions():
@@ -19410,9 +19435,13 @@ def _opt_kind(a):
     return "value"
 
 
-def write_run_options(path, args):
-    """(0.14.6) 이번 실행의 run 옵션 전체를 {옵션: 값} JSON 으로. 주지 않은 옵션은 null(Invoke-VupdateJson.ps1 은 null 을 건너뛴다)"""
-    data = OrderedDict([("_설명", "vupdate %s 의 run 옵션(옵션: 값). null 은 주지 않은 것. Invoke-VupdateJson.ps1 -Options 이 파일 로 다시 돌린다. "
+def run_options_of(args, base=None):
+    """(0.14.6) 이번 실행의 run 옵션 전체를 {옵션: 값} 으로. 주지 않은 옵션은 null(Invoke-VupdateJson.ps1 은 null 을 건너뛴다)
+    (0.15.0) 실행 폴더의 run.json 의 options 에 둔다(따로 두던 out/run_options.json 은 없앴다).
+    재처리면 기준 실행의 run.json 의 options 에서 시작하고, 이번에 명령줄로 준 값(null 이 아닌 것)을 덮어쓴다.
+    재처리가 실제로 쓰는 값은 _make_ctx 가 정한다(앞 단계의 결과를 다시 쓰므로 바꿀 수 없는 옵션은 기준 실행의 값)"""
+    base = dict(base or {})
+    data = OrderedDict([("_설명", "vupdate %s 의 run 옵션(옵션: 값). null 은 주지 않은 것. Invoke-VupdateJson.ps1 -Options run.json 으로 다시 돌린다. "
                                   "모든 옵션의 설명은 'vupdate options-example' 이 만드는 run_options.example.jsonc 에 있다" % VERSION)])
     for key, a in _run_actions():
         v = getattr(args, a.dest, None)
@@ -19422,9 +19451,10 @@ def write_run_options(path, args):
             v = [str(x) for x in v]
         elif v is not None and not isinstance(v, (bool, int, float)):
             v = str(v)
+        if base and key in base and (v is None or v is False or v == []):
+            v = base[key]                                      # 이번에 주지 않은 옵션: 기준 실행의 값
         data[key] = v
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    return data
 
 
 _OPT_EXAMPLES = {"package": "D:/src/PKG_A", "from-vs": "2008", "to-vs": "2022", "compat-llm": "3",
@@ -19438,7 +19468,8 @@ def cmd_options_example(args):
     acts = _run_actions()
     L = ["// vupdate %s 의 run 옵션 예시. Invoke-VupdateJson.ps1 -Options 이 파일 로 실행한다." % VERSION,
          "// 꼴: \"옵션\": 값. 줄 전체가 // 로 시작하는 줄은 설명이다(PowerShell 이 읽기 전에 뺀다. 값 뒤에 // 를 붙이지 않는다).",
-         "// null 이나 \"\" 는 주지 않은 것이다. 켬/끔 옵션은 true/false. 여러 번 주는 옵션(ask, only, exclude, disable-rule)은 [\"…\", \"…\"].",
+         "// null 이나 \"\" 는 주지 않은 것이다. 켬/끔 옵션은 true/false. 여러 번 주는 옵션(ask, only)은 글 하나(\"…\") 또는 배열([\"…\", \"…\"]).",
+         "// 실행이 끝나면 실행 폴더의 run.json 의 options 에 이번 옵션이 남는다. run.json 을 -Options 로 주면 같은 옵션으로 다시 돈다.",
          "// 경로의 역슬래시는 두 번(\\\\) 쓰거나 / 를 쓴다. 요청문(ask)은 실제 요청 글을 그대로 적는다.", "{"]
     for n, (key, a) in enumerate(acts):
         kind = _opt_kind(a)
@@ -19473,96 +19504,79 @@ def build_parser():
     p = argparse.ArgumentParser(prog=APP, description="C++ 버전 업데이트 대응 자동화 %s" % VERSION)
     p.add_argument("--version", action="version", version="%s %s" % (APP, VERSION))
     p.add_argument("--console-encoding", help="콘솔 출력 인코딩(예: utf-8). 생략하면 시스템 기본값")
-    p.add_argument("--verbose", action="store_true", help="콘솔에도 상세(DEBUG) 로그 출력")
     sub = p.add_subparsers(dest="cmd")
 
     r = sub.add_parser("run", help="패키지 하나를 처리한다", epilog="옵션별 사용 예는 'vupdate examples' 로 본다.")
     r.add_argument("--package", help="대상 패키지 폴더")
     r.add_argument("--from-vs", dest="from_vs", help="원본 VS 제품 연도(예: 2008)")
     r.add_argument("--to-vs", dest="to_vs", help="대상 VS 제품 연도(예: 2022)")
-    r.add_argument("--cpp-standard", dest="cpp_standard", help="C++ 언어 표준(c++14, c++17, c++20). 기본 c++14")
+    r.add_argument("--to-cpp", dest="to_cpp", metavar="c++14|c++17|c++20|c++latest",
+                   help="대상 C++ 언어 표준(/std:). --to-vs 가 컴파일러(제품·툴셋)라면 이것은 그 컴파일러로 빌드할 언어의 판이다. "
+                        "기본 c++14(VS2015 이상의 기본값). c++17 이상이면 그 판에서 없어진 기능(auto_ptr, std::tr1 등)의 규칙이 켜진다")
+    r.add_argument("--from-cpp", dest="from_cpp", metavar="c++14|c++17|c++20|c++latest",
+                   help="원본 C++ 언어 표준. 원본 VS 가 2015 이상일 때만 준다(기본 c++14. 2013 이전은 고르는 설정이 없다). "
+                        "원본이 이미 그 판으로 빌드하던 코드면 그 판의 규칙을 끈다(예: --from-cpp c++17 이면 c++17 규칙은 끈다)")
     r.add_argument("--platform", help="대상 플랫폼(keep, x86, x64). 기본 keep. x64 면 64비트 규칙이 켜진다")
-    r.add_argument("--conformance", help="준수 모드 /permissive- (off, on). 기본 off")
+    r.add_argument("--conformance", help="준수 모드 /permissive- (off, on). 기본 off. --to-cpp c++20 이상이면 on. "
+                                         "on 이면 표준에 엄격한 컴파일러 검사(예: 문자열 상수를 char* 에 넣는 코드를 오류로)로 확인하고 그 규칙이 켜진다")
     r.add_argument("--charset", help="문자셋(keep, mbcs, unicode). 기본 keep")
-    r.add_argument("--deprecated", help="사용 중단 경고 처리(suppress: 설정으로 끈다, fix: 코드를 고친다). 기본 suppress")
+    r.add_argument("--deprecated", help="사용 중단 경고 처리(fix: 코드를 고친다, suppress: 설정으로 끈다). 기본 fix(0.15.0)")
     r.add_argument("--from-os", dest="from_os", metavar="\"이름 판\"", help="원본 OS(선택). 예: \"Windows 7\"")
     r.add_argument("--to-os", dest="to_os", metavar="\"이름 판\"",
                    help="대상 OS(선택). 예: \"Windows 11\". 주면 sLLM 요청의 [환경]과 보고서에 들어가고, 낮은 WINVER 를 이 OS 의 값으로 올린다")
     r.add_argument("--from-db", dest="from_db", metavar="\"이름 판\"", help="원본 DB(선택). 예: \"Oracle 11g\". SQL Server 는 판(2008, 2008R2, 2012 … 2025)을 주면 판별 규칙이 켜진다")
     r.add_argument("--to-db", dest="to_db", metavar="\"이름 판\"",
                    help="대상 DB(선택). 예: \"Oracle 19c\". 주면 sLLM 요청의 [환경]과 보고서에 들어간다. 규칙의 조건(when 의 db)으로도 쓸 수 있다")
-    r.add_argument("--request", help="요청사항(파일 경로 또는 config/requests 안의 이름)")
+    r.add_argument("--request", help="정형 요청 파일(파일 경로 또는 config/requests 안의 이름). 배열 -> 구조체의 필드 이름을 직접 정하거나 "
+                                     "전문 버퍼·병렬 배열의 구조 변환을 켤 때만 쓴다. 형식과 예는 config/requests/EXAMPLE.json")
     r.add_argument("--ask", action="append", metavar="\"요청문\"",
                    help="요청문. 정해진 형식 없이 하려는 일을 글로 적는다(예: \"WriteLog 호출에 줄 번호 인자를 추가하고 g_data 배열을 구조체로 바꾼다\"). "
                         "글을 그대로 sLLM 에 보내 의도별로 나누고, 그 결과로 코드에서 대상을 찾아 의도별로 수정 요청을 보낸다. "
-                        "분석 결과는 out/ask_plan.json 에 남는다. 여러 번 줄 수 있다(각각 따로 분석한다)")
-    r.add_argument("--ask-file", dest="ask_file", help="요청문 파일. 파일 전체를 요청 하나로 본다(# 으로 시작하는 줄은 뺀다)")
-    r.add_argument("--from-cpp-standard", dest="from_cpp_standard",
-                   help="원본 쪽 C++ 언어 표준(예: c++17). 주면 원본에서 이미 겪은 언어 표준 규칙을 끈다")
-    r.add_argument("--exceptions", help="예외 파일(끌 규칙, 제외할 파일과 줄, 고유 매크로). 예: config/EXAMPLE_exceptions.json")
-    r.add_argument("--disable-rule", dest="disable_rule", action="append", metavar="규칙ID",
-                   help="이 규칙을 끈다. 여러 번 주거나 쉼표로 잇는다")
+                        "분석 결과는 out/ask_plan.json 에 남는다. 여러 번 줄 수 있다(각각 따로 분석한다). "
+                        "JSON 옵션 파일에서는 \"ask\": \"글\" 또는 \"ask\": [\"글\", \"글\"]")
+    # (기능보류:1130) 명령줄에서 뺐다. 기능은 남아 있고, 다시 쓰려면 아래 주석을 푼다
+    # r.add_argument("--exceptions", help="예외 파일(끌 규칙, 제외할 파일과 줄, 고유 매크로). 예: config/EXAMPLE_exceptions.json")
+    # (기능보류:1130) 명령줄에서 뺐다. 기능은 남아 있고, 다시 쓰려면 아래 주석을 푼다
+    # r.add_argument("--disable-rule", dest="disable_rule", action="append", metavar="규칙ID",
+    #                help="이 규칙을 끈다. 여러 번 주거나 쉼표로 잇는다")
     r.add_argument("--only", action="append", metavar="패턴",
                    help="처리할 파일 범위. 패키지 기준 경로의 와일드카드. 여러 번 또는 쉼표로. 예: Src/Net/*")
-    r.add_argument("--exclude", action="append", metavar="패턴", help="처리에서 뺄 파일 범위. 예: ThirdParty/*")
     r.add_argument("--ask-match", dest="ask_match", default=None, metavar="1|2|3|4",
                    help="요청문의 이름을 코드에서 찾는 범위. 1(기본): 정확히 같은 이름만. 2: 대소문자만 다른 이름까지(tc -> TC). "
                         "3: 그 낱말이 든 모든 이름까지(tc -> szTc, m_nTc, MES_TC. 낱말 검색도 함수 이름에서 모든 이름으로 넓어진다). "
                         "4: 그 글자가 들어 있는 모든 이름까지. 넓힐수록 관계없는 이름이 섞인다. 무엇이 잡혔는지 out/ask_trace.md 에서 본다")
-    r.add_argument("--impact", dest="impact", choices=["report", "limit", "propagate"], default=None,
-                   help="수정의 영향도. 수정 전후의 선언(함수 머리, 전역 변수, 매크로, 구조체)을 견주어 인터페이스 변경을 판정한다. "
-                        "report(기본): 받고 out/impact.md 에 목록만 낸다. limit: 사이드이펙트(다른 곳이 쓰는 선언의 변경)를 만드는 sLLM 수정은 넣지 않는다. "
-                        "선언을 바꾸지 않는 방법으로 다시 묻고, 안 되면 고치지 않고 수동 검토와 보고서에 남긴다. "
-                        "propagate: 사이드이펙트가 난 곳(호출, 선언, 정의)까지 sLLM 이 함께 고친다. --only 범위 밖 파일도 영향받는 줄만 고친다. "
-                        "하나라도 못 고치면 처음 수정까지 모두 되돌린다. "
-                        "패키지 밖에서 쓰는 선언(dllexport, extern \"C\", .def), 같은 이름이 여러 곳인 것, 고칠 수 없는 파일은 전파하지 않고 막는다")
-    r.add_argument("--scrt-track", dest="scrt_track", default=None, metavar="종류=true|false,...",
-                   help="보안 함수(strcpy_s 등) 변환에서 바로 보류하던 조건을 따라가 볼지. 종류: global(낮음) elem2d(낮음) member(중간) pointer(중간) "
-                        "param(높음), all, none. 예: member=true,param=false 또는 member,pointer. 기본은 모두 false(바로 보류). "
-                        "켠 종류는 선언·정의·호출을 따라가 크기와 바이트 단위 쓰임을 확인하고, 증명되면 받는다")
+    r.add_argument("--fix-level", dest="fix_level", choices=["1", "2", "3"], default=None,
+                   help="수정 단계. 얼마나 적극적으로 자동 수정할지 세 값을 함께 정한다. "
+                        "3(기본, 적극): 다른 곳이 쓰는 선언을 바꾼 sLLM 수정은 영향받는 곳(호출, 선언, 정의)까지 함께 고친다(--only 범위 밖도 영향받는 줄만. "
+                        "하나라도 못 고치면 처음 수정까지 모두 되돌린다). 보안 함수(strcpy_s 등) 변환에서 보류하던 조건(전역, 2차원 배열, 구조체 필드, 포인터, 함수 인자)을 "
+                        "모두 따라가 크기를 증명하면 받는다. 모델이 요청한 정의를 찾지 못하면 그 이름에 기대지 않는 수정만 하라고 다시 묻는다('근거 없이 강제 수정'으로 표시). "
+                        "2(보수에 가깝게): 선언을 바꾸는 sLLM 수정은 받지 않고 바꾸지 말라고 다시 묻는다. 보안 함수는 위험도 낮은 조건(전역, 2차원 배열)만 따라간다. "
+                        "정의를 못 찾으면 수동 검토로 둔다. 1(완전 보수): 2 와 같되 보안 함수의 보류 조건을 따라가지 않는다")
     r.add_argument("--post-check", dest="post_check", choices=["false", "true"], default=None,
                    help="수정 뒤 검사. 컴파일 검사를 할 수 없는 파일(컴파일러 없음, 원본이 헤더를 못 엶, 헤더 파일)의 수정 범위 모두를 sLLM 이 재검토한다. "
                         "false(기본): 하지 않는다. 컴파일할 수 있는 파일은 옵션과 관계없이 병합 결과를 미리 컴파일한다. "
                         "검사에서 걸린 sLLM 수정은 옵션과 관계없이 오류를 붙여 한 번 더 고치게 하고, 또 걸리면 빼고 수동 검토로 둔다")
-    r.add_argument("--force-fix", dest="force_fix", choices=["false", "true"], default=None,
-                   help="모델이 요청한 정의(NEED_CONTEXT)를 도구가 찾지 못했을 때. false(기본): 수동 검토로 둔다. "
-                        "true: 정의가 없다고 알리고 그 이름의 타입·크기·필드에 기대지 않는 수정만 하라고 다시 묻는다. "
-                        "그 이름에 sizeof·필드 접근·캐스팅을 새로 붙인 수정은 받지 않고, 받은 수정은 '근거 없이 강제 수정'으로 표시한다. "
-                        "구조 분석과 보안 CRT 변환의 근거 검사는 바꾸지 않는다")
-    r.add_argument("--backups", choices=["skip", "keep"], default=None,
-                   help="백업으로 보이는 폴더와 파일(bak, backup, 백업, 복사본, old 폴더, _old·날짜를 붙인 사본 등)의 처리. "
-                        "skip(기본): 처리 대상에서 빼고 out/backup_excluded.md 에 목록을 낸다. keep: 빼지 않는다")
     r.add_argument("--server-config", dest="server_config", help="서버 설정 파일. 기본 config/server.json")
     r.add_argument("--rules", help="추가 규칙 파일. 기본 config/rules.json")
     r.add_argument("--llm-endpoint", dest="llm_endpoint",
                    help="sLLM 주소. 없으면 환경변수 VUPDATE_LLM_ENDPOINT, 그다음 서버 설정의 값")
     r.add_argument("--max-parallel", dest="max_parallel", type=int,
                    help="sLLM 동시 요청 수. 서버 설정의 허용 동시 수(llm.max_parallel) 이하로만 적용된다")
-    r.add_argument("--max-calls", dest="max_calls", type=int,
-                   help="이번 실행에서 sLLM 에 보낼 호출 수의 상한. 다 쓰면 남은 작업을 대기로 두고 끝낸다(종료 코드 4). "
-                        "남은 것은 out/retry_list.md 의 F1 로 오르고 --retry 로 보낸다")
-    r.add_argument("--out", help="실행 폴더를 만들 위치. 기본 ./runs")
     r.add_argument("--dry-run", dest="dry_run", action="store_true", help="탐지까지만 수행(S0~S2)하고 보고")
-    r.add_argument("--retry", help="(0.14.0) 끝난 실행 폴더. 그 실행의 out/retry_list.md 에서 '- 다시: 예'로 고른 실패 주제만 sLLM 에 다시 묻는다. "
+    r.add_argument("--retry", help="(0.14.0) 끝난 실행 폴더(<도구 폴더>/out/<패키지 이름>/<시각>). 그 폴더의 run.json 에서 패키지와 옵션을 읽는다. 그 실행의 out/retry_list.md 에서 '- 다시: 예'로 고른 실패 주제만 sLLM 에 다시 묻는다. "
                         "결과는 새 실행 폴더(기준 폴더 이름_r1, _r2 …)에 나온다. 패키지, 환경값, 요청, 옵션은 기준 실행의 값을 쓴다"
-                        "(바꿀 수 있는 것: --max-calls, --max-parallel, --compile-parallel, --llm-endpoint. "
-                        "--impact, --force-fix 는 다시 묻는 곳에만 쓴다(설정 때문에 막힌 F6 주제). "
+                        "(바꿀 수 있는 것: --max-parallel, --llm-endpoint, --fix-level, --post-check, --ask-match, --vs-path, --sdk-path. "
+                        "--fix-level 은 다시 묻는 곳에만 쓴다(설정 때문에 막힌 F6 주제는 --fix-level 3 으로 다시 묻는다). "
                         "스냅샷은 원본 패키지에서 다시 만든다(원본이 바뀌었으면 재처리하지 않는다))")
-    r.add_argument("--retry-list", dest="retry_list", help="고친 재처리 목록 파일. 기본은 --retry 폴더의 out/retry_list.md")
     r.add_argument("--no-compile", dest="no_compile", action="store_true", help="컴파일 검사를 하지 않음")
     r.add_argument("--no-llm", dest="no_llm", action="store_true",
                    help="sLLM 을 쓰지 않는다. 규칙 수정만 하고 sLLM 대상은 수동 검토로 보낸다(요청문도 분석하지 못한다)")
-    r.add_argument("--db-compat", dest="db_compat", default=None, metavar="1|2|3",
-                   help="(0.14.6) DB(SQL Server 2008~2025) 규칙의 처리 깊이. 1: 설정·수동 목록만, 2: 1 + 기계적 변환(연결 문자열의 SNAC 드라이버 이름), "
-                        "3: 2 + 남은 것을 sLLM 에(없어진 T-SQL 구문 등). 주지 않으면 --compat-llm 을 따른다. --from-db, --to-db 에 SQL Server 판을 줄 때만 켜진다")
     r.add_argument("--compat-llm", dest="compat_llm", nargs="?", const="(값 없음)", default=None, metavar="1|2|3",
                    help="환경 호환성 항목의 처리 깊이. 위 단계는 아래 단계의 일을 모두 한다. 1(기본): 기계적 변경만 한다(규칙의 수정과 설정 처리). "
                         "규칙이 고치지 못한 것은 수동 검토 목록에 올린다. 2: 1 에 더해, 선언을 읽어 판정하는 기계적 변환까지 한다"
                         "(같은 함수의 char 지역 배열에 쓰는 strcpy, strcat, sprintf 를 보안 CRT 함수로. sLLM 을 쓰지 않는다). "
                         "3: 2 에 더해, 기계적 변경 뒤에 남은 항목을 sLLM 의 판단에 맡긴다(고치지 않으면 컴파일되지 않는 것: 없어진 gets, x64 의 SetWindowLong 등. "
-                        "그리고 남은 사용 중단 경고 줄: 보안 CRT, Winsock). 3 은 호출이 늘 수 있으니 --max-calls 와 함께 쓴다")
-    r.add_argument("--compile-parallel", dest="compile_parallel", type=int,
-                   help="컴파일 검사 동시 수. 0 은 CPU 수에 맞춤(기본)")
+                        "그리고 남은 사용 중단 경고 줄: 보안 CRT, Winsock). 3 은 호출이 늘 수 있다")
     r.add_argument("--vs-path", dest="vs_path",
                    help="Visual Studio 설치 폴더 직접 지정(자동 탐지가 틀릴 때). 환경변수 VUPDATE_VS_PATH 도 된다")
     r.add_argument("--sdk-path", dest="sdk_path",
@@ -19571,7 +19585,6 @@ def build_parser():
 
     f = sub.add_parser("preflight", help="환경 점검만 수행한다(03_확인사항 자동화)")
     f.add_argument("--package", required=True, help="대상 패키지 폴더")
-    f.add_argument("--out", help="실행 폴더를 만들 위치. 기본 ./runs")
     f.add_argument("--server-config", dest="server_config")
     f.add_argument("--vs-path", dest="vs_path", help="Visual Studio 설치 폴더 직접 지정(환경변수 VUPDATE_VS_PATH 도 된다)")
     f.add_argument("--sdk-path", dest="sdk_path", help="Windows SDK 폴더 직접 지정(환경변수 VUPDATE_SDK_PATH 도 된다)")
@@ -19585,8 +19598,8 @@ def build_parser():
     u.add_argument("--rules", help="추가 규칙 파일")
     u.add_argument("--from-vs", dest="from_vs", help="원본 VS 제품 연도")
     u.add_argument("--to-vs", dest="to_vs", help="대상 VS 제품 연도")
-    u.add_argument("--cpp-standard", dest="cpp_standard")
-    u.add_argument("--from-cpp-standard", dest="from_cpp_standard")
+    u.add_argument("--to-cpp", dest="to_cpp", help="대상 C++ 언어 표준(run 과 같다)")
+    u.add_argument("--from-cpp", dest="from_cpp", help="원본 C++ 언어 표준(run 과 같다)")
     u.add_argument("--platform")
     u.add_argument("--conformance")
     u.add_argument("--charset")
@@ -19603,7 +19616,6 @@ def build_parser():
     c = sub.add_parser("llmcheck", help="실제 sLLM 서버가 이 도구가 기대하는 대로 답하는지 점검한다")
     c.add_argument("--llm-endpoint", dest="llm_endpoint", help="sLLM 주소. 없으면 환경변수 VUPDATE_LLM_ENDPOINT, 서버 설정")
     c.add_argument("--server-config", dest="server_config")
-    c.add_argument("--out", help="결과 폴더를 만들 위치. 기본 ./runs")
     c.add_argument("--skip-over-limit", dest="skip_over_limit", action="store_true",
                    help="한도를 일부러 넘기는 요청을 보내지 않는다")
     c.set_defaults(func=cmd_llmcheck)
@@ -19634,7 +19646,6 @@ def main(argv=None):
                 stream.reconfigure(errors="replace")
         except Exception:
             pass
-    _SINK.console_debug = bool(args.verbose)
     if not getattr(args, "func", None):
         parser.print_help()
         return EXIT_INPUT

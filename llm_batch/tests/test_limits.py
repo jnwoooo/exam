@@ -21,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+import vtest_shim  # noqa: F401  (0.15.0) --out 을 시험 전용 환경변수로
 
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
@@ -278,22 +279,22 @@ rows = db(last_run(out), "SELECT status, note, COUNT(*) FROM issues WHERE tier='
 check("E: --no-llm 이면 sLLM 을 한 번도 부르지 않고 대상 이슈를 수동 검토로 보냄",
       stat["n"] == 0 and code == 1 and len(rows) == 1 and rows[0][0] == "manual" and "--no-llm" in rows[0][1])
 
-# F. --only / --exclude, G. --max-parallel 상한, J. 환경변수 주소
+# F. --only (0.15.0: --exclude 를 없앴다), G. --max-parallel 상한, J. 환경변수 주소
 out = os.path.join(work, "rF")
 code, log = cli("run", "--compat-llm", "3", "--package", pkg, "--from-vs", "2008", "--to-vs", "2022", "--platform", "x64", "--server-config", scfg,
-                "--only", "Src/*,ThirdParty/*", "--exclude", "thirdparty", "--exclude", "B_util.cpp",
+                "--only", "Src/A_main.cpp",
                 "--max-parallel", "8", "--out", out, env={"VUPDATE_LLM_ENDPOINT": url})
 rd = last_run(out)
 scope = dict(db(rd, "SELECT path, status FROM files WHERE kind='source'"))
 n_issue_out = db(rd, "SELECT COUNT(*) FROM issues WHERE path!='Src/A_main.cpp'")[0][0]
-check("F: --only 와 --exclude 로 정한 범위 밖의 파일은 탐지하지 않음",
+check("F: --only 로 정한 범위 밖의 파일은 탐지하지 않음",
       scope.get("Src/B_util.cpp") == "범위제외" and scope.get("ThirdParty/lib.cpp") == "범위제외"
       and scope.get("Src/A_main.cpp") in ("변경됨", "부분수정") and n_issue_out == 0)
 check("G: --max-parallel 8 을 줘도 서버 설정의 허용 동시 수(2)를 넘지 않음",
       1 <= stat["max"] <= 2 and "허용 동시 수 2" in log)
 check("J: 환경변수 VUPDATE_LLM_ENDPOINT 의 주소로 호출함", stat["n"] >= N // 2 and code == 0 and "환경변수 VUPDATE_LLM_ENDPOINT" in log)
 rep_txt = open(os.path.join(rd, "out", "report.md"), encoding="utf-8").read()
-check("F: 보고서에 처리 범위와 호출자가 적힘", "처리 범위: only=src/*, thirdparty/*" in rep_txt and "호출자: " in rep_txt)
+check("F: 보고서에 처리 범위와 호출자가 적힘", "처리 범위: only=src/a_main.cpp" in rep_txt and "호출자: " in rep_txt)
 
 # H. (0.14.0) 일시정지·이어하기 옵션(--until, --resume)은 없어졌다. 재처리 옵션의 유지는 test_v140 에서 본다
 code1, log1 = cli("run", "--package", pkg, "--from-vs", "2008", "--to-vs", "2022", "--no-llm", "--until", "S2", "--out", os.path.join(work, "rH"))

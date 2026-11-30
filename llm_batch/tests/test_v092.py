@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+import vtest_shim  # noqa: F401  (0.15.0) --out 을 시험 전용 환경변수로
 os.environ["VUPDATE_PREJUDGE"] = "0"   # (0.14.6) 이 시험은 sLLM 에 보낸 보안 함수 줄을 받는 쪽 검사가 판정하는 것을 본다(미리 판정은 test_v144·v146)
 
 shutil.rmtree(work, ignore_errors=True)
@@ -128,7 +129,7 @@ write(pkg, "Src/Lv.cpp", ["#include <stdio.h>", "#include <string.h>", "void Rea
 res = {}
 for lv in ("1", "2", "3"):
     m = Mock(by_targets(good_fix))
-    code, text = cli(*BASE, "--compat-llm", lv, "--package", pkg, "--llm-endpoint", m.url, "--out", os.path.join(work, "lv" + lv))
+    code, text = cli(*BASE, "--compat-llm", lv, "--fix-level", "1", "--package", pkg, "--llm-endpoint", m.url, "--out", os.path.join(work, "lv" + lv))   # (0.15.0) 보류 조건을 따라가지 않는 단계
     m.close()
     res[lv] = (code, m.calls, out_of(os.path.join(work, "lv" + lv), "changed", "Src", "Lv.cpp"), out_of(os.path.join(work, "lv" + lv), "report.md"),
                out_of(os.path.join(work, "lv" + lv), "manual_review.md"), "\n".join(m.prompts))
@@ -247,8 +248,8 @@ f2 = out_of(os.path.join(work, "f2"), "changed", "Src", "Form.c")
 V.write_bytes(os.path.join(work, "f3_exc.json"), json.dumps({"skip": [{"path": "Src/Form.c", "rules": ["R-T2-CRT-SECURE-LOCAL"], "lines": "6"}]}).encode("utf-8"))
 code3, t3 = cli(*BASE, "--compat-llm", "2", "--exceptions", os.path.join(work, "f3_exc.json"), "--package", pkg, "--out", os.path.join(work, "f3"))
 f3 = out_of(os.path.join(work, "f3"), "changed", "Src", "Form.c")
-check("끄는 방법: --disable-rule R-T2-CRT-SECURE-LOCAL 을 주면 3단계에서도 보안 CRT 변환을 하지 않음. 예외 파일로 줄 단위로도 뺄 수 있음",
-      not f2 and code == 0 and "    strcpy( buf , \"abc\" );" in f3 and "sprintf_s(buf, sizeof(buf)," in f3)
+check("(0.15.0 기능보류:1130) --disable-rule, --exceptions 는 명령줄에서 뺐다(입력 오류)",
+      not f2 and code == 2 and code3 == 2 and not f3 and "--exceptions" in t3)
 c_r, t_r = cli("rules", "--from-vs", "2010", "--to-vs", "2022")
 c_r2, t_r2 = cli("rules", "--from-vs", "2010", "--to-vs", "2022", "--compat-llm", "2")
 line1 = next((l for l in t_r.split("\n") if l.startswith("R-T2-CRT-SECURE-LOCAL")), "")
@@ -343,7 +344,7 @@ def rd_responder(user):
 
 
 m = Mock(rd_responder)
-code, _t = cli(*BASE, "--compat-llm", "3", "--package", pkg, "--llm-endpoint", m.url, "--out", os.path.join(work, "rd"))
+code, _t = cli(*BASE, "--compat-llm", "3", "--fix-level", "1", "--package", pkg, "--llm-endpoint", m.url, "--out", os.path.join(work, "rd"))
 m.close()
 src, report = out_of(os.path.join(work, "rd"), "changed", "Src", "mes_send.c"), out_of(os.path.join(work, "rd"), "report.md")
 got_lines = src.split("\r\n")
@@ -354,7 +355,7 @@ check("실코드 결함: 3단계는 남은 줄을 sLLM 에 보내지만, 실제 
       and "보안 함수로 바꾼 꼴을 받을 수 없다" in man_rd)
 check("실코드 결함: 결과에서 바뀐 줄은 지역 배열의 strcpy 하나뿐이고, 나머지 줄은 원본과 같음"
       "(0.14.5: 크기를 증명하지 못한 필드 2곳은 보류(추적 안내), 보안 함수 꼴이 없는 5곳(strncpy, strncat, fopen)은 '설정으로 해결')",
-      "## 보류: 안전성을 증명하지 못해 원래 코드를 그대로 둔 줄(2건)" in man_rd and "--scrt-track member=true" in man_rd
+      "## 보류: 안전성을 증명하지 못해 원래 코드를 그대로 둔 줄(2건)" in man_rd and "따라가 볼 수 있다: --fix-level 3, 위험도 중간" in man_rd
       and "## 설정으로 해결되는 줄(수동 검토에서 뺌, 5건)" in man_rd and [i for i, (a, b) in enumerate(zip(RD, got_lines)) if a != b] == [RD.index("    strcpy(path, \"D:\\\\MES\\\\\");")]
       and "    strcpy_s(path, sizeof(path), \"D:\\\\MES\\\\\");" in got_lines)
 

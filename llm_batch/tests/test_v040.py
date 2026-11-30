@@ -15,6 +15,7 @@ import argparse, json, os, shutil, subprocess, sys
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+import vtest_shim  # noqa: F401  (0.15.0) --out 을 시험 전용 환경변수로
 
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
@@ -97,7 +98,7 @@ n_on = lambda **kw: sum(1 for r in V.RULES if V.rule_state(r, env(**kw))[0])
 print("켜지는 규칙 수: 2008->2022 %d개, 2015->2022 %d개, 2015->2022(c++17, 준수 모드) %d개, 2008->2022(x64) %d개"
       % (n_on(), n_on(f=2015), n_on(f=2015, std="c++17", conformance="on"), n_on(platform="x64")))
 # ------------------------------------------------------------------ 3. 환경값
-e20 = V.build_env(argparse.Namespace(from_vs="2015", to_vs="2022", cpp_standard="c++20"))
+e20 = V.build_env(argparse.Namespace(from_vs="2015", to_vs="2022", to_cpp="c++20"))
 check("c++20 이상이면 준수 모드를 켠 것으로 처리", e20["conformance"] == "on")
 
 

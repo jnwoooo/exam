@@ -2,6 +2,7 @@
 import argparse, json, os, shutil, sys, threading, time
 sys.path.insert(0, sys.argv[1])
 import vupdate as V
+import vtest_shim  # noqa: F401  (0.15.0) 옛 시험은 옛 기본값으로
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 work = sys.argv[2]
@@ -41,7 +42,7 @@ class H(BaseHTTPRequestHandler):
 
 srv = HTTPServer(("127.0.0.1", 0), H)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
-ns = argparse.Namespace(package=pkg, request=None, from_vs="2008", to_vs="2022", platform="x64", compat_llm=True, cpp_standard=None,
+ns = argparse.Namespace(package=pkg, request=None, from_vs="2008", to_vs="2022", platform="x64", compat_llm=True, to_cpp=None,
                         server_config=None, rules=None, out=os.path.join(work, "runs"), dry_run=False, resume=None,
                         until=None, max_parallel=2, no_compile=False,
                         llm_endpoint="http://127.0.0.1:%d/v1" % srv.server_address[1])

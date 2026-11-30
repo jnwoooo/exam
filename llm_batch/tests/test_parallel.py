@@ -8,6 +8,7 @@
   4. CP949 와 CRLF 가 유지된다.
 """
 import hashlib, json, os, shutil, subprocess, sys, threading, time
+import vtest_shim  # noqa: F401  (0.15.0) --out 을 시험 전용 환경변수로
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])

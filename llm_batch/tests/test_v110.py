@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+import vtest_shim  # noqa: F401  (0.15.0) 옛 시험은 옛 기본값으로
 
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
@@ -143,7 +144,7 @@ def run(tag, **over):
 # ---------------------------------------------------------------- 1. false(기본)
 r0 = run("off")
 check("false(기본): 설정에서도 꺼져 있고, 정의를 찾지 못한 4곳을 모두 수동 검토로 둠", r0["opt"] is False and len(r0["manual"]) == 4 and not r0["edits"])
-check("false: 사유에 찾지 못한 이름과 --force-fix true 의 안내", all("요청한 정의를 찾지 못함(EXT_T)" in m["note"] and "--force-fix true" in m["note"] for m in r0["manual"]))
+check("false: 사유에 찾지 못한 이름과 --fix-level 3 의 안내(0.15.0)", all("요청한 정의를 찾지 못함(EXT_T)" in m["note"] and "--fix-level 3" in m["note"] for m in r0["manual"]))
 check("false: 정의 없이 다시 묻지 않음", not any("정의는 패키지 안에서 찾을 수 없다" in p for p in mock.prompts))
 
 # ---------------------------------------------------------------- 2~4. true
@@ -156,14 +157,14 @@ check("true: 기대지 않는 수정은 받아 들어감(FnOk)", fixed["FnOk"] i
 check("true: sizeof(정의를 모르는 이름)을 새로 쓴 블록은 받지 않고, 사유를 붙여 다시 물은 뒤의 수정이 들어감(FnBad)",
       "sizeof(EXT_T)" not in r1["src"] and fixed["FnBad"] in r1["src"]
       and any("정의를 모르는 EXT_T 에 sizeof 을(를) 새로 썼다" in p for p in mock.prompts)
-      and "수정 블록 기각(--force-fix)" in r1["log"])
+      and "수정 블록 기각(정의 없이 수정)" in r1["log"])
 check("true: 받은 수정 2건에 '근거 없이 강제 수정' 표시", len(r1["edits"]) == 2 and all("근거 없이 강제 수정(정의를 찾지 못함: EXT_T)" in e["note"] for e in r1["edits"]))
-check("true: 보고서 7절에 강제 수정을 따로 셈", "**근거 없이 강제 수정한 것 2건(--force-fix true).**" in r1["report"])
+check("true: 보고서 7절에 강제 수정을 따로 셈", "**근거 없이 강제 수정한 것 2건(--fix-level 3).**" in r1["report"])
 again = [m for m in r1["manual"] if "또 정의를 요청함" in m["note"]]
 no = [m for m in r1["manual"] if "정의(EXT_T)를 찾지 못한 채 물었고 sLLM 이 고치지 않음" in m["note"]]
 check("true: 다시 물었는데 또 정의를 요청하면 수동 검토(FnAgain). NO_CHANGE 도 건너뜀으로 두지 않고 수동 검토(FnNo. 정의가 없어서 못 고쳤을 수 있다)",
       len(again) == 1 and len(no) == 1 and len(r1["manual"]) == 2 and "    CopyVal(szOut, p);\n    return 1;" in r1["src"])
-check("true: 로그에 정의 없이 다시 묻는다는 줄", "요청한 정의 EXT_T 를 찾지 못해 정의 없이 다시 묻습니다(--force-fix true)" in r1["log"])
+check("true: 로그에 정의 없이 다시 묻는다는 줄", "요청한 정의 EXT_T 를 찾지 못해 정의 없이 다시 묻습니다(--fix-level 3)" in r1["log"])
 
 # ---------------------------------------------------------------- 5. 단위: 블록 검사
 t = {"forced": ["EXT_T", "pRec"]}
@@ -181,12 +182,12 @@ class _C:
         self.opts, self.cfg = {"force_fix": opt}, {"limits": ({"force_fix": cfg} if cfg is not None else {})}
 
 
-check("값의 우선순위: 명령줄 > 설정 limits.force_fix > 끔",
+check("값의 우선순위(0.15.0): 명령줄의 --fix-level > 설정 limits.force_fix > 단계의 값(기본 3 은 켬)",
       [V.force_fix_on(_C(o, c)) for o, c in ((None, None), (None, True), (None, "true"), (False, True), (True, False), (None, "false"))]
-      == [False, True, True, False, True, False])
-saved = V.collect_opts(V._selftest_ns(os.path.join(work, "x"), pkg, "", force_fix="true"))
+      == [True, True, True, False, True, False])
+saved = V.collect_opts(V._selftest_ns(os.path.join(work, "x"), pkg, "", fix_level="3"))
 again = V.collect_opts(V._selftest_ns(os.path.join(work, "x"), pkg, ""), saved)
-again2 = V.collect_opts(V._selftest_ns(os.path.join(work, "x"), pkg, "", force_fix="false"), saved)
+again2 = V.collect_opts(V._selftest_ns(os.path.join(work, "x"), pkg, "", fix_level="1"), saved)
 check("이어서 실행: 다시 주지 않으면 처음 실행의 값, 다시 주면 그 값", saved["force_fix"] is True and again["force_fix"] is True and again2["force_fix"] is False)
 
 mock.srv.shutdown()

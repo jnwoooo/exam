@@ -5,11 +5,11 @@
       불합격 파일의 수정 취소)만 본다. Visual Studio 탐지와 cl 호출 자체는 Windows PC 에서 따로 확인해야 한다.
 
 확인하는 것
-  1. 변경 파일의 컴파일 검사가 동시에 돌아가고, 동시 수가 설정을 넘지 않는다.
+  1. (0.15.0) 컴파일 검사는 하나씩 돈다(--compile-parallel 을 없앴다).
   2. 원본에도 있던 오류는 새 오류로 치지 않는다(검증 수준 L3 통과).
   3. 수정 때문에 새 오류가 생긴 파일은 수정을 취소하고 수동 검토로 보낸다.
   4. 플랫폼이 x64 면 x64 용 환경으로 검사한다.
-  5. --compile-parallel 1 이면 한 번에 하나씩 돈다.
+  5. x86 이면 x86 용 환경으로 검사한다.
 """
 import os as _os
 _os.environ['VUPDATE_KEEP_WORK'] = '1'   # (0.14.2) 끝난 실행의 snapshot, work 를 들여다보는 시험
@@ -18,6 +18,7 @@ import os, shutil, sys, threading, time
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+import vtest_shim  # noqa: F401  (0.15.0) 옛 시험은 옛 기본값으로
 
 shutil.rmtree(work, ignore_errors=True)
 pkg = os.path.join(work, "CL_PKG")
@@ -72,22 +73,22 @@ def run(**over):
 
 
 checks = []
-code, files, ver, ctx = run(compile_parallel=4, platform="x64")
+code, files, ver, ctx = run(platform="x64")
 good = [files.get("Src/Good%d.cpp" % i) for i in range(5)]
 bad_txt = V.read_bytes(os.path.join(ctx.run_dir, "work", "merged", "Src", "Bad.cpp")).decode("cp949")
 good_txt = V.read_bytes(os.path.join(ctx.run_dir, "out", "changed", "Src", "Good0.cpp")).decode("cp949")
 print("파일 상태:", files)
 print("컴파일 호출 %d회, 동시에 돈 최대 수 %d, 대상 %s" % (stat["n"], stat["max"], sorted(stat["arch"])))
 checks.append(("환경 등급이 '나'로 판정되어 컴파일 검사가 수행됨", ctx.grade == "나" and len(ver) >= 6))
-checks.append(("컴파일 검사가 동시에 돌고 동시 수가 설정(4)을 넘지 않음", 2 <= stat["max"] <= 4))
+checks.append(("(0.15.0) 컴파일 검사는 한 번에 하나씩", stat["max"] == 1))
 checks.append(("원본에도 있던 오류는 새 오류로 치지 않음(변경됨, 검증 L3)", all(g == ("변경됨", "L3") for g in good)
                and "_strdup(s)" in good_txt))
 checks.append(("새 오류가 생긴 파일은 수정을 취소하고 수동 검토로 보냄", files.get("Src/Bad.cpp", ("",))[0] == "수동검토"
                and "return strdup(s);" in bad_txt and any(v[0] == "Src/Bad.cpp" and "불합격" in v[2] for v in ver)))
 checks.append(("플랫폼 x64 면 x64 용 환경으로 검사", stat["arch"] == {"x64"}))
 checks.append(("파일마다 원본과 결과를 한 번씩만 검사(12회)", stat["n"] == 12))
-code, files, ver, ctx = run(compile_parallel=1)
-checks.append(("--compile-parallel 1 이면 한 번에 하나씩 검사", stat["max"] == 1 and stat["arch"] == {"x86"}))
+code, files, ver, ctx = run()
+checks.append(("플랫폼을 주지 않으면 x86 용 환경으로 하나씩 검사", stat["max"] == 1 and stat["arch"] == {"x86"}))
 code, files, ver, ctx = run(no_compile=True)
 checks.append(("--no-compile 이면 컴파일 검사를 하지 않음(검증 L2)", stat["n"] == 0 and files.get("Src/Bad.cpp") == ("변경됨", "L2")))
 
