@@ -261,9 +261,9 @@ def retry(tag, base, mock, keep=True, **over):
     finally:
         if keep and os.path.isdir(bak) and not os.path.isdir(snap):
             shutil.move(bak, snap)
-            mv = os.path.join(base, V.RETRY_MOVED)
-            if os.path.isfile(mv):
-                os.remove(mv)
+        mv = os.path.join(base, V.RETRY_MOVED)
+        if keep and os.path.isfile(mv):                         # (0.14.2) 끝난 실행은 스냅샷을 지우므로, 밀어내기 표시만 지워 같은 기준으로 다시 시험한다
+            os.remove(mv)
 
 
 def _retry(tag, base, mock, **over):

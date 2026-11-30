@@ -10,6 +10,8 @@
   5. --backups keep 이면 전과 같이 전부 처리한다
 예제는 합성 코드다. 실제 패키지의 이름 붙이는 방식이 다르면 판정이 달라질 수 있다.
 """
+import os as _os
+_os.environ['VUPDATE_KEEP_WORK'] = '1'   # (0.14.2) 끝난 실행의 snapshot, work 를 들여다보는 시험
 import json, os, shutil, sqlite3, subprocess, sys
 
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])

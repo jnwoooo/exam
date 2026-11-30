@@ -260,9 +260,9 @@ def retry(tag, base, mock, keep=True, **over):
     finally:
         if keep and os.path.isdir(bak) and not os.path.isdir(snap):
             shutil.move(bak, snap)
-            mv = os.path.join(base, V.RETRY_MOVED)
-            if os.path.isfile(mv):
-                os.remove(mv)
+        mv = os.path.join(base, V.RETRY_MOVED)
+        if keep and os.path.isfile(mv):                         # (0.14.2) 끝난 실행은 스냅샷을 지우므로, 밀어내기 표시만 지워 같은 기준으로 다시 시험한다
+            os.remove(mv)
 
 
 def _retry(tag, base, mock, **over):
@@ -507,14 +507,17 @@ check("입력 오류: 어느 경우에도 새 폴더를 만들지 않음", runs_
 # =========================================================== 7. 옵션: 바꿀 수 있는 것만 바뀜, 원본이 바뀌면 알림
 mark(base["run"], {t_f2: ("", ""), t_f5: ("확인함", "")})
 V.write_bytes(os.path.join(pkg, "Src", "A.cpp"), (SRC + "// 사람이 고침\n").replace("\n", "\r\n").encode("cp949"))
+before6 = runs_of(base["run"])
+e6 = retry_err(base["run"], compat_llm=1, ask=["다른 요청"], max_calls=7)
+V.write_bytes(os.path.join(pkg, "Src", "A.cpp"), SRC.replace("\n", "\r\n").encode("cp949"))
+check("원본 변경: 스냅샷을 지운 끝난 실행은 원본에서 다시 만드는데, 원본이 바뀌었으면 재처리하지 않고 바뀐 파일을 알림(새 폴더 없음)",
+      e6 and "원본 패키지가 기준 실행 뒤에 바뀌어 재처리할 수 없습니다" in e6 and "Src/A.cpp" in e6 and runs_of(base["run"]) == before6)
 r6 = retry("r6", base["run"], m, compat_llm=1, ask=["다른 요청"], max_calls=7)
 o6 = json.load(open(os.path.join(r6["run"], "run.json"), encoding="utf-8"))["opts"]
-V.write_bytes(os.path.join(pkg, "Src", "A.cpp"), SRC.replace("\n", "\r\n").encode("cp949"))
 check("옵션: --compat-llm 은 기준 값으로 되돌리고 알림, --ask 는 쓰지 않는다고 알림, --max-calls 는 바뀜",
       o6["compat_llm"] == 3 and o6["max_calls"] == 7 and "compat_llm 를 바꿀 수 없습니다" in r6["log"] and "--ask 를 쓰지 않습니다" in r6["log"])
-check("원본 변경: 기준 실행 뒤 바뀐 원본 파일을 로그와 보고서에 알림(결과는 스냅샷으로 만듦)",
-      "원본 패키지가 기준 실행 뒤에 바뀐 파일 1개: Src/A.cpp" in r6["log"] and "원본이 기준 실행 뒤에 바뀐 파일 1개" in r6["report"]
-      and "사람이 고침" not in (changed(r6, "Src/A.cpp") or ""))
+check("원본에서 다시 만든 스냅샷으로 재처리함(실행이 끝나 새 폴더의 snapshot, work 도 지움)",
+      r6["code"] in (V.EXIT_OK, V.EXIT_REVIEW) and not os.path.isdir(os.path.join(r6["run"], "snapshot")) and not os.path.isdir(os.path.join(r6["run"], "work")))
 m.close()
 
 # =========================================================== 8. F1(보내지 못함): 예산으로 남은 것만 보냄

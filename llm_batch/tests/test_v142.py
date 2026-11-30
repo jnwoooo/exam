@@ -261,9 +261,9 @@ def retry(tag, base, mock, keep=True, **over):
     finally:
         if keep and os.path.isdir(bak) and not os.path.isdir(snap):
             shutil.move(bak, snap)
-            mv = os.path.join(base, V.RETRY_MOVED)
-            if os.path.isfile(mv):
-                os.remove(mv)
+        mv = os.path.join(base, V.RETRY_MOVED)
+        if keep and os.path.isfile(mv):                         # (0.14.2) 끝난 실행은 스냅샷을 지우므로, 밀어내기 표시만 지워 같은 기준으로 다시 시험한다
+            os.remove(mv)
 
 
 def _retry(tag, base, mock, **over):
@@ -492,21 +492,24 @@ e4 = retry_err(fork4, retry_list=os.path.join(work, "l4.md"))
 check("4 재처리 불가 주제에 '예'를 적어도 다시 하지 않음(고른 주제가 없음)", e4 and "고른 주제가 없습니다" in e4)
 shutil.rmtree(fork4, ignore_errors=True)
 
-# =========================================================== 5. 51 밀어내기
+# =========================================================== 5. 51 밀어내기 + 끝난 실행의 정리
 fork5 = BASE1.replace("runs", "runs5")
 shutil.copytree(BASE1, fork5)
+check("5 끝난 실행은 snapshot, work 를 지움(결과 out, state.db, 로그는 남김)",
+      not os.path.isdir(os.path.join(BASE1, "snapshot")) and not os.path.isdir(os.path.join(BASE1, "work"))
+      and os.path.isdir(os.path.join(BASE1, "out")) and os.path.isfile(os.path.join(BASE1, "state.db")))
 m = Mock(lambda u: intents_for(INT1)(u) if "[요청 원문]" in u else "NO_CHANGE")
 r5 = retry("r5", fork5, m, keep=False, retry_list=mark(fork5, {tfail: ("예", None)}, path=os.path.join(work, "l5.md")))
-check("5 재처리가 끝나면 기준 폴더의 스냅샷을 지우고 다음 폴더를 적은 표시를 둠(결과는 남김)",
-      not os.path.isdir(os.path.join(fork5, "snapshot")) and os.path.isfile(os.path.join(fork5, V.RETRY_MOVED))
-      and r5["run"] in open(os.path.join(fork5, V.RETRY_MOVED), encoding="utf-8").read() and os.path.isdir(os.path.join(fork5, "out"))
-      and os.path.isdir(os.path.join(r5["run"], "snapshot")))
+check("5 재처리: 스냅샷을 원본 패키지에서 다시 만들어 끝까지 돌고, 결과는 기준과 같음(NO_CHANGE)",
+      r5["code"] in (V.EXIT_OK, V.EXIT_REVIEW) and changed(r5, "Src/K.cpp") == k0 and "재처리는 원본 패키지에서" in r5["log"])
+check("5 재처리가 끝나면 기준 폴더에 다음 폴더를 적은 표시를 둠", os.path.isfile(os.path.join(fork5, V.RETRY_MOVED))
+      and r5["run"] in open(os.path.join(fork5, V.RETRY_MOVED), encoding="utf-8").read())
 e5 = retry_err(fork5, retry_list=mark(fork5, {tfail: ("예", None)}, path=os.path.join(work, "l5b.md")))
 check("5 밀려난 폴더로 재처리하면 마지막 폴더를 알려 주고 멈춤", e5 and "가장 마지막 실행 폴더" in e5 and r5["run"] in e5)
 tp5, _l = topics(r5)
 t5 = next(iter(tp5), None)
 r5b = retry("r5b", r5["run"], m, keep=False, retry_list=mark(r5["run"], {t5: ("예", None)}, path=os.path.join(work, "l5c.md"))) if t5 else None
-check("5 마지막 폴더로는 다시 재처리됨(이어 밀어내기)", r5b and not os.path.isdir(os.path.join(r5["run"], "snapshot")) and os.path.isdir(os.path.join(r5b["run"], "snapshot")))
+check("5 마지막 폴더로는 다시 재처리됨(이어 밀어내기)", r5b and r5b["code"] in (V.EXIT_OK, V.EXIT_REVIEW) and os.path.isfile(os.path.join(r5["run"], V.RETRY_MOVED)))
 fork5c = BASE1.replace("runs", "runs5c")
 shutil.copytree(BASE1, fork5c)
 orig_s8 = V.STAGE_FUNCS["S8"]
@@ -516,7 +519,15 @@ try:
 finally:
     V.STAGE_FUNCS["S8"] = orig_s8
 m.close()
-check("5 재처리가 단계 오류로 멈추면 기준 폴더의 스냅샷을 지우지 않음", r5c["code"] == V.EXIT_FAIL and os.path.isdir(os.path.join(fork5c, "snapshot")))
+check("5 단계 오류로 멈춘 실행은 snapshot, work 를 남기고(원인을 볼 재료), 기준 폴더도 밀어내지 않음",
+      r5c["code"] == V.EXIT_FAIL and os.path.isdir(os.path.join(r5c["run"], "snapshot")) and os.path.isdir(os.path.join(r5c["run"], "work"))
+      and not os.path.isfile(os.path.join(fork5c, V.RETRY_MOVED)))
+os.environ["VUPDATE_KEEP_WORK"] = "1"
+m = Mock(lambda u: intents_for(INT1)(u) if "[요청 원문]" in u else "NO_CHANGE")
+b5k = run("b5k", pkg1, m, ask=[ASK_MK, ASK_WL], no_compile=True, server_config=CFG1)
+m.close()
+del os.environ["VUPDATE_KEEP_WORK"]
+check("5 VUPDATE_KEEP_WORK(또는 limits.keep_work)면 snapshot, work 를 남김", os.path.isdir(os.path.join(b5k["run"], "snapshot")) and os.path.isdir(os.path.join(b5k["run"], "work")))
 
 # =========================================================== 6. 52 컴파일 기록: 처음 실행에서도 다시 씀, 원본에 있던 오류
 if HAVE_GXX:

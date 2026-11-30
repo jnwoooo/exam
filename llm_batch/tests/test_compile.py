@@ -11,6 +11,8 @@
   4. 플랫폼이 x64 면 x64 용 환경으로 검사한다.
   5. --compile-parallel 1 이면 한 번에 하나씩 돈다.
 """
+import os as _os
+_os.environ['VUPDATE_KEEP_WORK'] = '1'   # (0.14.2) 끝난 실행의 snapshot, work 를 들여다보는 시험
 import os, shutil, sys, threading, time
 
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])

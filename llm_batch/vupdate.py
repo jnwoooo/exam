@@ -469,6 +469,7 @@ DEFAULT_SERVER = {
         "chunk_head_lines": 25,      # 뒤 조각에 참고로 붙이는 함수 앞부분 줄 수
         "compile_timeout_sec": 180,
         "compile_parallel": 0,       # 컴파일 검사 동시 수. 0 이면 CPU 수에 맞춘다(--compile-parallel 로도 지정)
+        "keep_work": False,          # (0.14.2) 끝난 실행의 snapshot, work 를 남긴다. 기본은 지운다(문제를 직접 컴파일해 볼 때만 true)
     },
     "compile": {"mode": "changed"},  # off | changed (변경 파일만 검사)
 }
@@ -15621,8 +15622,8 @@ def _retry_list_text(ctx, topics):
          "- 다시 물을 때 코드 조각은 이 실행에서 고친 뒤의 모습이다(이미 고친 줄은 그대로 두고 실패한 곳만 고치게 한다). "
          "다시 물은 답이 실패하면 이 실행의 결과가 그대로 남는다.",
          "- `- diff 함께:` 를 `예` 로 하면 그 조각에서 이미 바꾼 줄(전→후)도 참고로 함께 보낸다. `아니오`(기본)는 고친 뒤의 코드만 보낸다. F5 에는 쓰지 않는다.",
-         "- 그다음: `vupdate run --retry \"%s\"`. 결과는 새 실행 폴더에 나온다. 재처리가 끝나면 이 폴더의 스냅샷은 지우고(결과는 남김) "
-         "다음 재처리는 새 폴더로 한다." % ctx.run_dir,
+         "- 그다음: `vupdate run --retry \"%s\"`. 결과는 새 실행 폴더에 나온다. 다음 재처리는 그 새 폴더로 한다(밀어내기). "
+         "끝난 실행은 snapshot, work 를 지우므로, 재처리는 원본 패키지에서 스냅샷을 다시 만든다. 원본이 이 실행 뒤에 바뀌었으면 재처리할 수 없다." % ctx.run_dir,
          "- 구분: " + ", ".join("%s %s" % kv for kv in RETRY_CATS.items()), ""]
     if not topics:
         L += ["다시 처리할 실패가 없다.", ""]
@@ -15735,16 +15736,20 @@ def _retry_open_base(base, list_path):
     if info.get("dry_run"):
         raise UserInputError("탐지만 한 실행(--dry-run)은 재처리할 수 없습니다: %s" % base)
     done = _retry_ro_meta(db, "stages_done", []) or []
-    if not os.path.isdir(os.path.join(base, "snapshot")):      # (0.14.2) 51: 뒤의 재처리가 이 폴더를 밀어냈다
-        mv = os.path.join(base, RETRY_MOVED)
-        nxt = read_bytes(mv).decode("utf-8", "replace").strip().splitlines()[0] if os.path.isfile(mv) else ""
-        raise UserInputError("이 실행은 뒤의 재처리로 넘어가 스냅샷을 지웠습니다. 가장 마지막 실행 폴더로 재처리하세요%s: %s"
-                             % ((": " + nxt) if nxt else "", base))
+    mv = os.path.join(base, RETRY_MOVED)
+    if os.path.isfile(mv):                                     # (0.14.2) 51: 뒤의 재처리가 이 폴더를 밀어냈다
+        nxt = read_bytes(mv).decode("utf-8", "replace").strip().splitlines()[0]
+        raise UserInputError("이 실행은 뒤의 재처리로 넘어갔습니다. 가장 마지막 실행 폴더로 재처리하세요: %s (이 폴더: %s)" % (nxt, base))
     if "S9" not in done or (_retry_ro_meta(db, "failed_stage", "") or ""):
         raise UserInputError("끝나지 않은 실행은 재처리할 수 없습니다(끝난 단계: %s). 원인을 고친 뒤 새로 실행하세요: %s"
                              % (", ".join(done) or "없음", base))
     topics = _retry_ro_meta(db, "retry_topics", []) or []
     lp = os.path.abspath(list_path) if list_path else os.path.join(base, "out", "retry_list.md")
+    if not os.path.isdir(os.path.join(base, "snapshot")):      # (0.14.2) 끝난 실행은 스냅샷을 지운다. 원본 패키지가 그때와 같아야 다시 만들 수 있다
+        bad = _retry_orig_diff(db, info.get("package") or "")
+        if bad:
+            raise UserInputError("원본 패키지가 기준 실행 뒤에 바뀌어 재처리할 수 없습니다(스냅샷을 지운 실행은 원본에서 다시 만든다). "
+                                 "바뀐 파일 %d개: %s%s. 새로 실행하세요" % (len(bad), ", ".join(bad[:10]), " …" if len(bad) > 10 else ""))
     marks = _retry_parse(lp, topics)
     sel, conf = [], []
     for t in topics:
@@ -15788,22 +15793,56 @@ def _retry_push(ctx):
     기준 폴더에는 다음 폴더를 적은 표시 파일을 둔다. 다음 재처리는 이 새 폴더로 한다. 디스크 정리는 사람이 한다"""
     base = ctx.store.get_meta("retry_base", "") or ""
     snap = os.path.join(base, "snapshot")
-    if not base or os.path.normcase(os.path.abspath(base)) == os.path.normcase(os.path.abspath(ctx.run_dir)) or not os.path.isdir(snap):
+    if not base or os.path.normcase(os.path.abspath(base)) == os.path.normcase(os.path.abspath(ctx.run_dir)):
         return
     if not os.path.isfile(os.path.join(base, "run.json")):
         return                                                 # 실행 폴더가 아닌 곳은 건드리지 않는다
     try:
-        write_text(os.path.join(base, RETRY_MOVED), ctx.run_dir + "\n이 실행의 스냅샷은 위 재처리가 끝나 지웠다. 다음 재처리는 위 폴더로 한다.\n")
-        shutil.rmtree(snap)
-        LOGM.info("재처리: 기준 폴더의 스냅샷을 지웠습니다(밀어내기). 다음 재처리는 이 폴더로 합니다: %s" % ctx.run_dir)
-        LOGM.trace("C44", "밀어내기 지움=%s 다음=%s" % (snap, ctx.run_dir))
+        write_text(os.path.join(base, RETRY_MOVED), ctx.run_dir + "\n이 실행은 위 재처리로 넘어갔다. 다음 재처리는 위 폴더로 한다.\n")
+        if os.path.isdir(snap):                                # keep_work 로 남겨 둔 스냅샷
+            shutil.rmtree(snap)
+        LOGM.info("재처리: 기준 폴더를 밀어냈습니다. 다음 재처리는 이 폴더로 합니다: %s" % ctx.run_dir)
+        LOGM.trace("C44", "밀어내기 기준=%s 다음=%s" % (base, ctx.run_dir))
     except OSError as ex:
         LOGM.warn("재처리: 기준 폴더의 스냅샷을 지우지 못했습니다(%s). 직접 지워도 됩니다: %s" % (ex, snap))
 
 
-def _retry_copy_base(base, new):
-    """기준 실행의 스냅샷, 상태(state.db), 컴파일 기록을 새 폴더로 복사한다. 결과(out), 작업 폴더(work), 로그는 새로 만든다"""
-    shutil.copytree(os.path.join(base, "snapshot"), os.path.join(new, "snapshot"))
+def _retry_orig_files(db):
+    """(0.14.2) 기준 실행이 스냅샷에 복사한 파일(해시를 적어 둔 것): [(경로, 해시)]"""
+    con = sqlite3.connect("file:%s?mode=ro" % db.replace("\\", "/"), uri=True)
+    try:
+        return [(r[0], r[1]) for r in con.execute("SELECT path, sha256 FROM files WHERE sha256 IS NOT NULL AND sha256!=''")]
+    finally:
+        con.close()
+
+
+def _retry_orig_diff(db, package):
+    """(0.14.2) 원본 패키지의 파일이 기준 실행 때와 다른 것(없어짐 포함)의 경로 목록"""
+    bad = []
+    for rel, h in _retry_orig_files(db):
+        fp = os.path.join(package, *rel.split("/"))
+        try:
+            if sha256_bytes(read_bytes(fp)) != h:
+                bad.append(rel)
+        except OSError:
+            bad.append(rel + "(없음)")
+    return bad
+
+
+def _retry_copy_base(base, new, package=""):
+    """기준 실행의 스냅샷, 상태(state.db), 컴파일 기록을 새 폴더로 복사한다. 결과(out), 작업 폴더(work), 로그는 새로 만든다.
+    (0.14.2) 기준 폴더에 스냅샷이 없으면(끝난 실행은 지운다) 원본 패키지에서 같은 파일을 다시 복사한다(해시를 확인한다)"""
+    if os.path.isdir(os.path.join(base, "snapshot")):
+        shutil.copytree(os.path.join(base, "snapshot"), os.path.join(new, "snapshot"))
+    else:
+        bad = []
+        for rel, h in _retry_orig_files(os.path.join(base, "state.db")):
+            data = read_bytes(os.path.join(package, *rel.split("/")))
+            if sha256_bytes(data) != h:
+                bad.append(rel)
+            write_bytes(os.path.join(new, "snapshot", *rel.split("/")), data)
+        if bad:                                                # 확인과 복사 사이에 바뀐 경우
+            raise UserInputError("원본 패키지가 기준 실행 뒤에 바뀌어 재처리할 수 없습니다: %s. 새로 실행하세요" % ", ".join(bad[:10]))
     for f in ("state.db", "compile_cache.json"):
         if os.path.isfile(os.path.join(base, f)):
             shutil.copy2(os.path.join(base, f), os.path.join(new, f))
@@ -16210,6 +16249,27 @@ STAGE_FUNCS = {"S0": s0_prepare, "S1": s1_inventory, "S2": s2_detect, "S3": s3_a
                "S5": s5_impact, "S6": s6_llm, "S7": s7_merge, "S8": s8_verify, "S9": s9_report}
 
 
+def _finish_cleanup(ctx):
+    """(0.14.2) 끝난 실행의 snapshot(원본 사본)과 work(컴파일 검사용 전체 사본)를 지운다. 결과는 out 에 있다.
+    재처리는 snapshot 이 없으면 원본 패키지에서 다시 만든다(해시가 같을 때만). 단계 오류로 멈춘 실행은 여기 오지 않는다(남긴다)"""
+    if (ctx.cfg.get("limits") or {}).get("keep_work") or os.environ.get("VUPDATE_KEEP_WORK"):
+        LOGM.info("설정(limits.keep_work 또는 환경변수 VUPDATE_KEEP_WORK)에 따라 snapshot, work 를 남깁니다: %s" % ctx.run_dir)
+        return
+    gone = []
+    for name in ("work", "snapshot"):
+        p = ctx.p(name)
+        if not os.path.isdir(p):
+            continue
+        try:
+            shutil.rmtree(p)
+            gone.append(name)
+        except OSError as ex:
+            LOGM.warn("끝난 실행의 %s 폴더를 지우지 못했습니다(%s). 직접 지워도 됩니다: %s" % (name, ex, p))
+    if gone:
+        LOGM.info("끝난 실행의 %s 폴더를 지웠습니다(결과는 out). 재처리는 원본 패키지에서 스냅샷을 다시 만듭니다" % ", ".join(gone))
+        LOGM.trace("C44", "정리 지움=%s 실행=%s" % (",".join(gone), ctx.run_dir))
+
+
 def _trace_counts(ctx):
     """(0.14.2) 상태 DB 의 건수(이슈·수정 상태별, 작업, sLLM 호출)"""
     st = ctx.store
@@ -16385,6 +16445,7 @@ def run_pipeline(ctx, plan):
     n_pending = st.one("SELECT COUNT(*) FROM issues WHERE status='pending'") or 0
     _trace_finish(ctx, "끝(%.1f초)" % (time.time() - t_all))
     if ctx.dry_run:
+        _finish_cleanup(ctx)
         LOGM.info("탐지만 수행했습니다 (%.1f초): 처리 대상 이슈 %d건. 건수는 out/report.md 4절 참조"
                   % (time.time() - t_all, n_manual))
         LOGM.info("산출물: %s" % ctx.p("out"))
@@ -16396,6 +16457,7 @@ def run_pipeline(ctx, plan):
     LOGM.info("추적 기록: %s (요약 %s, 표 %s)" % (ctx.p("logs", "trace.log"), ctx.p("logs", "trace_summary.md"), ctx.p("logs", "db")))
     if getattr(ctx, "retry", None):                            # (0.14.2) 51: 끝난 재처리는 기준 폴더의 스냅샷을 지운다(밀어내기)
         _retry_push(ctx)
+    _finish_cleanup(ctx)                                       # (0.14.2) 끝난 실행의 snapshot, work 를 지운다
     n_topics = len(st.get_meta("retry_topics", []) or [])
     if n_topics:
         LOGM.info("재처리 목록: %s (실패 주제 %d개). 다시 할 주제에 '- 다시: 예'를 적고 vupdate run --retry \"%s\""
@@ -16682,7 +16744,7 @@ def _make_ctx(args, need_env=True):
         ctx.run_dir = _new_run_dir(os.path.join(base, ctx.pkg_name), time.strftime("%Y%m%d_%H%M%S"))
     os.makedirs(ctx.run_dir, exist_ok=True)
     if rinfo:
-        _retry_copy_base(rinfo["base"], ctx.run_dir)          # 스냅샷, state.db, 컴파일 기록. 기준 폴더는 읽기만 한다
+        _retry_copy_base(rinfo["base"], ctx.run_dir, ctx.package)   # 스냅샷(없으면 원본에서 다시), state.db, 컴파일 기록
     _SINK.open(ctx.p("logs", "run.log"))
     _CASES.open(ctx.p("logs", "review_cases.log"))           # (0.13.0) 실제 시험 뒤 확인할 사례
     _TRACE.open(ctx.p("logs", "trace.log"))                    # (0.14.2) 체크포인트 기록
@@ -17664,7 +17726,8 @@ def build_parser():
     r.add_argument("--retry", help="(0.14.0) 끝난 실행 폴더. 그 실행의 out/retry_list.md 에서 '- 다시: 예'로 고른 실패 주제만 sLLM 에 다시 묻는다. "
                         "결과는 새 실행 폴더(기준 폴더 이름_r1, _r2 …)에 나온다. 패키지, 환경값, 요청, 옵션은 기준 실행의 값을 쓴다"
                         "(바꿀 수 있는 것: --max-calls, --max-parallel, --compile-parallel, --llm-endpoint. "
-                        "--impact, --force-fix 는 다시 묻는 곳에만 쓴다(설정 때문에 막힌 F6 주제). 끝나면 이 폴더의 스냅샷은 지운다)")
+                        "--impact, --force-fix 는 다시 묻는 곳에만 쓴다(설정 때문에 막힌 F6 주제). "
+                        "스냅샷은 원본 패키지에서 다시 만든다(원본이 바뀌었으면 재처리하지 않는다))")
     r.add_argument("--retry-list", dest="retry_list", help="고친 재처리 목록 파일. 기본은 --retry 폴더의 out/retry_list.md")
     r.add_argument("--no-compile", dest="no_compile", action="store_true", help="컴파일 검사를 하지 않음")
     r.add_argument("--no-llm", dest="no_llm", action="store_true",
