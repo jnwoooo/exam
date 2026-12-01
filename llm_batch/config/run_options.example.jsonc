@@ -1,4 +1,4 @@
-// vupdate 0.15.3 의 run 옵션 예시. Invoke-VupdateJson.ps1 -Options 이 파일 로 실행한다.
+// vupdate 0.15.4 의 run 옵션 예시. Invoke-VupdateJson.ps1 -Options 이 파일 로 실행한다.
 // 꼴: "옵션": 값. 줄 전체가 // 로 시작하는 줄은 설명이다(PowerShell 이 읽기 전에 뺀다. 값 뒤에 // 를 붙이지 않는다).
 // null 이나 "" 는 주지 않은 것이다. 켬/끔 옵션은 true/false. 여러 번 주는 옵션(ask, only)은 글 하나("…") 또는 배열(["…", "…"]).
 // 실행이 끝나면 실행 폴더의 run.json 의 options 에 이번 옵션이 남는다. run.json 을 -Options 로 주면 같은 옵션으로 다시 돈다.
@@ -32,9 +32,6 @@
   //   준수 모드 /permissive- (off, on). 기본 off. --to-cpp c++20 이상이면 on. on 이면 표준에 엄격한 컴파일러 검사(예: 문자열 상수를 char* 에 넣는 코드를 
   //   오류로)로 확인하고 그 규칙이 켜진다
   "conformance": null,
-  // --charset
-  //   문자셋(keep, mbcs, unicode). 기본 keep
-  "charset": null,
   // --deprecated
   //   사용 중단 경고 처리(fix: 코드를 고친다, suppress: 설정으로 끈다). 기본 fix(0.15.0)
   "deprecated": null,

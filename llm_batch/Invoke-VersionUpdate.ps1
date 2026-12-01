@@ -48,7 +48,6 @@ param(
     [string]$FromCpp,
     [string]$Platform,
     [string]$Conformance,
-    [string]$Charset,
     [string]$Deprecated,
     [string]$FromOs,
     [string]$ToOs,
@@ -96,7 +95,6 @@ if ($ToCpp)       { $a += @("--to-cpp", $ToCpp) }
 if ($FromCpp)     { $a += @("--from-cpp", $FromCpp) }
 if ($Platform)    { $a += @("--platform", $Platform) }
 if ($Conformance) { $a += @("--conformance", $Conformance) }
-if ($Charset)     { $a += @("--charset", $Charset) }
 if ($Deprecated)  { $a += @("--deprecated", $Deprecated) }
 if ($FromOs)      { $a += @("--from-os", $FromOs) }
 if ($ToOs)        { $a += @("--to-os", $ToOs) }

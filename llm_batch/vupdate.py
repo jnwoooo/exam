@@ -140,7 +140,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.15.3"
+VERSION = "0.15.4"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -533,7 +533,7 @@ def _parse_vs(value, label):
     return year
 
 
-_COMPILER_KEYS = {"vs", "toolset", "cpp_standard", "conformance", "platform", "charset"}
+_COMPILER_KEYS = {"vs", "toolset", "cpp_standard", "conformance", "platform"}
 
 
 ENV_AXES = (("os", "OS"), ("db", "DB"))        # 컴파일러 말고 원본/대상을 받는 환경값(키, 표시 이름). 축을 늘리려면 여기와 명령줄 인자에 더한다
@@ -560,7 +560,7 @@ def build_env(args):
         t["vs"] = args.to_vs
     if getattr(args, "to_cpp", None):           # (0.15.0) --cpp-standard 를 --to-cpp 로 바꿨다. 값을 넣는 키는 그대로 cpp_standard
         t["cpp_standard"] = args.to_cpp
-    for key in ("platform", "conformance", "charset"):
+    for key in ("platform", "conformance"):                    # (0.15.4) --charset 를 없앴다(컴파일 검사는 프로젝트의 문자 집합을 쓴다)
         if getattr(args, key, None):
             t[key] = getattr(args, key)
     if getattr(args, "deprecated", None):
@@ -617,7 +617,7 @@ def build_env(args):
         "from_std": from_std,            # (0.15.0) 원본 언어 표준(--from-cpp). VS2013 이전이면 None
         "conformance": pick(t, "conformance", ["off", "on"], "off"),
         "platform": pick(t, "platform", ["keep", "x86", "x64"], "keep"),
-        "charset": pick(t, "charset", ["keep", "mbcs", "unicode"], "keep"),
+        "charset": "keep",               # (0.15.4) 옵션을 없앴다. 프로젝트의 문자 집합(MBCS/유니코드) 설정을 그대로 쓴다
         "policy": {"deprecated_warnings": pick(pol, "deprecated_warnings", ["suppress", "fix"], "fix")},   # (0.15.0) 기본 fix
         # OS 와 DB 의 원본/대상(선택). 제품 이름과 판을 글로 적는다(예: "Windows 7", "Oracle 19c"). 쓰이는 곳:
         # 모든 sLLM 요청의 [환경], 보고서, WINVER 를 올릴 값(to_os), 규칙의 발동 조건(when 의 os, db, os_changed, db_changed)
@@ -635,9 +635,9 @@ def build_env(args):
         env["conformance"] = "on"
         LOGC.warn("언어 표준 %s 은(는) 준수 모드(/permissive-)를 함께 켠다(VS2019 16.11 부터). 준수 모드를 켠 것으로 처리한다. "
                   "끄려면 프로젝트에 /permissive 를 따로 줘야 한다" % std)
-    LOGC.info("환경값 확정: VS %d(%s) -> VS %d(%s), 언어 표준 %s, 준수 모드 %s, 플랫폼 %s, 문자셋 %s, "
+    LOGC.info("환경값 확정: VS %d(%s) -> VS %d(%s), 언어 표준 %s, 준수 모드 %s, 플랫폼 %s, "
               "deprecated 경고 %s" % (from_vs, env["from_toolset"], to_vs, toolset, std_text(env),
-                                    env["conformance"], env["platform"], env["charset"],
+                                    env["conformance"], env["platform"],
                                     env["policy"]["deprecated_warnings"]))
     return env
 
@@ -658,7 +658,6 @@ def env_summary_lines(env):
         "C++ 언어 표준: %s" % std_text(env),
         "준수 모드(/permissive-): %s" % env["conformance"],
         "플랫폼: %s" % env["platform"],
-        "문자셋: %s" % env["charset"],
         "deprecated 경고 처리: %s" % env["policy"]["deprecated_warnings"],
     ]
     for key, label in ENV_AXES:
@@ -4210,6 +4209,7 @@ def resolve_project_includes(ctx, projects):
                 rel += [x for x in rr if x not in rel]
                 ab += [x for x in aa if x not in ab]
             c["inc_rel"], c["inc_abs"], c["inc_skip"], c["sln_dirs"] = rel, ab, skip, slns
+            c["inc_own"] = list(rel)                           # (0.15.4) 이 구성만의 폴더(헤더 자동 추가가 구성마다 실제 경로를 본다)
         for c in cfgs:                                         # 다른 구성의 폴더를 뒤에 붙인다
             for o in cfgs:
                 if o is not c:
@@ -4271,12 +4271,13 @@ def project_checks(projects):
     return list(found.values())
 
 
-def cl_flags_for(env, cfg, proj_dir, alt_dir=None, extra_dirs=(), roots=None):
+def cl_flags_for(env, cfg, proj_dir, alt_dir=None, extra_dirs=(), roots=None, tu=None):
     """프로젝트 구성에서 cl 옵션을 만든다.
     alt_dir: 원본 패키지에서의 프로젝트 폴더. 상대 include 경로를 스냅샷 기준으로 넣은 뒤 원본 기준의 폴더도 더한다(0.10.3).
              스냅샷에는 패키지 폴더 밖의 헤더(..\\..\\Common\\Inc)와 복사하지 않은 파일이 없기 때문이다. 원본은 읽기만 한다.
     extra_dirs: 끝에 더할 폴더(원본에서의 소스 폴더. "../x.h" 꼴의 include 를 찾는다).
-    roots: (0.14.5) (검사할 트리의 루트, 원본 패키지의 루트). 구성에 푼 폴더(inc_rel, inc_abs)가 있으면 그것을 두 루트에 붙여 쓴다."""
+    roots: (0.14.5) (검사할 트리의 루트, 원본 패키지의 루트). 구성에 푼 폴더(inc_rel, inc_abs)가 있으면 그것을 두 루트에 붙여 쓴다.
+    tu: (0.15.4) 컴파일하는 번역 단위(패키지 기준 경로). 그 번역 단위에 자동으로 더한 폴더만 붙인다. None 이면(추정 구성, 헤더) 그 구성의 것을 모두"""
     flags = []
     if env["cpp_standard"]:
         flags.append("/std:" + env["cpp_standard"])
@@ -4308,7 +4309,7 @@ def cl_flags_for(env, cfg, proj_dir, alt_dir=None, extra_dirs=(), roots=None):
         for d in cfg["defines"]:
             if "$(" not in d:
                 flags.append("/D" + d)
-        charset = cfg["charset"] if env["charset"] == "keep" else {"mbcs": "2", "unicode": "1"}[env["charset"]]
+        charset = cfg["charset"]                               # (0.15.4) 프로젝트의 문자 집합 그대로(--charset 를 없앴다)
         if charset == "1":
             flags += ["/DUNICODE", "/D_UNICODE"]
         elif charset == "2":
@@ -4319,7 +4320,10 @@ def cl_flags_for(env, cfg, proj_dir, alt_dir=None, extra_dirs=(), roots=None):
     for d in extra_dirs:
         if d and os.path.isdir(d) and ("/I" + d) not in flags:
             flags.append("/I" + d)
-    auto = (cfg or {}).get("inc_auto") or []
+    c_ = cfg or {}
+    auto = list(c_.get("inc_auto") or [])                      # (0.15.4) 사용자가 지정한 폴더(config/include_dirs.json): 그 구성의 모든 번역 단위
+    extra = (c_.get("inc_auto_any") or []) if tu is None else ((c_.get("inc_auto_tu") or {}).get(norm_rel(tu).lower()) or [])
+    auto += [x for x in extra if x not in auto]                # 근거로 찾은 폴더: 그 번역 단위의 것만
     for rd in auto:                                            # (0.15.2) 자동으로 더한 프로젝트 자체 헤더 폴더: 끝에(이미 풀리는 include 는 그대로)
         a = os.path.normpath(os.path.join(roots[0], *rd.split("/"))) if (roots and rd) else (roots[0] if roots else proj_dir)
         if ("/I" + a) not in flags:
@@ -5624,18 +5628,83 @@ def _proj_inc_dirs(ctx, pf):
                     d = "" if d == "." else d
                     if not d.startswith("..") and d not in dirs:
                         dirs.append(d)
-        for cfg in proj.get("configs") or []:                  # (0.15.2) 자동으로 더한 프로젝트 자체 헤더 폴더
-            dirs += [x for x in cfg.get("inc_auto") or [] if x not in dirs]
+        for cfg in proj.get("configs") or []:                  # (0.15.2) 자동으로 더한 프로젝트 자체 헤더 폴더(분석용: 번역 단위의 것을 모두)
+            dirs += [x for x in (cfg.get("inc_auto") or []) + (cfg.get("inc_auto_any") or []) if x not in dirs]
         t["proj"][pf] = dirs
     return t["proj"][pf]
 
 
+_TU_EXT = (".c", ".cpp", ".cxx", ".cc")
+
+
+def _cfg_own_dirs(cfg, pdir):
+    """(0.15.4) 구성 하나의 include 폴더(패키지 기준). 다른 구성의 폴더는 섞지 않는다(inc_own). 옛 기록이면 inc_rel, 그것도 없으면 includes 를 푼다"""
+    if "inc_own" in cfg:
+        return list(cfg["inc_own"])
+    if "inc_rel" in cfg:
+        return list(cfg["inc_rel"])
+    dirs = []
+    for raw in cfg.get("includes") or []:
+        inc = re.sub(r"\$\((?:ProjectDir|SolutionDir|InputDir)\)", "", norm_rel(raw)).strip('" ')
+        if not inc or "$(" in inc or re.match(r"^(?:[A-Za-z]:|/)", inc):
+            continue
+        for root in ([pdir, ""] if "$(SolutionDir)" in raw else [pdir]):
+            d = posixpath.normpath(posixpath.join(root, inc))
+            d = "" if d == "." else d
+            if not d.startswith("..") and d not in dirs:
+                dirs.append(d)
+    return dirs
+
+
+def _inc_tu_walk(t, angle, tu, idirs, on_missing, limit=40000):
+    """(0.15.4) 번역 단위 tu 를 컴파일러(MSVC)처럼 따라간다.
+    따옴표 include: 적은 파일의 폴더 -> 열려 있는 include 파일들의 폴더(안쪽부터 번역 단위까지) -> /I(idirs, 앞에서부터).
+    <> include: /I 만. 같은 파일은 한 번만 들어간다(#pragma once, include 가드와 같게 본다). #if 로 가린 include 도 본다.
+    풀리지 않으면 on_missing(적은 파일, 글, 꺾쇠인지, 경로, 이미 쓰는 헤더의 폴더)를 부르고, 그것이 파일을 돌려주면 그 파일로 이어 간다
+    (on_missing 이 idirs 끝에 폴더를 더하면 뒤의 include 에도 쓰인다). 돌려주는 값: 풀린 헤더의 폴더(소문자) 집합"""
+    files = t["files"]
+    seen, hdirs, steps = {tu.lower()}, set(), [0]
+
+    def walk(f, stack):
+        if len(stack) > 24:
+            return
+        for hn in t["inc"].get(f, ()):
+            steps[0] += 1
+            if steps[0] > limit:
+                return
+            if not hn or re.match(r"^(?:[A-Za-z]:|/)", hn):
+                continue
+            ang = angle.get((f, hn))
+            search = list(idirs) if ang else [posixpath.dirname(f)] + [posixpath.dirname(x) for x in reversed(stack)] + list(idirs)
+            hit = None
+            for d in search:
+                hit = files.get(posixpath.normpath(posixpath.join(d, hn)).lower())
+                if hit:
+                    break
+            if hit is None:
+                hit = on_missing(f, hn, ang, stack + [f], hdirs)
+                if hit is None:
+                    continue
+            hdirs.add(posixpath.dirname(hit).lower())
+            if hit.lower() not in seen:
+                seen.add(hit.lower())
+                walk(hit, stack + [f])
+    walk(tu, [])
+    return hdirs
+
+
+_INC_TIER = ("프로젝트 항목에 실린 헤더", "이 번역 단위가 이미 쓰는 헤더와 같은 폴더", "프로젝트 폴더 아래")
+
+
 def _inc_autoadd(ctx):
-    """(0.15.2) 프로젝트 자체 헤더 폴더를 찾는다. 프로젝트마다, 그 프로젝트의 파일(과 닿는 헤더)이 적은 따옴표 include 가운데
-    파일의 폴더, 프로젝트 파일들의 폴더, 프로젝트의 /I 어디에서도 풀리지 않는 것을 패키지에서 경로의 끝(include 글 전체)으로 찾는다.
-    백업은 후보에서 뺀다. 근거가 강한 순서(그 프로젝트의 항목에 실린 헤더 -> 프로젝트 폴더 아래)에서 후보가 하나일 때만 그 폴더를
-    그 프로젝트의 /I 끝에 더한다(이미 풀리는 include 의 선택은 바뀌지 않는다). 여럿이거나 근거가 없으면 더하지 않고 보고서에 적는다.
-    모든 폴더를 더하거나, 빈 헤더를 만들거나, include 를 지우지 않는다. config/include_dirs.json({"프로젝트 파일": ["폴더"]})이 있으면 먼저 쓴다"""
+    """(0.15.2, 0.15.4) 프로젝트 자체 헤더 폴더를 찾는다.
+    후보를 찾는 범위와 컴파일러가 실제로 찾는 경로를 나눈다. 프로젝트의 번역 단위(ClCompile 소스)마다, 구성마다 컴파일러의 검색 규칙
+    (_inc_tu_walk: 따옴표는 적은 파일의 폴더 -> 열린 include 의 폴더 -> 그 구성의 /I, <> 는 /I 만)으로 따라가 풀리지 않는 따옴표 include 만 본다.
+    ClInclude 로 실린 헤더와 프로젝트 폴더는 검색 경로가 아니라 후보의 근거다. 후보는 패키지에서 경로의 끝(include 글 전체)이 같은 파일(백업 제외).
+    근거 등급(그 프로젝트의 항목에 실린 헤더 -> 이 번역 단위가 이미 쓰는 헤더와 같은 폴더 -> 프로젝트 폴더 아래)에서 가장 높은 곳의 후보가 하나일 때만
+    그 폴더를 그 번역 단위·구성의 /I 끝에 더한다(이미 풀리는 include 의 선택은 바뀌지 않는다). 다른 프로젝트에만 실린 같은 이름의 헤더는 쓰지 않는다.
+    여럿이거나 근거가 없으면 더하지 않고 보고서에 경로·구성·/I·후보와 등급·까닭을 적는다. 모든 폴더를 더하거나, 빈 헤더를 만들거나, include 를 지우지 않는다.
+    config/include_dirs.json({"프로젝트 파일": [폴더], "프로젝트 파일|구성": [폴더]})이 있으면 먼저 쓴다(그 구성의 모든 번역 단위)"""
     st = ctx.store
     projects = st.get_meta("projects", {}) or {}
     if not projects:
@@ -5644,77 +5713,132 @@ def _inc_autoadd(ctx):
     t = _inc_table(ctx)
     files = t["files"]
     kinds = {r["path"]: r["kind"] for r in st.q("SELECT path, kind FROM files")}
-    angle = {(r["path"], r["header"]): int(r["angle"] or 0) for r in st.q("SELECT path, header, angle FROM includes")}
+    angle = {(r["path"], norm_rel(r["header"]).strip()): int(r["angle"] or 0) for r in st.q("SELECT path, header, angle FROM includes")}
     allp = _projects_all(ctx)
     user = {}
     up = os.path.join(app_dir(), "config", "include_dirs.json")
     if os.path.isfile(up):
         try:
-            user = {norm_rel(k).lower(): [norm_rel(x).strip("/") for x in v] for k, v in load_json(up, "include 폴더").items()
-                    if isinstance(v, list) and not str(k).startswith("_")}
+            for k, v in load_json(up, "include 폴더").items():
+                if isinstance(v, list) and not str(k).startswith("_"):
+                    pk, _sep, ck = str(k).partition("|")
+                    key = norm_rel(pk.strip()).lower() + (("|" + ck.strip().lower()) if ck.strip() else "")
+                    user[key] = [norm_rel(x).strip("/") for x in v]
         except Exception as e:
             LOG1.warn("config/include_dirs.json 을 읽지 못함: %s" % e)
-    added, unres = OrderedDict(), []
+    cand_of = {}
+
+    def cands_for(tail):
+        if tail not in cand_of:
+            cand_of[tail] = sorted(p for low, p in files.items() if (low == tail or low.endswith("/" + tail)) and kinds.get(p) != "backup")
+        return cand_of[tail]
+
+    added, unres = OrderedDict(), OrderedDict()
+    heads = {}
+    n_tu = 0
     for pf, proj in sorted(projects.items()):
         pdir = posixpath.dirname(norm_rel(pf))
         members = [p for low, p in files.items() if pf in (allp.get(low) or [])]
-        if not members:
+        tus = sorted(p for p in members if p.lower().endswith(_TU_EXT))
+        cfgs = proj.get("configs") or []
+        if not tus or not cfgs:
             continue
-        mine = OrderedDict()
-        for d in user.get(norm_rel(pf).lower(), []):
-            mine[d] = {"dir": d, "header": "(사용자 지정)", "file": "", "evidence": "config/include_dirs.json", "from": ""}
-        dirs = list(_proj_inc_dirs(ctx, pf)) + list(mine)
-        src_dirs = sorted({posixpath.dirname(norm_rel(p)) for p in members})
-        todo = set(members)
-        for p in members:
-            if not p.lower().endswith(_HEADER_EXT):
-                todo |= set(_inc_reach(ctx, p))
-        for f in sorted(todo):
-            for h in t["inc"].get(f, ()):
-                hn = norm_rel(h).strip()
-                if not hn or angle.get((f, h)) or re.match(r"^(?:[A-Za-z]:|/)", hn):
-                    continue                                   # <…> 는 시스템 헤더로 보고 다루지 않는다
-                search = [posixpath.dirname(norm_rel(f))] + src_dirs + dirs
-                if any(posixpath.normpath(posixpath.join(d, hn)).lower() in files for d in search):
-                    continue
-                tail = "/".join(x for x in hn.split("/") if x not in ("", ".", "..")).lower()
-                if not tail:
-                    continue
-                cands = sorted(p for low, p in files.items() if (low == tail or low.endswith("/" + tail)) and kinds.get(p) != "backup")
-                if not cands:
-                    continue                                   # 패키지 밖(SDK 등)이나 백업에만 있는 헤더: 막힌 헤더의 보고에서 다룬다
-                tiers = (([p for p in cands if pf in (allp.get(p.lower()) or [])], "프로젝트 항목에 실린 헤더"),
-                         ([p for p in cands if pdir and p.lower().startswith(pdir.lower() + "/")], "프로젝트 폴더 아래"))
-                pick, ev, why = None, "", "후보가 이 프로젝트의 항목에도 프로젝트 폴더 아래에도 없음(다른 프로젝트의 같은 이름일 수 있다)"
-                for tier, label in tiers:
-                    if tier:
-                        if len(tier) == 1:
-                            pick, ev = tier[0], label
-                        else:
-                            why = "%s에 후보가 %d곳이라 하나로 정하지 못함" % (label, len(tier))
-                        break
-                if pick:
-                    d = pick[:len(pick) - len(tail)].rstrip("/")
-                    if d not in dirs:
-                        mine.setdefault(d, {"dir": d, "header": hn, "file": pick, "evidence": ev, "from": f})
-                        dirs.append(d)
-                elif not any(u["project"] == pf and u["header"].lower() == hn.lower() for u in unres):
-                    unres.append({"project": pf, "header": hn, "from": f, "cands": cands, "why": why})
-        if mine:
-            added[pf] = list(mine.values())
-            for cfg in proj.get("configs") or []:
-                cfg["inc_auto"] = [x["dir"] for x in added[pf]]
+        items = OrderedDict()                                  # (폴더, include 글 소문자, 찾은 헤더) -> 항목
+        groups = OrderedDict()                                 # /I 가 같은 구성은 한 번만 따라간다
+        for cfg in cfgs:
+            cname = cfg.get("name") or ""
+            udirs = user.get(norm_rel(pf).lower(), []) + user.get(norm_rel(pf).lower() + "|" + cname.lower(), [])
+            udirs = list(OrderedDict.fromkeys(udirs))
+            cfg["inc_auto"] = udirs
+            cfg["inc_auto_tu"], cfg["inc_auto_any"] = {}, []
+            for d in udirs:
+                it = items.setdefault((d, "(사용자 지정)", ""), {"dir": d, "header": "(사용자 지정)", "file": "", "evidence": "config/include_dirs.json",
+                                                              "from": "", "chain": [], "configs": [], "tus": []})
+                if cname not in it["configs"]:
+                    it["configs"].append(cname)
+            own = _cfg_own_dirs(cfg, pdir)
+            groups.setdefault(tuple(own + [d for d in udirs if d not in own]), []).append(cfg)
+        for base_dirs, gcfgs in groups.items():
+            cnames = [c.get("name") or "" for c in gcfgs]
+            for tu in tus:
+                n_tu += 1
+                idirs = list(base_dirs)
+                tu_add = []
+
+                def miss(f, hn, ang, chain, hdirs, pf=pf, pdir=pdir, idirs=idirs, tu=tu, tu_add=tu_add, cnames=cnames):
+                    if ang:
+                        return None                            # <…> 는 시스템 헤더로 보고 다루지 않는다
+                    tail = "/".join(x for x in hn.split("/") if x not in ("", ".", "..")).lower()
+                    if not tail:
+                        return None
+                    cands = cands_for(tail)
+                    if not cands:
+                        return None                            # 패키지 밖(SDK 등)이나 백업에만 있는 헤더: 막힌 헤더의 보고에서 다룬다
+                    regs = lambda p: allp.get(p.lower()) or []
+                    other = lambda p: bool(regs(p)) and pf not in regs(p)   # 다른 프로젝트에만 실린 헤더
+                    tiers = ([p for p in cands if pf in regs(p)],
+                             [p for p in cands if not other(p) and posixpath.dirname(p).lower() in hdirs],
+                             [p for p in cands if not other(p) and pdir and p.lower().startswith(pdir.lower() + "/")])
+                    pick, ev, why = None, "", "후보가 이 프로젝트의 항목, 이 번역 단위가 쓰는 헤더의 폴더, 프로젝트 폴더 아래 어디에도 없음(다른 프로젝트의 같은 이름일 수 있다)"
+                    for tier, label in zip(tiers, _INC_TIER):
+                        if tier:
+                            if len(tier) == 1:
+                                pick, ev = tier[0], label
+                            else:
+                                why = "%s에 후보가 %d곳이라 하나로 정하지 못함" % (label, len(tier))
+                            break
+                    if pick:
+                        d = pick[:len(pick) - len(tail)].rstrip("/")
+                        if posixpath.normpath(posixpath.join(d, hn)).lower() != pick.lower():
+                            pick, why = None, "include 글에 ../ 가 있어 /I 폴더 하나로 이 후보를 가리킬 수 없음"
+                    if pick:
+                        idirs.append(d)
+                        tu_add.append(d)
+                        it = items.setdefault((d, hn.lower(), pick), {"dir": d, "header": hn, "file": pick, "evidence": ev, "from": f,
+                                                                       "chain": chain, "configs": [], "tus": []})
+                        it["configs"] += [c for c in cnames if c not in it["configs"]]
+                        if tu not in it["tus"]:
+                            it["tus"].append(tu)
+                        return pick
+                    tiered = ["%s(%s)" % (p, next((lb for tr, lb in zip(tiers, _INC_TIER) if p in tr), "근거 없음")) for p in cands]
+                    k = (pf, hn.lower(), why, tuple(cands))
+                    u = unres.setdefault(k, {"project": pf, "header": hn, "from": f, "chain": chain, "cands": cands, "cand_tiers": tiered,
+                                             "why": why, "configs": [], "tus": [], "inc": list(base_dirs), "auto": list(tu_add)})
+                    u["configs"] += [c for c in cnames if c not in u["configs"]]
+                    if tu not in u["tus"]:
+                        u["tus"].append(tu)
+                    return None
+
+                _inc_tu_walk(t, angle, tu, idirs, miss)
+                if tu_add:
+                    for c in gcfgs:
+                        c["inc_auto_tu"][tu.lower()] = list(tu_add)
+                        c["inc_auto_any"] += [x for x in tu_add if x not in c["inc_auto_any"] and x not in c["inc_auto"]]
+                    for c in cnames:
+                        heads.setdefault((pf, c, tu.lower()), [])
+                        for it in items.values():
+                            if tu in it["tus"] and c in it["configs"] and it["file"]:
+                                heads[(pf, c, tu.lower())].append((it["header"], it["file"]))
+        if items:
+            added[pf] = list(items.values())
+            for c in cfgs:
+                heads[(pf, c.get("name") or "", None)] = [(it["header"], it["file"]) for it in added[pf] if it["file"] and (c.get("name") or "") in it["configs"]]
     st.set_meta("projects", projects)
     st.set_meta("inc_auto", added)
-    st.set_meta("inc_unresolved", unres)
+    st.set_meta("inc_unresolved", list(unres.values()))
     ctx._inc_tab = None
-    ctx._inc_heads = {os.path.basename(it["header"]).lower() for items in added.values() for it in items}
+    ctx._inc_heads = heads                                     # 컴파일 스레드가 /showIncludes 를 읽을 때 쓴다(저장소를 읽지 않게)
+    ctx._inc_seen = {}
     if added or unres:
-        LOG1.info("프로젝트 자체 헤더: 폴더 %d개를 자동으로 더함(프로젝트 %d개), 정하지 못한 include %d개(보고서 2절)"
-                  % (sum(len(v) for v in added.values()), len(added), len(unres)))
-        for pf, items in added.items():
-            for it in items:
-                LOG1.trace("C33", "자동include %s 폴더=%s 헤더=%s 찾은=%s 근거=%s 부른=%s" % (pf, it["dir"], it["header"], it["file"], it["evidence"], it["from"]))
+        LOG1.info("프로젝트 자체 헤더(번역 단위 %d개·구성별): 폴더 %d개를 자동으로 더함(프로젝트 %d개), 정하지 못한 include %d건(보고서 2절)"
+                  % (n_tu, sum(len(v) for v in added.values()), len(added), len(unres)))
+        for pf, its in added.items():
+            for it in its:
+                LOG1.trace("C33", "자동include %s 구성=%s 폴더=%s 헤더=%s 찾은=%s 근거=%s 번역단위=%s 경로=%s" % (
+                    pf, ",".join(it["configs"]), it["dir"], it["header"], it["file"], it["evidence"], _tv(it["tus"], 200), " > ".join(it["chain"])))
+        for u in unres.values():
+            LOG1.trace("C33", "자동include못함 %s 구성=%s 헤더=%s 경로=%s /I=%s 후보=%s 까닭=%s" % (
+                u["project"], ",".join(u["configs"]), u["header"], " > ".join(u["chain"]), _tv(u["inc"], 200), _tv(u["cand_tiers"], 300), u["why"]))
 
 
 def _inc_resolve(ctx, rel, header, dirs=()):
@@ -7780,7 +7904,8 @@ def _layout_probe(ctx, rel, text, checks):
     try:
         orig_proj = os.path.join(ctx.package, *pdir.split("/")) if pdir else ctx.package
         orig_src = os.path.dirname(os.path.join(ctx.package, *rel.split("/")))
-        flags = cl_flags_for(ctx.env, cfg, os.path.join(root, *pdir.split("/")) if pdir else root, orig_proj, (orig_src,), roots=(root, ctx.package))
+        flags = cl_flags_for(ctx.env, cfg, os.path.join(root, *pdir.split("/")) if pdir else root, orig_proj, (orig_src,),
+                             roots=(root, ctx.package), tu=_plan_tu(plan))
         key = _cc_key(ctx, root, rel, flags, plan["arch"])     # (0.14.1) 배치 검사도 같은 입력(검사 파일의 글 포함)이면 기록을 다시 쓴다
         if key:
             key = sha256_bytes(("layout\n%s\n%s" % (key, sha256_bytes(probe_text.encode("utf-8")))).encode("utf-8"))
@@ -11204,6 +11329,83 @@ API_NEXT = {"strcpy": ["strcpy_s"], "strncpy": ["strncpy_s"], "strcat": ["strcat
             "GetVersion": ["VerifyVersionInfo"], "auto_ptr": ["std::unique_ptr"], "random_shuffle": ["std::shuffle"]}
 API_SPEC_MAX = 6                                               # 한 작업에 붙이는 명세 수의 상한
 
+# (0.15.4) API 사용 조건: 헤더, 링크 라이브러리, 최소 OS(_WIN32_WINNT), 최소 대상 VS, 주의. 대상 환경이 못 미치면 명세 대신 '쓰지 않는다'를 붙이고
+# 받는 쪽도 그 함수의 새 호출을 받지 않는다. 대상 OS(--to-os)를 모르면 확인하지 못했다고 적고 막지 않는다
+API_COND = {}
+for _n in ("strcpy_s", "strncpy_s", "strcat_s", "strncat_s", "_strlwr_s", "_strupr_s", "strtok_s", "strerror_s", "memcpy_s", "memmove_s"):
+    API_COND[_n] = {"inc": "<string.h>", "vs": 2005}
+for _n in ("sprintf_s", "_snprintf_s", "vsprintf_s", "_vsnprintf_s", "gets_s", "sscanf_s", "fscanf_s", "scanf_s", "fopen_s"):
+    API_COND[_n] = {"inc": "<stdio.h>", "vs": 2005}
+for _n in ("_itoa_s", "_ltoa_s", "_ultoa_s", "_i64toa_s", "_ui64toa_s", "getenv_s", "_dupenv_s", "_splitpath_s", "_makepath_s"):
+    API_COND[_n] = {"inc": "<stdlib.h>", "vs": 2005}
+for _n in ("localtime_s", "gmtime_s", "ctime_s", "asctime_s"):
+    API_COND[_n] = {"inc": "<time.h>", "vs": 2005}
+for _n in ("_strdup", "_stricmp", "_strnicmp"):
+    API_COND[_n] = {"inc": "<string.h>"}
+for _n in ("_tcscpy_s", "_tcscat_s", "_stprintf_s"):
+    API_COND[_n] = {"inc": "<tchar.h>", "vs": 2005, "note": "프로젝트의 문자 집합(MBCS/유니코드)에 따라 char 또는 wchar_t 함수가 된다"}
+for _n in ("wcscpy_s", "swprintf_s"):
+    API_COND[_n] = {"inc": "<wchar.h>", "vs": 2005}
+for _n in ("inet_pton", "inet_ntop"):
+    API_COND[_n] = {"inc": "<winsock2.h> 다음에 <ws2tcpip.h>", "lib": "Ws2_32.lib", "os": 0x0600}
+for _n in ("SetWindowLongPtr", "GetWindowLongPtr", "SetClassLongPtr", "GetClassLongPtr"):
+    API_COND[_n] = {"inc": "<windows.h>", "note": "32비트 빌드에서는 Long 꼴로 바뀌는 매크로다. 64비트에서도 맞으려면 Ptr 꼴과 GWLP_/GCLP_/DWLP_ 인덱스를 함께 쓴다"}
+API_COND["VerifyVersionInfo"] = {"inc": "<windows.h>", "helpers_vs": 2013,
+                                 "note": "Windows 8.1 부터는 앱 매니페스트에 지원 OS(supportedOS)가 없으면 Windows 8(6.2)까지만 맞다고 답한다"}
+API_COND["std::unique_ptr"] = {"inc": "<memory>", "vs": 2010, "note": "C++17(/std:c++17 이상)에서는 auto_ptr 가 없어진다"}
+API_COND["std::shuffle"] = {"inc": "<algorithm>, <random>", "vs": 2012}
+_WINNT_NAME = {0x0500: "2000", 0x0501: "XP", 0x0502: "Server 2003", 0x0600: "Vista", 0x0601: "7", 0x0602: "8", 0x0603: "8.1", 0x0A00: "10"}
+_API_ENV = {}                                                  # 지금 실행의 환경값(_make_task 가 쓴다. _make_ctx 가 넣는다)
+
+
+def _os_winnt(env):
+    """(0.15.4) 대상 OS(--to-os)의 _WIN32_WINNT 값. 모르면 None"""
+    to = (((env or {}).get("os") or {}).get("to") or "").strip()
+    if not to:
+        return None
+    low = " ".join(to.lower().split())
+    if re.search(r"\bxp\b", low):
+        return 0x0501
+    if re.search(r"(?:server\s*)?2003", low):
+        return 0x0502
+    if re.search(r"(?:windows|win)\s*2000", low):
+        return 0x0500
+    v = winver_for_os(to)
+    return int(v, 16) if v else None
+
+
+def _api_cond(name, env=None):
+    """(0.15.4) 함수의 사용 조건. 돌려주는 값: (쓸 수 있는가(True/False), 조건의 글). 환경을 모르는 항목은 막지 않는다"""
+    c = API_COND.get(name) or {}
+    env = env or _API_ENV or {}
+    parts, ok = [], True
+    if c.get("inc"):
+        parts.append("헤더 " + c["inc"])
+    if c.get("lib"):
+        parts.append("링크 " + c["lib"])
+    if c.get("os"):
+        need, have = c["os"], _os_winnt(env)
+        txt = "Windows %s 이상(_WIN32_WINNT 0x%04X 이상으로 정의)" % (_WINNT_NAME.get(need, "0x%04X" % need), need)
+        if have is None:
+            txt += ". 대상 OS 를 몰라 확인하지 못함(--to-os)"
+        elif have < need:
+            ok = False
+            txt += ". 대상 OS %s 는 못 미침" % env["os"]["to"]
+        parts.append(txt)
+    if c.get("vs"):
+        parts.append("VS%d 이상" % c["vs"])
+        if env.get("to_vs") and env["to_vs"] < c["vs"]:
+            ok = False
+            parts[-1] += "(대상 VS%d 는 못 미침)" % env["to_vs"]
+    if c.get("helpers_vs"):
+        if env.get("to_vs") and env["to_vs"] < c["helpers_vs"]:
+            parts.append("대상 VS%d 에는 <VersionHelpers.h> 가 없다(Windows 8.1 SDK, VS2013 부터). IsWindows...OrGreater 를 쓰지 않는다" % env["to_vs"])
+        else:
+            parts.append("<VersionHelpers.h>(IsWindows...OrGreater)는 Windows 8.1 SDK(VS2013) 부터")
+    if c.get("note"):
+        parts.append(c["note"])
+    return ok, ". ".join(parts)
+
 
 def _api_names(text):
     """글에 나오는 호출(이름 + 여는 괄호)과 auto_ptr 같은 형식 이름"""
@@ -11214,8 +11416,9 @@ def _api_names(text):
     return out
 
 
-def _api_spec_block(first, rest=""):
-    """(0.15.3) [API 명세]: first(대상 줄)에 나오는 함수와 그 대체 함수, 자리가 남으면 rest(조각)의 것. 없으면 빈 글"""
+def _api_spec_block(first, rest="", env=None):
+    """(0.15.3) [API 명세]: first(대상 줄)에 나오는 함수와 그 대체 함수, 자리가 남으면 rest(조각)의 것. 없으면 빈 글
+    (0.15.4) 명세마다 사용 조건을 붙인다. 대상 환경이 조건에 못 미치는 함수는 꼴 대신 '쓰지 않는다'를 적는다"""
     picked = []
     for text in (first, rest):
         for n in _api_names(text):
@@ -11226,12 +11429,20 @@ def _api_spec_block(first, rest=""):
             break
     if not picked:
         return ""
-    return ("\n[API 명세] 이 조각의 호출을 바꿀 때 쓰는 함수의 꼴이다(Microsoft 문서 기준). 함수를 바꾸면 이 꼴(인자 순서와 수, 반환값)을 그대로 따른다. 고칠 수 없다.\n%s\n"
-            % "\n".join("- %s" % API_SPECS[k][0] for k in picked[:API_SPEC_MAX]))
+    lines = []
+    for k in picked[:API_SPEC_MAX]:
+        ok, cond = _api_cond(k, env)
+        if ok:
+            lines.append("- %s%s" % (API_SPECS[k][0], (" [사용 조건] %s" % cond) if cond else ""))
+        else:
+            lines.append("- %s: 이 대상에서 쓸 수 없다(%s). 이 함수로 바꾸지 않는다" % (k, cond))
+    return ("\n[API 명세] 이 조각의 호출을 바꿀 때 쓰는 함수의 꼴과 사용 조건이다(Microsoft 문서 기준). 함수를 바꾸면 이 꼴(인자 순서와 수, 반환값)을 그대로 따르고, "
+            "필요한 헤더가 조각에 없으면 더하지 말고 그대로 둔다(도구가 따로 확인한다). 고칠 수 없다.\n%s\n" % "\n".join(lines))
 
 
-def _api_arg_check(t, edits):
-    """(0.15.3) 받는 쪽: 새로 쓴 호출이 명세의 인자 수와 버퍼·크기 인자의 자리를 따르는지 본다. 어긋나면 그 블록을 받지 않는다"""
+def _api_arg_check(t, edits, env=None):
+    """(0.15.3) 받는 쪽: 새로 쓴 호출이 명세의 인자 수와 버퍼·크기 인자의 자리를 따르는지 본다. 어긋나면 그 블록을 받지 않는다
+    (0.15.4) 대상 환경이 사용 조건에 못 미치는 함수의 새 호출도 받지 않는다"""
     why = []
     for e in edits:
         after = mask_code(e["after"])[0]
@@ -11241,6 +11452,10 @@ def _api_arg_check(t, edits):
             spec = API_SPECS.get(name)
             if not spec or re.search(r"(?<![\w.>:])%s\s*\(" % re.escape(name), before):
                 continue                                      # 명세가 없거나 원래 있던 호출
+            ok_c, cond = _api_cond(name, env)
+            if not ok_c:
+                why.append("%s: 대상 환경에서 쓸 수 없다(%s)" % (name, cond))
+                continue
             cl = _paren_close(after, m.end() - 1)
             if cl <= 0:
                 continue
@@ -12160,29 +12375,105 @@ def _proj_label(ctx, rel):
     return "(프로젝트에 실리지 않음. 가까운 프로젝트 폴더 %s 의 설정으로 추정)" % (g or "루트") if g is not None else "(프로젝트에 실리지 않음)"
 
 
+def _seen_rel(ctx, p):
+    """(0.15.4) 컴파일 기록의 경로를 패키지 기준으로(스냅샷, 작업 폴더, 원본 패키지). 밖이면 그대로"""
+    a = os.path.normcase(os.path.abspath(p))
+    for root, skip in ((ctx.run_dir, None), (ctx.package, 0)):
+        r = os.path.normcase(os.path.abspath(root))
+        if root and a.startswith(r + os.sep):
+            parts = norm_rel(os.path.relpath(os.path.abspath(p), os.path.abspath(root))).split("/")
+            if skip is None:
+                skip = 1 if parts[0] == "snapshot" else (2 if parts[0] == "work" else 0)
+            return "/".join(parts[skip:])
+    return norm_rel(p)
+
+
+def _inc_line_of(ctx, f, hn):
+    """include 글 hn 이 파일 f 의 몇째 줄인가(모르면 0)"""
+    try:
+        txt = get_doc(ctx, f).text
+        m = re.search(r"#[ \t]*include[ \t]*[<\"]%s[>\"]" % re.escape(hn).replace("/", r"[/\\]"), txt)
+        return txt.count("\n", 0, m.start()) + 1 if m else 0
+    except Exception:
+        return 0
+
+
+def _inc_chain_text(ctx, chain, hn):
+    if not chain:
+        return "-"
+    n = _inc_line_of(ctx, chain[-1], hn)
+    return " → ".join(chain) + (":%d" % n if n else "")
+
+
 def _inc_auto_lines(ctx):
-    """(0.15.2) 보고서 2절: 자동으로 더한 프로젝트 자체 헤더 폴더와 정하지 못한 헤더, 추정 구성으로 검사한 파일"""
+    """(0.15.2, 0.15.4) 보고서 2절: 자동으로 더한 프로젝트 자체 헤더 폴더(번역 단위·구성별)와 실제로 고른 헤더(원본/수정본),
+    프로젝트마다 다른 같은 이름 헤더, 정하지 못한 헤더, 프로젝트 설정 보완 제안, 추정 구성으로 검사한 파일"""
     st, L = ctx.store, []
     auto = st.get_meta("inc_auto", {}) or {}
     seen = getattr(ctx, "_inc_seen", {}) or {}
-    rows = []
+    rows, sugg = [], OrderedDict()
+
+    def got(pf, it, side):
+        for tu in it.get("tus") or [None]:
+            for c in it.get("configs") or [""]:
+                v = seen.get((pf, c, tu.lower() if tu else None, side, it["header"].lower()))
+                if v is None and tu is not None:
+                    v = seen.get((pf, c, None, side, it["header"].lower()))
+                if v:
+                    return v
+        return None
     for pf, items in auto.items():
         for it in items:
-            got = seen.get(os.path.basename(it["header"]).lower(), "")
-            if got:
-                got = norm_rel(os.path.relpath(got, ctx.run_dir)) if os.path.abspath(got).lower().startswith(os.path.abspath(ctx.run_dir).lower()) else got
-            rows.append((pf, it["dir"] or "(패키지 루트)", it["header"], it["file"], it["evidence"], it["from"], got or "(컴파일 기록 없음)"))
+            a, b = got(pf, it, "원본"), got(pf, it, "수정본")
+            ra, rb = (_seen_rel(ctx, a["path"]) if a else ""), (_seen_rel(ctx, b["path"]) if b else "")
+            flag = []
+            if it.get("file"):
+                if not (a or b):
+                    flag.append("(컴파일 기록 없음)")
+                for r_ in (ra, rb):
+                    if r_ and r_.lower() != it["file"].lower() and "후보와 다름" not in flag:
+                        flag.append("후보와 다름")
+                if ra and rb and ra.lower() != rb.lower():
+                    flag.append("원본과 수정본이 다름")
+            tus = it.get("tus") or []
+            rows.append((pf, it["dir"] or "(패키지 루트)", it["header"], it["file"] or "-", it["evidence"], ", ".join(it.get("configs") or []) or "-",
+                         (tus[0] + (" 외 %d" % (len(tus) - 1) if len(tus) > 1 else "")) if tus else "(모든 번역 단위)",
+                         _inc_chain_text(ctx, it.get("chain") or [], it["header"]) if it.get("file") else "-",
+                         ra or "-", rb or "-", ", ".join(flag) or ("일치" if it.get("file") else "-")))
+            if it.get("file"):
+                pdir = posixpath.dirname(norm_rel(pf))
+                relp = posixpath.relpath(it["dir"] or ".", pdir or ".").replace("/", "\\")
+                sugg.setdefault((pf, relp), set()).update(it.get("configs") or [])
     if rows:
-        L += ["", "프로젝트 자체 헤더 폴더를 자동으로 더함(0.15.2. 그 프로젝트의 /I 끝에만, 원본과 수정본에 같게. 실제로 고른 헤더는 /showIncludes 의 기록):", ""]
-        L += _table(["프로젝트", "더한 폴더", "include 글", "찾은 헤더", "근거", "include 한 파일", "실제로 고른 헤더"], rows)
+        L += ["", "프로젝트 자체 헤더 폴더를 자동으로 더함(0.15.4. 번역 단위·구성마다 컴파일러의 검색 순서로 찾지 못한 것만, 그 번역 단위의 /I 끝에, "
+              "원본과 수정본에 같게. 실제로 고른 헤더는 /showIncludes 의 기록):", ""]
+        L += _table(["프로젝트", "더한 폴더", "include 글", "찾은 헤더", "근거", "구성", "번역 단위", "include 경로", "원본에서 고른 헤더",
+                     "수정본에서 고른 헤더", "확인"], rows[:300])
+    byname = {}
+    for k, v in seen.items():                                  # (프로젝트, 구성, 번역 단위, 쪽, include 글)
+        byname.setdefault(k[4], {}).setdefault(k[0], set()).add(_seen_rel(ctx, v["path"]))
+    diff = [(hn, "; ".join("%s: %s" % (pf, ", ".join(sorted(ps))) for pf, ps in sorted(m.items())))
+            for hn, m in sorted(byname.items()) if len(m) > 1 and len({p.lower() for ps in m.values() for p in ps}) > 1]
+    if diff:
+        L += ["", "같은 include 글이 프로젝트마다 다른 헤더로 풀림(프로젝트별 기록. 각자의 헤더를 쓰는 것이 의도인지 확인한다):", ""]
+        L += _table(["include 글", "프로젝트별로 고른 헤더"], diff)
+    if sugg:
+        L += ["", "프로젝트 설정 보완 제안(검사할 때만 /I 로 줬다. 실제 빌드에서도 찾게 하려면 프로젝트의 추가 포함 디렉터리에 넣는다):", ""]
+        L += ["- %s [%s]: 추가 포함 디렉터리(AdditionalIncludeDirectories)에 `%s`" % (pf, ", ".join(sorted(c)) or "모든 구성", relp)
+              for (pf, relp), c in sugg.items()]
     un = st.get_meta("inc_unresolved", []) or []
     if un:
-        L += ["", "패키지에 후보가 있지만 자동으로 더하지 않은 include(정하려면 config/include_dirs.json 에 프로젝트별 폴더를 적는다):", ""]
-        L += _table(["프로젝트", "include 글", "include 한 파일", "후보", "까닭"],
-                    [(u["project"], u["header"], u["from"], ", ".join(u["cands"][:4]) + (" 외" if len(u["cands"]) > 4 else ""), u["why"]) for u in un[:200]])
+        L += ["", "패키지에 후보가 있지만 자동으로 더하지 않은 include(정하려면 config/include_dirs.json 에 \"프로젝트\" 또는 \"프로젝트|구성\" 키로 폴더를 적는다):", ""]
+        L += _table(["프로젝트", "구성", "include 글", "include 경로(예)", "번역 단위", "그 구성의 /I", "후보(근거)", "까닭"],
+                    [(u["project"], ", ".join(u.get("configs") or []) or "-", u["header"],
+                      _inc_chain_text(ctx, u.get("chain") or [u.get("from", "")], u["header"]),
+                      ((u.get("tus") or ["-"])[0] + (" 외 %d" % (len(u["tus"]) - 1) if len(u.get("tus") or []) > 1 else "")),
+                      ((", ".join((x or "(루트)") for x in (u.get("inc") or [])[:4]) + (" 외" if len(u.get("inc") or []) > 4 else "")) or "(없음)")
+                      + ((" + 자동: " + ", ".join(u["auto"])) if u.get("auto") else ""),
+                      ", ".join((u.get("cand_tiers") or u["cands"])[:4]) + (" 외" if len(u["cands"]) > 4 else ""), u["why"]) for u in un[:200]])
     g = st.get_meta("compile_guess", {}) or {}
     if g:
-        L += ["", "- 프로젝트에 실리지 않은 파일 %d개는 폴더가 가장 가까운 프로젝트의 설정으로 추정해 컴파일 검사했다(추정 구성. 예: %s)"
+        L += ["", "- 프로젝트에 실리지 않은 파일 %d개는 폴더가 가장 가까운 프로젝트의 설정으로 추정해 컴파일 검사했다(추정 구성. 그 구성에 자동으로 더한 폴더를 모두 씀. 예: %s)"
               % (len(g), ", ".join("%s → %s" % (k, v or "루트") for k, v in list(g.items())[:3]))]
     return L
 
@@ -12556,7 +12847,7 @@ def _make_task(rel, d, text1, ls1, big, members, la, lb, fn, guidance, env_txt, 
                 refs_text += ("\n[근거: 보안 함수로 바꿀 수 있는지] 도구가 목적지·원본·형식의 최대 길이로 판정한 것이다. 받는 쪽 검사도 같은 판정을 쓴다. "
                               "'바꿀 수 있다'인 호출만 바꾸고, '바꾸지 않는다(HOLD)'인 호출은 바꾸지 말고 HOLD: 사유 를 쓴다.\n%s\n" % "\n".join(ev))
         context += refs_text
-    api = _api_spec_block("\n".join(targets), view)          # (0.15.3) 이 작업의 호출에 대한 명세만
+    api = _api_spec_block("\n".join(targets), view, (aux or {}).get("ctx").env if (aux or {}).get("ctx") else None)   # (0.15.3) 이 작업의 호출에 대한 명세만
     if api:
         refs_text += api
         context += api
@@ -16376,7 +16667,7 @@ def _handle_response(ctx, t, ok, content, kind=""):
     dropped, kept, ovl = [], [], []
     for e in edits:                               # (0.10.3) 보안 함수의 크기 인자와 바꾼 꼴: 걸린 블록만 뺀다
         try:
-            why = _api_arg_check(t, [e]) or (_sizeof_pointer_check(ctx, t, [e]) + _secure_convert_check(ctx, t, [e]))   # (0.15.3) 명세 먼저
+            why = _api_arg_check(t, [e], ctx.env) or (_sizeof_pointer_check(ctx, t, [e]) + _secure_convert_check(ctx, t, [e]))   # (0.15.3) 명세 먼저
         except Exception as ex:                   # (0.14.3) 검사를 하지 못한 것은 '사유 없음'이 아니라 보류다
             LOG6.warn("%s: 보안 함수 검사를 하지 못함(%s: %s). 이 수정은 받지 않습니다" % (t["path"], type(ex).__name__, ex))
             why = ["보류(검사를 하지 못함): 보안 함수 검사에서 %s" % type(ex).__name__]
@@ -16735,24 +17026,34 @@ def _compile_plan(ctx, rel):
     (0.13.1, 45) 소스를 다른 프로젝트도 실으면 그 프로젝트들의 설정(alts)도 담는다. 검사는 프로젝트마다 한다(include 경로와 정의가 다를 수 있다)."""
     cfg, pdir = _compile_flags(ctx, rel)
     projects = ctx.store.get_meta("projects", {}) or {}
+    own = _project_of(ctx).get(norm_rel(rel).lower())
+    guess = own not in projects                                # (0.15.4) 프로젝트에 실리지 않음: 가까운 프로젝트의 설정으로 추정
+    pf = own if not guess else next((k for k, p in sorted(projects.items()) if os.path.dirname(k) == pdir and cfg in (p.get("configs") or [])), None)
     alts = []
     if not rel.lower().endswith(_HEADER_EXT):
         for pf in (_projects_all(ctx).get(norm_rel(rel).lower()) or [])[1:]:
             if pf in projects:
                 alts.append({"cfg": pick_config(projects[pf]), "pdir": os.path.dirname(pf), "proj": pf})
-    return {"rel": rel, "cfg": cfg, "pdir": pdir, "alts": alts, "arch": "x64" if ctx.env["platform"] == "x64" else "x86"}
+    return {"rel": rel, "cfg": cfg, "pdir": pdir, "alts": alts, "arch": "x64" if ctx.env["platform"] == "x64" else "x86",
+            "proj": pf, "guess": guess}
+
+
+def _plan_tu(plan):
+    """(0.15.4) 컴파일하는 파일이 번역 단위면 그 경로. 추정 구성이나 헤더면 None(그 구성에 더한 폴더를 모두 쓴다)"""
+    rel = plan["rel"]
+    return None if plan.get("guess") or not rel.lower().endswith(_TU_EXT) else rel
 
 
 def _compile_run(ctx, plan):
     """L3: 병합 결과와 스냅샷을 각각 cl /Zs 로 검사해 새로 생긴 오류만 본다.
     돌려주는 값: (True 통과 / False 새 오류 있음 / None 검사하지 못함, 설명)
     저장소를 쓰지 않으므로 병렬 스레드에서 불러도 된다."""
-    ok, note = _compile_run1(ctx, plan, plan["cfg"], plan["pdir"], plan["rel"], "")
+    ok, note = _compile_run1(ctx, plan, plan["cfg"], plan["pdir"], plan["rel"], "", pf=plan.get("proj"))
     for alt in plan.get("alts") or []:                         # (0.13.1, 45) 같은 소스를 실은 다른 프로젝트의 설정으로도 검사한다
         if ok is not True:
             break
         name = posixpath.splitext(posixpath.basename(norm_rel(alt["proj"])))[0]
-        ok2, note2 = _compile_run1(ctx, plan, alt["cfg"], alt["pdir"], (plan["rel"], alt["pdir"]), "@" + name)
+        ok2, note2 = _compile_run1(ctx, plan, alt["cfg"], alt["pdir"], (plan["rel"], alt["pdir"]), "@" + name, pf=alt["proj"])
         if ok2 is not True:
             return ok2, "%s(프로젝트 %s 의 설정으로 검사)" % (note2, alt["proj"])
         note += "; 프로젝트 %s: %s" % (alt["proj"], note2)
@@ -16909,20 +17210,31 @@ def _cc_put(ctx, key, ran, diags, raw):
         cc["dirty"] = True
 
 
-_SHOWINC_RE = re.compile(r"(?im)^\s*(?:note:\s*including file|참고:\s*포함 파일)\s*:\s*(.+?)\s*$")
+_SHOWINC_RE = re.compile(r"(?im)^[ \t]*(?:note:[ \t]*including file|참고:[ \t]*포함 파일)[ \t]*:( +)(\S[^\r\n]*?)[ \t]*$")
 
 
-def _inc_seen_note(ctx, raw):
-    """(0.15.2) /showIncludes 의 기록에서 자동으로 더한 헤더를 실제로 어디에서 골랐는지 적는다(처음 본 것)"""
-    heads = getattr(ctx, "_inc_heads", None) or set()       # 병렬 컴파일 스레드에서 불린다: 저장소를 읽지 않는다(_inc_autoadd 가 만든 것)
+def _inc_seen_note(ctx, raw, key):
+    """(0.15.2, 0.15.4) /showIncludes 의 기록에서 자동으로 더한 헤더를 실제로 어디에서 골랐는지 적는다.
+    key = (프로젝트, 구성, 번역 단위 소문자 또는 None, 원본/수정본). 기록은 (key + include 글)마다 따로 둔다(이름만으로 섞지 않는다).
+    앞의 빈칸 수가 include 깊이라 부른 파일의 줄(경로)도 함께 남긴다. 병렬 컴파일 스레드에서 불린다: 저장소를 읽지 않는다"""
+    heads = (getattr(ctx, "_inc_heads", None) or {}).get(key[:3]) or []
+    if not heads:
+        return
     seen = ctx.__dict__.setdefault("_inc_seen", {})
+    stack = []
     for m in _SHOWINC_RE.finditer(raw or ""):
-        b = os.path.basename(m.group(1).replace("\\", "/")).lower()
-        if b in heads and b not in seen:
-            seen[b] = m.group(1).strip()
+        depth, p = len(m.group(1)), m.group(2).strip()
+        del stack[max(depth - 1, 0):]
+        stack.append(p)
+        low = p.replace("\\", "/").lower()
+        for hn, _want in heads:
+            tail = "/".join(x for x in hn.split("/") if x not in ("", ".", "..")).lower()
+            k = key + (hn.lower(),)
+            if k not in seen and (low == tail or low.endswith("/" + tail)):
+                seen[k] = {"path": p, "via": [os.path.basename(x.replace("\\", "/")) for x in stack[:-1]]}
 
 
-def _compile_run1(ctx, plan, cfg, pdir, cache_key, tag):
+def _compile_run1(ctx, plan, cfg, pdir, cache_key, tag, pf=None):
     """(0.13.1) 프로젝트 하나의 설정(cfg, pdir)으로 원본과 수정본을 컴파일해 새 오류를 본다. 돌려주는 값은 _compile_run 과 같다."""
     rel = plan["rel"]
     tmo = ctx.cfg["limits"]["compile_timeout_sec"]
@@ -16931,7 +17243,9 @@ def _compile_run1(ctx, plan, cfg, pdir, cache_key, tag):
         root = ctx.p(*base)
         orig_proj = os.path.join(ctx.package, *pdir.split("/")) if pdir else ctx.package
         orig_src = os.path.dirname(os.path.join(ctx.package, *rel.split("/")))
-        flags = cl_flags_for(ctx.env, cfg, os.path.join(root, *pdir.split("/")) if pdir else root, orig_proj, (orig_src,), roots=(root, ctx.package))
+        tu = _plan_tu(plan)
+        flags = cl_flags_for(ctx.env, cfg, os.path.join(root, *pdir.split("/")) if pdir else root, orig_proj, (orig_src,),
+                             roots=(root, ctx.package), tu=tu)
         src = os.path.join(root, *rel.split("/"))
         key = _cc_key(ctx, root, rel, flags, plan["arch"])     # (0.14.0) 같은 입력(도구, 옵션, 소스와 닿는 헤더의 내용)이면 같은 결과
         hit = _cc_get(ctx, key)
@@ -16945,7 +17259,7 @@ def _compile_run1(ctx, plan, cfg, pdir, cache_key, tag):
         _trace_cl(ctx, "검사", rel, base[-1], pdir, tag, hit is not None, key, ran, diags, time.time() - t0, flags)
         if "/showIncludes" in flags:
             try:
-                _inc_seen_note(ctx, raw)
+                _inc_seen_note(ctx, raw, (pf, (cfg or {}).get("name") or "", tu.lower() if tu else None, "원본" if tuple(base) == ("snapshot",) else "수정본"))
             except Exception:
                 pass
         write_text(ctx.p("logs", "compile", base[-1], rel.replace("/", "__") + tag + ".log"), raw)
@@ -19116,6 +19430,8 @@ def _make_ctx(args, need_env=True):
                        "policy": {"deprecated_warnings": "fix"}}
         ctx.dry_run = bool(getattr(args, "dry_run", False))
     ctx.opts = collect_opts(args, saved_opts)
+    _API_ENV.clear()
+    _API_ENV.update(getattr(ctx, "env", None) or {})         # (0.15.4) API 사용 조건이 보는 환경(재처리는 기준 실행의 값)
     if saved_opts is not None:                    # (0.14.0) 재처리: 바꿀 수 없는 옵션은 기준 실행의 값으로 되돌린다
         for k, v in saved_opts.items():
             if k in ctx.opts and k not in RETRY_OPTS_OK and ctx.opts[k] != v:
@@ -19919,8 +20235,6 @@ USAGE = [
         ("--platform", "x64 로 전환", "--platform x64", "keep(기본), x86, x64. x64 면 64비트 규칙이 켜진다"),
         ("--platform", "x86 을 명시", "--platform x86", "프로젝트 설정 안내에 x86 을 적는다. 64비트 규칙은 켜지지 않는다"),
         ("--conformance", "준수 모드 켬", "--conformance on", "off(기본), on. on 이면 /permissive- 에서 걸리는 규칙이 켜진다"),
-        ("--charset", "유니코드로 전환", "--charset unicode", "keep(기본), mbcs, unicode"),
-        ("--charset", "MBCS 를 명시", "--charset mbcs", "프로젝트 설정 안내에 멀티바이트를 적는다"),
         ("--deprecated", "경고만 설정으로 끔", "--deprecated suppress", "fix(기본, 0.15.0): strdup -> _strdup 처럼 이름을 고친다. suppress: 코드는 두고 설정으로 경고를 끈다"),
         ("--from-os, --to-os", "OS 판 올림", "--from-os \"Windows 7\" --to-os \"Windows 11\"", "선택. sLLM 요청의 [환경]과 보고서에 들어가고, 낮은 WINVER 를 대상 OS 의 값으로 올린다"),
         ("--to-os", "대상 OS 만", "--to-os \"Windows Server 2022\"", "원본을 모르면 대상만 줘도 된다"),
@@ -20140,7 +20454,6 @@ def build_parser():
     r.add_argument("--platform", help="대상 플랫폼(keep, x86, x64). 기본 keep. x64 면 64비트 규칙이 켜진다")
     r.add_argument("--conformance", help="준수 모드 /permissive- (off, on). 기본 off. --to-cpp c++20 이상이면 on. "
                                          "on 이면 표준에 엄격한 컴파일러 검사(예: 문자열 상수를 char* 에 넣는 코드를 오류로)로 확인하고 그 규칙이 켜진다")
-    r.add_argument("--charset", help="문자셋(keep, mbcs, unicode). 기본 keep")
     r.add_argument("--deprecated", help="사용 중단 경고 처리(fix: 코드를 고친다, suppress: 설정으로 끈다). 기본 fix(0.15.0)")
     r.add_argument("--from-os", dest="from_os", metavar="\"이름 판\"", help="원본 OS(선택). 예: \"Windows 7\"")
     r.add_argument("--to-os", dest="to_os", metavar="\"이름 판\"",
@@ -20223,7 +20536,6 @@ def build_parser():
     u.add_argument("--from-cpp", dest="from_cpp", help="원본 C++ 언어 표준(run 과 같다)")
     u.add_argument("--platform")
     u.add_argument("--conformance")
-    u.add_argument("--charset")
     u.add_argument("--deprecated")
     u.add_argument("--from-os", dest="from_os")
     u.add_argument("--to-os", dest="to_os")
