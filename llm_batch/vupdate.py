@@ -140,7 +140,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.15.2"
+VERSION = "0.15.3"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -11135,6 +11135,140 @@ _SCRT_LLM_OK = {"strcpy_s": 0, "strcat_s": 0, "sprintf_s": 0, "vsprintf_s": 0, "
                 "_itoa_s": 1, "_ltoa_s": 1, "_ultoa_s": 1, "_i64toa_s": 1, "_ui64toa_s": 1}
 
 
+# (0.15.3) API 명세. 규칙이 바꾸게 하는 함수의 꼴(Microsoft 문서 기준, MSVC). sLLM 에 호출별로 붙이고, 받는 쪽이 인자 수와 자리를 확인한다.
+# 이름: (꼴과 주의, 인자 수(정수 또는 (최소, 최대|None)), 버퍼 인자 자리, 크기 인자 자리). 자리가 None 이면 그 확인을 하지 않는다.
+# C++ 에서는 배열을 바로 받는 템플릿 꼴(크기 인자 없음)도 있어 인자 수에 함께 넣었다.
+API_SPECS = OrderedDict([
+    ("strcpy_s", ("errno_t strcpy_s(char* dest, rsize_t dest_size, const char* src). 크기는 dest 의 요소 수(char 면 바이트 수). 성공 0. 넘치면 잘라 쓰지 않고 잘못된 인자 처리기(기본 중단)", (2, 3), 0, 1)),
+    ("strncpy_s", ("errno_t strncpy_s(char* dest, size_t dest_size, const char* src, size_t count). count 에 _TRUNCATE 를 주면 잘라 쓴다. 늘 NUL 로 끝낸다(strncpy 와 다르다)", (3, 4), 0, 1)),
+    ("strcat_s", ("errno_t strcat_s(char* dest, size_t dest_size, const char* src). 크기는 dest 전체(이미 든 글 포함)의 요소 수", (2, 3), 0, 1)),
+    ("strncat_s", ("errno_t strncat_s(char* dest, size_t dest_size, const char* src, size_t count). count 에 _TRUNCATE 가능", (3, 4), 0, 1)),
+    ("sprintf_s", ("int sprintf_s(char* buffer, size_t buffer_size, const char* format, ...). 반환값은 쓴 글자 수(NUL 제외), 오류면 -1. 넘치면 잘못된 인자 처리기", (2, None), 0, 1)),
+    ("_snprintf_s", ("int _snprintf_s(char* buffer, size_t buffer_size, size_t count, const char* format, ...). count 에 _TRUNCATE 면 잘라 쓰고 -1 을 돌려준다", (3, None), 0, 1)),
+    ("vsprintf_s", ("int vsprintf_s(char* buffer, size_t buffer_size, const char* format, va_list args)", (3, 4), 0, 1)),
+    ("_vsnprintf_s", ("int _vsnprintf_s(char* buffer, size_t buffer_size, size_t count, const char* format, va_list args)", (4, 5), 0, 1)),
+    ("_itoa_s", ("errno_t _itoa_s(int value, char* buffer, size_t size, int radix). 값이 첫 인자, 버퍼 크기는 버퍼 바로 뒤. 성공 0. 옛 _itoa(value, buffer, radix) 는 buffer 를 돌려준다", (3, 4), 1, 2)),
+    ("_ltoa_s", ("errno_t _ltoa_s(long value, char* buffer, size_t size, int radix). 값이 첫 인자", (3, 4), 1, 2)),
+    ("_ultoa_s", ("errno_t _ultoa_s(unsigned long value, char* buffer, size_t size, int radix). 값이 첫 인자", (3, 4), 1, 2)),
+    ("_i64toa_s", ("errno_t _i64toa_s(long long value, char* buffer, size_t size, int radix). 값이 첫 인자", (3, 4), 1, 2)),
+    ("_ui64toa_s", ("errno_t _ui64toa_s(unsigned long long value, char* buffer, size_t size, int radix). 값이 첫 인자", (3, 4), 1, 2)),
+    ("gets_s", ("char* gets_s(char* buffer, rsize_t size). 크기는 요소 수. 줄이 길면 버퍼를 비우고 잘못된 인자 처리기", (1, 2), 0, 1)),
+    ("_strlwr_s", ("errno_t _strlwr_s(char* str, size_t size). 크기는 str 의 요소 수", (1, 2), 0, 1)),
+    ("_strupr_s", ("errno_t _strupr_s(char* str, size_t size). 크기는 str 의 요소 수", (1, 2), 0, 1)),
+    ("sscanf_s", ("int sscanf_s(const char* buffer, const char* format, ...). %s, %c, %[ 는 받을 버퍼 바로 뒤에 그 크기(unsigned)를 인자로 더 준다", (2, None), None, None)),
+    ("fscanf_s", ("int fscanf_s(FILE* stream, const char* format, ...). %s, %c, %[ 는 받을 버퍼 뒤에 그 크기(unsigned)를 더 준다", (2, None), None, None)),
+    ("scanf_s", ("int scanf_s(const char* format, ...). %s, %c, %[ 는 받을 버퍼 뒤에 그 크기(unsigned)를 더 준다", (1, None), None, None)),
+    ("fopen_s", ("errno_t fopen_s(FILE** pFile, const char* filename, const char* mode). 첫 인자가 FILE* 의 주소, 성공 0. fopen_s 로 연 파일은 다른 곳과 공유하지 않는다(공유가 필요하면 _fsopen)", 3, None, None)),
+    ("localtime_s", ("errno_t localtime_s(struct tm* tmDest, const time_t* sourceTime). 결과를 받을 tm 이 첫 인자(C11 의 localtime_s 와 순서가 반대). 성공 0", 2, None, None)),
+    ("gmtime_s", ("errno_t gmtime_s(struct tm* tmDest, const time_t* sourceTime). 결과를 받을 tm 이 첫 인자. 성공 0", 2, None, None)),
+    ("ctime_s", ("errno_t ctime_s(char* buffer, size_t size, const time_t* sourceTime). 버퍼는 26 이상", (2, 3), 0, 1)),
+    ("asctime_s", ("errno_t asctime_s(char* buffer, size_t size, const struct tm* tmSource). 버퍼는 26 이상", (2, 3), 0, 1)),
+    ("strtok_s", ("char* strtok_s(char* str, const char* delimiters, char** context). 이어 읽을 위치를 담을 char* 의 주소를 셋째 인자로", 3, None, None)),
+    ("strerror_s", ("errno_t strerror_s(char* buffer, size_t size, int errnum)", (2, 3), 0, 1)),
+    ("getenv_s", ("errno_t getenv_s(size_t* pReturnValue, char* buffer, size_t size, const char* varname). 첫 인자는 필요한 크기를 받을 곳", (3, 4), 1, 2)),
+    ("_dupenv_s", ("errno_t _dupenv_s(char** buffer, size_t* size, const char* varname). 받은 버퍼는 free 로 푼다", 3, None, None)),
+    ("_splitpath_s", ("errno_t _splitpath_s(const char* path, char* drive, size_t driveSize, char* dir, size_t dirSize, char* fname, size_t fnameSize, char* ext, size_t extSize)", (5, 9), None, None)),
+    ("_makepath_s", ("errno_t _makepath_s(char* path, size_t size, const char* drive, const char* dir, const char* fname, const char* ext)", (5, 6), 0, 1)),
+    ("memcpy_s", ("errno_t memcpy_s(void* dest, size_t destSize, const void* src, size_t count). 크기는 바이트 수", 4, 0, 1)),
+    ("memmove_s", ("errno_t memmove_s(void* dest, size_t destSize, const void* src, size_t count)", 4, 0, 1)),
+    ("_strdup", ("char* _strdup(const char* s). POSIX 이름 strdup 의 ISO C++ 이름. 받은 메모리는 free 로 푼다", 1, None, None)),
+    ("_stricmp", ("int _stricmp(const char* a, const char* b). POSIX 이름 stricmp 의 ISO C++ 이름", 2, None, None)),
+    ("_strnicmp", ("int _strnicmp(const char* a, const char* b, size_t count). POSIX 이름 strnicmp 의 ISO C++ 이름", 3, None, None)),
+    ("_tcscpy_s", ("errno_t _tcscpy_s(TCHAR* dest, size_t size, const TCHAR* src). 크기는 글자 수(_countof(dest))", (2, 3), 0, 1)),
+    ("_tcscat_s", ("errno_t _tcscat_s(TCHAR* dest, size_t size, const TCHAR* src). 크기는 글자 수", (2, 3), 0, 1)),
+    ("_stprintf_s", ("int _stprintf_s(TCHAR* buffer, size_t size, const TCHAR* format, ...). 크기는 글자 수", (2, None), 0, 1)),
+    ("wcscpy_s", ("errno_t wcscpy_s(wchar_t* dest, size_t size, const wchar_t* src). 크기는 글자 수(_countof)", (2, 3), 0, 1)),
+    ("swprintf_s", ("int swprintf_s(wchar_t* buffer, size_t size, const wchar_t* format, ...). 크기는 글자 수", (2, None), 0, 1)),
+    ("inet_pton", ("INT inet_pton(INT Family, PCSTR pszAddrString, PVOID pAddrBuf). <ws2tcpip.h>. 성공 1, 형식이 틀리면 0, 오류 -1(inet_addr 의 INADDR_NONE 과 다르다)", 3, None, None)),
+    ("inet_ntop", ("PCSTR inet_ntop(INT Family, const VOID* pAddr, PSTR pStringBuf, size_t StringBufSize). <ws2tcpip.h>. 실패하면 NULL. IPv4 버퍼는 INET_ADDRSTRLEN(16) 이상", 4, 2, 3)),
+    ("SetWindowLongPtr", ("LONG_PTR SetWindowLongPtr(HWND hWnd, int nIndex, LONG_PTR dwNewLong). 인덱스는 GWLP_WNDPROC, GWLP_USERDATA, GWLP_HINSTANCE, GWLP_ID, DWLP_DLGPROC, DWLP_MSGRESULT, DWLP_USER", 3, None, None)),
+    ("GetWindowLongPtr", ("LONG_PTR GetWindowLongPtr(HWND hWnd, int nIndex). 인덱스는 GWLP_/DWLP_ 꼴", 2, None, None)),
+    ("SetClassLongPtr", ("ULONG_PTR SetClassLongPtr(HWND hWnd, int nIndex, LONG_PTR dwNewLong). 인덱스는 GCLP_ 꼴", 3, None, None)),
+    ("GetClassLongPtr", ("ULONG_PTR GetClassLongPtr(HWND hWnd, int nIndex). 인덱스는 GCLP_ 꼴", 2, None, None)),
+    ("VerifyVersionInfo", ("BOOL VerifyVersionInfo(LPOSVERSIONINFOEX info, DWORD typeMask, DWORDLONG conditionMask). 조건은 VerSetConditionMask 로 만든다. 단순 비교는 <VersionHelpers.h> 의 IsWindows7OrGreater() 등", 3, None, None)),
+    ("std::unique_ptr", ("std::unique_ptr<T>(<memory>). auto_ptr 를 대신한다. 복사할 수 없어 넘길 때 std::move 를 쓴다. 배열이면 unique_ptr<T[]>", None, None, None)),
+    ("std::shuffle", ("void std::shuffle(RandomIt first, RandomIt last, URBG&& g)(<algorithm>). random_shuffle 을 대신한다. 난수 생성기(std::mt19937 등)를 셋째 인자로 준다", 3, None, None)),
+])
+# 옛 함수 -> 그 함수를 바꿀 때 쓰는 함수(대상 줄에 옛 함수가 있으면 새 함수의 명세를 붙인다)
+API_NEXT = {"strcpy": ["strcpy_s"], "strncpy": ["strncpy_s"], "strcat": ["strcat_s"], "strncat": ["strncat_s"], "sprintf": ["sprintf_s"],
+            "_snprintf": ["_snprintf_s"], "vsprintf": ["vsprintf_s"], "_vsnprintf": ["_vsnprintf_s"], "itoa": ["_itoa_s"], "_itoa": ["_itoa_s"],
+            "ltoa": ["_ltoa_s"], "_ltoa": ["_ltoa_s"], "ultoa": ["_ultoa_s"], "_ultoa": ["_ultoa_s"], "_i64toa": ["_i64toa_s"],
+            "_ui64toa": ["_ui64toa_s"], "gets": ["gets_s"], "strlwr": ["_strlwr_s"], "_strlwr": ["_strlwr_s"], "strupr": ["_strupr_s"],
+            "_strupr": ["_strupr_s"], "sscanf": ["sscanf_s"], "fscanf": ["fscanf_s"], "scanf": ["scanf_s"], "fopen": ["fopen_s"],
+            "localtime": ["localtime_s"], "gmtime": ["gmtime_s"], "ctime": ["ctime_s"], "asctime": ["asctime_s"], "strtok": ["strtok_s"],
+            "strerror": ["strerror_s"], "getenv": ["getenv_s", "_dupenv_s"], "_splitpath": ["_splitpath_s"], "_makepath": ["_makepath_s"],
+            "strdup": ["_strdup"], "stricmp": ["_stricmp"], "strnicmp": ["_strnicmp"], "_tcscpy": ["_tcscpy_s"], "_tcscat": ["_tcscat_s"],
+            "_stprintf": ["_stprintf_s"], "wcscpy": ["wcscpy_s"], "swprintf": ["swprintf_s"], "inet_addr": ["inet_pton"],
+            "inet_ntoa": ["inet_ntop"], "SetWindowLong": ["SetWindowLongPtr"], "GetWindowLong": ["GetWindowLongPtr"],
+            "SetClassLong": ["SetClassLongPtr"], "GetClassLong": ["GetClassLongPtr"], "GetVersionEx": ["VerifyVersionInfo"],
+            "GetVersion": ["VerifyVersionInfo"], "auto_ptr": ["std::unique_ptr"], "random_shuffle": ["std::shuffle"]}
+API_SPEC_MAX = 6                                               # 한 작업에 붙이는 명세 수의 상한
+
+
+def _api_names(text):
+    """글에 나오는 호출(이름 + 여는 괄호)과 auto_ptr 같은 형식 이름"""
+    out = []
+    for m in re.finditer(r"(?<![\w.>])(?:std\s*::\s*)?([A-Za-z_]\w*)\s*[(<]", mask_code(text or "")[0]):
+        if m.group(1) not in out:
+            out.append(m.group(1))
+    return out
+
+
+def _api_spec_block(first, rest=""):
+    """(0.15.3) [API 명세]: first(대상 줄)에 나오는 함수와 그 대체 함수, 자리가 남으면 rest(조각)의 것. 없으면 빈 글"""
+    picked = []
+    for text in (first, rest):
+        for n in _api_names(text):
+            for k in ([n] if n in API_SPECS else []) + API_NEXT.get(n, []) + (["std::" + n] if ("std::" + n) in API_SPECS else []):
+                if k in API_SPECS and k not in picked:
+                    picked.append(k)
+        if len(picked) >= API_SPEC_MAX:
+            break
+    if not picked:
+        return ""
+    return ("\n[API 명세] 이 조각의 호출을 바꿀 때 쓰는 함수의 꼴이다(Microsoft 문서 기준). 함수를 바꾸면 이 꼴(인자 순서와 수, 반환값)을 그대로 따른다. 고칠 수 없다.\n%s\n"
+            % "\n".join("- %s" % API_SPECS[k][0] for k in picked[:API_SPEC_MAX]))
+
+
+def _api_arg_check(t, edits):
+    """(0.15.3) 받는 쪽: 새로 쓴 호출이 명세의 인자 수와 버퍼·크기 인자의 자리를 따르는지 본다. 어긋나면 그 블록을 받지 않는다"""
+    why = []
+    for e in edits:
+        after = mask_code(e["after"])[0]
+        before = mask_code(e["before"])[0]
+        for m in re.finditer(r"(?<![\w.>:])([A-Za-z_]\w*)\s*\(", after):
+            name = m.group(1)
+            spec = API_SPECS.get(name)
+            if not spec or re.search(r"(?<![\w.>:])%s\s*\(" % re.escape(name), before):
+                continue                                      # 명세가 없거나 원래 있던 호출
+            cl = _paren_close(after, m.end() - 1)
+            if cl <= 0:
+                continue
+            args = [after[a:b].strip() for a, b in _split_top(after, m.end(), cl)]
+            args = [] if args == [""] else args
+            n, bi, si = spec[1], spec[2], spec[3]
+            lo, hi = (n, n) if isinstance(n, int) else (n if n else (None, None))
+            if lo is not None and (len(args) < lo or (hi is not None and len(args) > hi)):
+                why.append("%s: 인자 수가 명세와 다르다(%d개). 명세: %s" % (name, len(args), spec[0]))
+                continue
+            if bi is None or bi >= len(args):
+                continue
+            if re.match(r"^\(?\s*(?:sizeof|_countof)\b", args[bi]):
+                why.append("%s: %d번째 인자는 버퍼인데 크기(%s)를 썼다(인자 순서가 명세와 다르다). 명세: %s" % (name, bi + 1, args[bi][:30], spec[0]))
+                continue
+            if si is not None and si < len(args):
+                sm = re.match(r"^(?:sizeof|_countof)\s*\(\s*(.+?)\s*\)$", args[si])
+                norm = lambda x: " ".join(x.lstrip("&").split())
+                others = [norm(a) for k2, a in enumerate(args) if k2 not in (bi, si)]
+                if sm and norm(sm.group(1)) != norm(args[bi]) and norm(sm.group(1)) in others:   # 다른 인자(원본 등)의 크기: 자리를 바꿔 쓴 것
+                    # 버퍼가 아닌 다른 이름의 크기(포인터가 가리키는 배열 등)는 보안 함수 검사(증명)가 맡는다
+                    why.append("%s: 크기 인자 %s 가 버퍼 인자 %s 가 아니라 다른 인자의 크기다(인자 순서가 명세와 다르다). 명세: %s"
+                               % (name, args[si][:30], args[bi][:30], spec[0]))
+    if not why:
+        return []
+    return ["명세와 맞지 않는 호출: %s. [API 명세]의 꼴대로 고치거나, 확실하지 않으면 그 줄은 고치지 않는다" % "; ".join(list(OrderedDict.fromkeys(why))[:3])]
+
+
 SCRT_TRACK = OrderedDict([
     ("global", ("낮음", "다른 파일에서도 보이는 전역 char 배열. 패키지 전체에서 바이트 단위 쓰임이 없으면 받는다")),
     ("elem2d", ("낮음", "2차원 char 배열의 한 줄 a[i]. 안쪽 크기로 보고 크기 인자는 sizeof(a[i])")),
@@ -11875,7 +12009,15 @@ def _secure_convert_check(ctx, t, edits):
     실제 코드에서 나온 결함(고정 길이 필드에 NUL 을 더 쓰는 것, 공간 부족, 잘림, 없는 이름)이 이 검사에서 걸린다."""
     plan = t.get("plan") or {}
     aux = plan.get("aux")
-    if not aux or not any(str(g).startswith("- [R-T3-CRT-SECURE-REST]") for g in plan.get("guidance") or []):
+    rest = any(str(g).startswith("- [R-T3-CRT-SECURE-REST]") for g in plan.get("guidance") or [])
+    if not rest:                                               # (0.15.3) 다른 규칙의 작업에서 새로 쓴 보안 CRT 호출도 같은 검사를 받는다(gets_s 는 그 규칙의 지침대로)
+        new_s = [m.group(1) for e in edits for m in re.finditer(r"(?<![\w.>:])(\w+_s)\s*\(", mask_code(e["after"])[0])
+                 if m.group(1) in _SCRT_LLM_OK and m.group(1) != "gets_s" and not re.search(r"(?<![\w.>:])%s\s*\(" % re.escape(m.group(1)), e["before"])]
+        if not new_s:
+            return []
+        if not aux:
+            return ["보안 함수로 바꾼 꼴을 받을 수 없다: %s. 이 작업에는 크기를 판정할 재료가 없다. 보안 함수로 바꾸지 않는다(NO_CHANGE)" % ", ".join(new_s[:3])]
+    elif not aux:
         return []
     why, big = [], (plan.get("big") or ())
     for e in edits:
@@ -11885,6 +12027,8 @@ def _secure_convert_check(ctx, t, edits):
             new = m.group(1)
             if re.search(r"(?<![\w.>:])%s\s*\(" % re.escape(new), e["before"]):
                 continue                                      # 원래 있던 호출이다
+            if not rest and (new not in _SCRT_LLM_OK or new == "gets_s"):
+                continue                                      # 그 규칙의 지침과 명세 확인이 맡는다
             if new not in _SCRT_LLM_OK:
                 why.append("%s: 이 함수로 바꾸면 동작이나 문장의 구조가 달라진다" % new)
                 continue
@@ -12412,6 +12556,10 @@ def _make_task(rel, d, text1, ls1, big, members, la, lb, fn, guidance, env_txt, 
                 refs_text += ("\n[근거: 보안 함수로 바꿀 수 있는지] 도구가 목적지·원본·형식의 최대 길이로 판정한 것이다. 받는 쪽 검사도 같은 판정을 쓴다. "
                               "'바꿀 수 있다'인 호출만 바꾸고, '바꾸지 않는다(HOLD)'인 호출은 바꾸지 말고 HOLD: 사유 를 쓴다.\n%s\n" % "\n".join(ev))
         context += refs_text
+    api = _api_spec_block("\n".join(targets), view)          # (0.15.3) 이 작업의 호출에 대한 명세만
+    if api:
+        refs_text += api
+        context += api
     return {"path": rel, "refs_text": refs_text, "issue_ids": [i["id"] for _l, i in members], "text1": text1, "ls1": ls1, "segs": segs,
             "view": view, "codec": d.codec, "t_first": members[0][0], "t_last": members[-1][0], "la": la, "lb": lb,
             "fmt": {"env": env_txt, "guidance": "\n".join(guidance), "targets": "\n".join(targets),
@@ -16228,7 +16376,7 @@ def _handle_response(ctx, t, ok, content, kind=""):
     dropped, kept, ovl = [], [], []
     for e in edits:                               # (0.10.3) 보안 함수의 크기 인자와 바꾼 꼴: 걸린 블록만 뺀다
         try:
-            why = _sizeof_pointer_check(ctx, t, [e]) + _secure_convert_check(ctx, t, [e])
+            why = _api_arg_check(t, [e]) or (_sizeof_pointer_check(ctx, t, [e]) + _secure_convert_check(ctx, t, [e]))   # (0.15.3) 명세 먼저
         except Exception as ex:                   # (0.14.3) 검사를 하지 못한 것은 '사유 없음'이 아니라 보류다
             LOG6.warn("%s: 보안 함수 검사를 하지 못함(%s: %s). 이 수정은 받지 않습니다" % (t["path"], type(ex).__name__, ex))
             why = ["보류(검사를 하지 못함): 보안 함수 검사에서 %s" % type(ex).__name__]
@@ -16295,6 +16443,9 @@ def _handle_response(ctx, t, ok, content, kind=""):
             return "수동", "수정 블록을 받지 않음(설정으로도 해결되는 줄이어서 다시 묻지 않음): " + msg
         t["feedback"] = "\n".join("- " + w for _e, w in dropped[:4])
         return "재요청", "수정 블록 기각: " + "; ".join(list(OrderedDict.fromkeys(w for _e, w in dropped))[:2])
+    if dropped:                                   # (0.15.3) 일부 블록만 뺀 것도 남긴다(명세·크기 검사에 걸린 호출)
+        LOG6.info("%s: 수정 블록 %d개는 받지 않고 나머지 %d개를 받습니다: %s"
+                  % (t["path"], len(dropped), len(kept), "; ".join(list(OrderedDict.fromkeys(w for _e, w in dropped))[:2])[:400]))
     edits = kept
     try:                                          # (0.11.0) 인터페이스 변경 판정(--impact). 받지 않는 블록만 뺀다
         imp_bad, imp_q = _impact_on_accept(ctx, t, edits)
