@@ -132,7 +132,7 @@ def fix_gets(user, how=None):
     return "\n".join(out) or "NO_CHANGE"
 
 
-BASE = ["run", "--from-vs", "2008", "--to-vs", "2022", "--no-compile"]
+BASE = ["run", "--from-vs", "2008", "--to-vs", "2022", "--no-compile", "--scope", "all"]   # (0.16.1) 기본이 build 로 바뀌어 0.16.0 의 기본(fix)과 같은 --scope all 을 준다
 BASEC = BASE + ["--compat-llm", "3"]                   # 규칙의 sLLM 대상(gets 등)을 보내야 하는 시험에 쓴다
 
 # ------------------------------------------------------------------ 1. 구조 분석

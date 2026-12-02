@@ -140,7 +140,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.16.0"
+VERSION = "0.16.1"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -424,7 +424,16 @@ STD_RANK = {"c++14": 0, "c++17": 1, "c++20": 2, "c++23preview": 3, "c++23": 3, "
 STD_MIN_VS = OrderedDict([("c++14", (2015, "VS2015 Update 3")), ("c++17", (2017, "VS2017 15.3")), ("c++20", (2019, "VS2019 16.11")),
                           ("c++23preview", (2022, "VS2022 17.13")), ("c++23", (2026, "VS2026 의 MSVC 14.52")),
                           ("c++latest", (2015, "VS2015 Update 3"))])
-STD_PERMISSIVE = ("c++20", "c++23preview", "c++23", "c++latest")   # (0.16.0) 준수 모드(/permissive-)를 함께 켜는 표준. c++latest 는 VS2019 16.8 부터
+STD_PERMISSIVE = ("c++20", "c++23preview", "c++23", "c++latest")
+# (0.16.1) 빌드 영향 단계(docs/70). 항목마다 정해진 분류다(사용자가 고르지 않는다). 0 은 DB·HMI 같은 환경 항목(범위와 무관)
+LEVEL_NAMES = OrderedDict([(0, "환경"), (1, "빌드 실패(코드)"), (2, "빌드 실패(설정)"), (3, "실행·동작"), (4, "경고"), (5, "권고")])
+# (0.16.1) 처리 범위(--scope). 값 -> 다루는 마지막 단계. suppress 는 build 와 같은 단계를 분석하되 고친 코드 사본을 만들지 않고 안내만 한다
+SCOPES = OrderedDict([("suppress", 3), ("build", 3), ("warn", 4), ("all", 5)])
+SCOPE_RANK = {"suppress": 1, "build": 1, "warn": 2, "all": 3}
+# (0.16.1) 단계마다 코드 처리(고침·수동 검토)를 켜는 가장 좁은 범위. 설정 안내(T0)는 범위와 무관하게 늘 낸다
+LEVEL_CODE_SCOPE = {1: "build", 2: "all", 3: "build", 4: "warn", 5: "all"}
+SCOPE_TEXT = {"suppress": "suppress(1~3단계를 분석하고 안내만. 고친 코드 사본을 만들지 않는다)",
+              "build": "build(1~3단계: 빌드 실패, 실행·동작)", "warn": "warn(1~4단계: + 경고)", "all": "all(1~5단계: + 권고)"}   # (0.16.0) 준수 모드(/permissive-)를 함께 켜는 표준. c++latest 는 VS2019 16.8 부터
 
 DEFAULT_SERVER = {
     "llm": {
@@ -482,6 +491,7 @@ DEFAULT_SERVER = {
         "chunk_head_lines": 25,      # 뒤 조각에 참고로 붙이는 함수 앞부분 줄 수
         "compile_timeout_sec": 180,
         "keep_work": False,          # (0.14.2) 끝난 실행의 snapshot, work 를 남긴다. 기본은 지운다(문제를 직접 컴파일해 볼 때만 true)
+        "deprecation_scan": True,    # (0.16.1) Windows 에서 컴파일러로 CRT·SDK 헤더를 전처리해 사용 중단 목록을 모은다(설정 안내의 탐지에 더함). out/deprecation_scan.md
     },
     "compile": {"mode": "changed"},  # off | changed (변경 파일만 검사)
 }
@@ -587,8 +597,12 @@ def build_env(args):
     for key in ("platform", "conformance"):                    # (0.15.4) --charset 를 없앴다(컴파일 검사는 프로젝트의 문자 집합을 쓴다)
         if getattr(args, key, None):
             t[key] = getattr(args, key)
-    if getattr(args, "deprecated", None):
-        pol["deprecated_warnings"] = args.deprecated
+    if getattr(args, "deprecated", None):                     # (0.16.1) 없앤 옵션
+        raise UserInputError("--deprecated 는 0.16.1 에서 없앴습니다. --scope suppress|build|warn|all 을 씁니다"
+                             "(build: 빌드 실패와 실행·동작, warn: + 경고, all: + 권고, suppress: build 를 분석하고 안내만)")
+    scope = str(getattr(args, "scope", None) or "build").strip().lower()
+    if scope not in SCOPES:
+        raise UserInputError("--scope 값이 올바르지 않습니다: %r. 사용할 수 있는 값: %s" % (getattr(args, "scope", None), ", ".join(SCOPES)))
     if "vs" not in f or "vs" not in t:
         raise UserInputError("원본과 대상의 VS 제품 연도가 필요합니다. --from-vs 2008 --to-vs 2022 처럼 "
                              "줍니다.")
@@ -644,7 +658,7 @@ def build_env(args):
         "conformance": pick(t, "conformance", ["off", "on"], "off"),
         "platform": pick(t, "platform", ["keep", "x86", "x64"], "keep"),
         "charset": "keep",               # (0.15.4) 옵션을 없앴다. 프로젝트의 문자 집합(MBCS/유니코드) 설정을 그대로 쓴다
-        "policy": {"deprecated_warnings": pick(pol, "deprecated_warnings", ["suppress", "fix"], "fix")},   # (0.15.0) 기본 fix
+        "scope": scope,                  # (0.16.1) 처리 범위(--scope). 0.15.0 의 policy.deprecated_warnings 를 대신한다
         # OS 와 DB 의 원본/대상(선택). 제품 이름과 판을 글로 적는다(예: "Windows 7", "Oracle 19c"). 쓰이는 곳:
         # 모든 sLLM 요청의 [환경], 보고서, WINVER 를 올릴 값(to_os), 규칙의 발동 조건(when 의 os, db, os_changed, db_changed)
         "os": {"from": _env_text(args, "from_os"), "to": _env_text(args, "to_os")},
@@ -675,9 +689,8 @@ def build_env(args):
             env["notes"].append(note)
             LOGC.warn(note)
     LOGC.info("환경값 확정: VS %d(%s) -> VS %d(%s), 언어 표준 %s, 준수 모드 %s, 플랫폼 %s, "
-              "deprecated 경고 %s" % (from_vs, env["from_toolset"], to_vs, toolset, std_text(env),
-                                    env["conformance"], env["platform"],
-                                    env["policy"]["deprecated_warnings"]))
+              "처리 범위 %s" % (from_vs, env["from_toolset"], to_vs, toolset, std_text(env),
+                              env["conformance"], env["platform"], SCOPE_TEXT[scope]))
     return env
 
 
@@ -697,7 +710,7 @@ def env_summary_lines(env):
         "C++ 언어 표준: %s" % std_text(env),
         "준수 모드(/permissive-): %s" % env["conformance"],
         "플랫폼: %s" % env["platform"],
-        "deprecated 경고 처리: %s" % env["policy"]["deprecated_warnings"],
+        "처리 범위(--scope): %s" % SCOPE_TEXT[env_scope(env)],
     ]
     for key, label in ENV_AXES:
         txt = env_axis_text(env.get(key))
@@ -1897,30 +1910,83 @@ LOGR = Log("M05.규칙")
 
 _NONSTDC = r"strdup|stricmp|strnicmp|strcmpi|memicmp|itoa|ltoa|ultoa|strlwr|strupr|getch|getche|kbhit|putch|wcsdup|wcsicmp|wcsnicmp"
 _STD17_REMOVED = r"auto_ptr|bind1st|bind2nd|ptr_fun|mem_fun|mem_fun_ref|random_shuffle|unary_function|binary_function"
+# (0.16.1) 사용 중단 이름 목록. 대상 헤더에서 센 것(문서 69): UCRT 의 _CRT_INSECURE_DEPRECATE / _CRT_NONSTDC_DEPRECATE / _CRT_OBSOLETE,
+#   Windows SDK 의 _WINSOCK_DEPRECATED_BY, tchar.h 의 이름 바꿈. 0.16.0 까지의 목록(_SCRT_OLD, _NONSTDC)은 그대로 두고 더한 것만 따로 둔다
+_SCRT_OLD = (
+    "strcpy|strcat|sprintf|vsprintf|sscanf|scanf|fopen|strncpy|strncat|strtok|gets|localtime|"
+    "gmtime|ctime|asctime|getenv|wcscpy|wcscat|swscanf|_snprintf|_vsnprintf|_splitpath|_makepath|mbstowcs|"
+    "wcstombs|_itoa|_ltoa|_ultoa|_i64toa|_ui64toa|_itow|_ltow|_ultow|_strlwr|_strupr|_wcslwr|"
+    "_wcsupr|_mktemp|_ecvt|_fcvt|_gcvt"
+)   # 0.16.0 까지의 보안 CRT 탐지 목록(3단계 sLLM 에 보내는 대상)
+_SCRT_NEW = (
+    "_controlfp|_creat|_cscanf|_cscanf_l|_ctime32|_ctime64|_cwscanf|_cwscanf_l|_fscanf_l|_ftime32|_ftime64|_fwscanf_l|"
+    "_gmtime32|_gmtime64|_i64tow|_localtime32|_localtime64|_mbccpy|_mbccpy_l|_mbscat|_mbscat_l|_mbscpy|_mbscpy_l|_mbslwr|"
+    "_mbslwr_l|_mbsnbcat|_mbsnbcat_l|_mbsnbcpy|_mbsnbcpy_l|_mbsnbset|_mbsnbset_l|_mbsncat|_mbsncat_l|_mbsncpy|_mbsncpy_l|_mbsnset|"
+    "_mbsnset_l|_mbsset|_mbsset_l|_mbstok|_mbstok_l|_mbstowcs_l|_mbsupr|_mbsupr_l|_open|_scanf_l|_searchenv|_snprintf_l|"
+    "_snscanf|_snscanf_l|_snwprintf|_snwprintf_l|_snwscanf|_snwscanf_l|_sopen|_sprintf_l|_sscanf_l|_strdate|_strerror|_strlwr_l|"
+    "_strncat_l|_strncpy_l|_strnset|_strnset_l|_strset|_strset_l|_strtime|_strtok_l|_strupr_l|_swprintf|_swprintf_l|_swscanf_l|"
+    "_ui64tow|_umask|_vcscanf|_vcscanf_l|_vcwscanf|_vcwscanf_l|_vsnprintf_l|_vsnwprintf|_vsnwprintf_l|_vsnwscanf_l|_vsprintf_l|_vswprintf|"
+    "_vswprintf_l|_wasctime|_wcreat|_wcserror|_wcslwr_l|_wcsnset|_wcsset|_wcstok|_wcstombs_l|_wcsupr_l|_wctime32|_wctime64|"
+    "_wctomb_l|_wfopen|_wfreopen|_wgetenv|_wmakepath|_wmktemp|_wopen|_wscanf_l|_wsearchenv|_wsopen|_wsplitpath|_wstrdate|"
+    "_wstrtime|_wtmpnam|freopen|fscanf|fwscanf|mbsrtowcs|setbuf|strerror|swprintf|tmpfile|tmpnam|vswprintf|"
+    "wcrtomb|wcsncat|wcsncpy|wcsrtombs|wcstok|wctomb|wscanf"
+)   # (0.16.1) 더한 보안 CRT 이름(설정 안내와 수동 검토. sLLM 에 보내지 않는다. open, creat 처럼 POSIX 이름이기도 한 것은 POSIX 규칙이 맡는다)
+_SCRT_TCHAR = (
+    "__tcserror|_ftscanf|_sntprintf|_sntprintf_l|_sntscanf|_sntscanf_l|_stprintf|_stprintf_l|_stscanf|_stscanf_l|_tasctime|_tccpy|"
+    "_tccpy_l|_tcreat|_tcscanf|_tcscanf_l|_tcscat|_tcscpy|_tcserror|_tcslwr|_tcslwr_l|_tcsncat|_tcsncat_l|_tcsnccat|"
+    "_tcsnccat_l|_tcsnccpy|_tcsnccpy_l|_tcsncpy|_tcsncpy_l|_tcsncset|_tcsncset_l|_tcsnset|_tcsnset_l|_tcsset|_tcsset_l|_tcstok|"
+    "_tcstok_l|_tcsupr|_tcsupr_l|_tctime|_tctime32|_tctime64|_tfopen|_tfreopen|_tgetenv|_tmakepath|_tmktemp|_topen|"
+    "_tscanf|_tscanf_l|_tsearchenv|_tsopen|_tsplitpath|_tstrdate|_tstrtime|_ttmpnam|_vsntprintf|_vsntprintf_l|_vstprintf|_vstprintf_l"
+)   # (0.16.1) 위의 함수로 바뀌는 TCHAR 이름
+_SCRT_GLOBALS = "_sys_errlist|_sys_nerr|_pgmptr|_wpgmptr|_fmode|_daylight|_dstbias|_timezone|_tzname"   # (0.16.1) 사용 중단 전역 변수(호출이 아니다)
+_NONSTDC_NEW = (
+    "access|cgets|chdir|chmod|chsize|close|cprintf|cputs|creat|cscanf|cwait|dup|"
+    "dup2|ecvt|eof|execl|execle|execlp|execlpe|execv|execve|execvp|execvpe|fcloseall|"
+    "fcvt|fdopen|fgetchar|filelength|fileno|flushall|fputchar|gcvt|getcwd|getpid|getw|isatty|"
+    "j0|j1|jn|lfind|locking|lsearch|lseek|memccpy|mkdir|mktemp|open|putenv|"
+    "putw|read|rmdir|rmtmp|setmode|sopen|spawnl|spawnle|spawnlp|spawnlpe|spawnv|spawnve|"
+    "spawnvp|spawnvpe|strnset|strrev|strset|swab|tell|tempnam|tzset|umask|ungetch|unlink|"
+    "wcsicoll|wcslwr|wcsnset|wcsrev|wcsset|wcsupr|write|y0|y1|yn"
+)   # (0.16.1) 더한 POSIX 이름(조건부로 밑줄 이름으로)
+_NONSTDC_HDR = {"access":["io.h"],"cgets":["conio.h"],"chdir":["direct.h"],"chmod":["io.h"],"chsize":["io.h"],"close":["io.h"],"cprintf":["conio.h"],"cputs":["conio.h"],"creat":["io.h"],"cscanf":["conio.h"],"cwait":["process.h"],"dup":["io.h"],"dup2":["io.h"],"ecvt":["cstdlib","stdlib.h"],"eof":["io.h"],"execl":["process.h"],"execle":["process.h"],"execlp":["process.h"],"execlpe":["process.h"],"execv":["process.h"],"execve":["process.h"],"execvp":["process.h"],"execvpe":["process.h"],"fcloseall":["cstdio","stdio.h"],"fcvt":["cstdlib","stdlib.h"],"fdopen":["cstdio","stdio.h"],"fgetchar":["cstdio","stdio.h"],"filelength":["io.h"],"fileno":["cstdio","stdio.h"],"flushall":["cstdio","stdio.h"],"fputchar":["cstdio","stdio.h"],"gcvt":["cstdlib","stdlib.h"],"getcwd":["direct.h"],"getpid":["process.h"],"getw":["cstdio","stdio.h"],"isatty":["io.h"],"j0":["cmath","math.h","process.h","tgmath.h"],"j1":["cmath","math.h","process.h","tgmath.h"],"jn":["cmath","math.h","process.h","tgmath.h"],"lfind":["cstdlib","search.h","stdlib.h"],"locking":["io.h"],"lsearch":["cstdlib","search.h","stdlib.h"],"lseek":["io.h"],"memccpy":["cstring","memory.h","string.h","tchar.h"],"mkdir":["direct.h"],"mktemp":["io.h"],"open":["io.h"],"putenv":["cstdlib","stdlib.h"],"putw":["cstdio","stdio.h"],"read":["io.h"],"rmdir":["direct.h"],"rmtmp":["cstdio","stdio.h"],"setmode":["io.h"],"sopen":["io.h"],"spawnl":["process.h"],"spawnle":["process.h"],"spawnlp":["process.h"],"spawnlpe":["process.h"],"spawnv":["process.h"],"spawnve":["process.h"],"spawnvp":["process.h"],"spawnvpe":["process.h"],"strnset":["cstring","string.h","tchar.h"],"strrev":["cstring","string.h","tchar.h"],"strset":["cstring","string.h","tchar.h"],"swab":["cstdlib","stdlib.h"],"tell":["io.h"],"tempnam":["cstdio","stdio.h"],"tzset":["ctime","time.h"],"umask":["io.h"],"ungetch":["conio.h"],"unlink":["cstdio","io.h","stdio.h"],"wcsicoll":["cstring","cwchar","string.h","tchar.h","wchar.h"],"wcslwr":["cstring","cwchar","string.h","tchar.h","wchar.h"],"wcsnset":["cstring","cwchar","string.h","tchar.h","wchar.h"],"wcsrev":["cstring","cwchar","string.h","tchar.h","wchar.h"],"wcsset":["cstring","cwchar","string.h","tchar.h","wchar.h"],"wcsupr":["cstring","cwchar","string.h","tchar.h","wchar.h"],"write":["io.h"],"y0":["cmath","math.h","process.h","tgmath.h"],"y1":["cmath","math.h","process.h","tgmath.h"],"yn":["cmath","math.h","process.h","tgmath.h"]}   # (0.16.1) POSIX 이름을 선언하는 공개 헤더(UCRT 의 include 관계로 구함. C++ 꼴 헤더 포함)
+_CRT_OBSOLETE = "_seterrormode|_beep|_sleep|_getsystime|_setsystime|_loaddll|_unloaddll|_getdllprocaddr|is_wctype"   # (0.16.1) _CRT_OBSOLETE
+_WINSOCK_DEP = (
+    "FreeAddrInfoEx|GetAddrInfoEx|GetAddrInfoExA|SetAddrInfoEx|SetAddrInfoExA|WSAAddressToString|WSAAddressToStringA|WSAAsyncGetHostByAddr|WSAAsyncGetHostByName|WSAAsyncGetProtoByName|WSAAsyncGetProtoByNumber|WSAAsyncGetServByName|"
+    "WSAAsyncGetServByPort|WSAAsyncSelect|WSACancelBlockingCall|WSAConnectByName|WSAConnectByNameA|WSADuplicateSocket|WSADuplicateSocketA|WSAEnumNameSpaceProviders|WSAEnumNameSpaceProvidersA|WSAEnumNameSpaceProvidersEx|WSAEnumNameSpaceProvidersExA|WSAEnumProtocols|"
+    "WSAEnumProtocolsA|WSAGetServiceClassInfo|WSAGetServiceClassInfoA|WSAGetServiceClassNameByClassId|WSAGetServiceClassNameByClassIdA|WSAInstallServiceClass|WSAInstallServiceClassA|WSAIsBlocking|WSALookupServiceBegin|WSALookupServiceBeginA|WSALookupServiceNext|WSALookupServiceNextA|"
+    "WSARecvDisconnect|WSARecvEx|WSASendDisconnect|WSASetBlockingHook|WSASetService|WSASetServiceA|WSASocket|WSASocketA|WSAStringToAddress|WSAStringToAddressA|WSAUnhookBlockingHook|gethostbyaddr|"
+    "gethostbyname|inet_addr|inet_ntoa"
+)   # (0.16.1) _WINSOCK_DEPRECATED_BY 함수와, 멀티바이트 빌드에서 A 판으로 바뀌는 일반 이름
+_SCRT_OLD_PAT = r"(?<![\w.>:])(?:%s)\s*\(" % _SCRT_OLD                              # 2단계 변환과 3단계 근거가 보는 호출(0.16.0 과 같음)
+_SCRT_REST_PAT = r"(?<![\w.>:])(?:%s|%s|%s)\s*\(" % (_SCRT_OLD, _SCRT_NEW, _SCRT_TCHAR)  # (0.16.1) 남은 경고 호출(새 이름은 보류로 목록에만)
+_SCRT_OLD_SET = set(_SCRT_OLD.split("|"))
+_STD20_REMOVED_PAT = (r"(?<![\w.>:])(?:std\s*::\s*)?(?:result_of(?:_t)?\s*<|raw_storage_iterator\s*<|is_literal_type(?:_v)?\s*<|"
+                      r"get_temporary_buffer\s*[<(]|return_temporary_buffer\s*[<(]|unary_negate\s*<|binary_negate\s*<|"
+                      r"uncaught_exception\s*\(|not[12]\s*\()")
 
 RULES = [
     {"id": "R-T0-CRT-SECURE", "tier": "T0", "category": "CRT", "collapse": True,
      "title": "보안 CRT 경고 대상 함수 사용(C4996)", "when": {"since": 2005, "standing": True},
-     "pattern": r"(?<![\w.>:])(?:strcpy|strcat|sprintf|vsprintf|sscanf|scanf|fopen|strncpy|strncat|strtok|gets|"
-                r"localtime|gmtime|ctime|asctime|getenv|wcscpy|wcscat|swscanf|_snprintf|_vsnprintf|_splitpath|"
-                r"_makepath|mbstowcs|wcstombs|_itoa|_ltoa|_ultoa|_i64toa|_ui64toa|_itow|_ltow|_ultow|_strlwr|_strupr|"
-                r"_wcslwr|_wcsupr|_mktemp|_ecvt|_fcvt|_gcvt)\s*\(",
-     "setting": "전처리기 정의 추가: _CRT_SECURE_NO_WARNINGS"},
+     # (0.16.1) UCRT 가 _CRT_INSECURE_DEPRECATE 로 표시한 함수 전부와 그것으로 바뀌는 TCHAR 이름, 사용 중단 전역 변수(문서 69)
+     "pattern": r"(?<![\w.>:])(?:%s|%s|%s)\s*\(|(?<![\w.>:])(?:%s)\b" % (_SCRT_OLD, _SCRT_NEW, _SCRT_TCHAR, _SCRT_GLOBALS),
+     "setting": "전처리기 정의 추가: _CRT_SECURE_NO_WARNINGS (TCHAR 이름(_tcscpy 등)과 전역 변수(_pgmptr, _timezone 등)의 경고도 끈다)",
+     "defines": ["_CRT_SECURE_NO_WARNINGS"]},
     {"id": "R-T2-CRT-SECURE-LOCAL", "tier": "T2", "category": "CRT", "review": True, "detector": "scrt_local",
-     "title": "지역 char 배열에 쓰는 strcpy/strcat/sprintf 를 보안 CRT 함수로(--compat-llm 2 이상, --deprecated fix)",
+     "title": "지역 char 배열에 쓰는 strcpy/strcat/sprintf 를 보안 CRT 함수로(--compat-llm 2 이상, --scope warn 이상)",
      "review_note": "버퍼가 모자랄 때의 동작이 달라진다(옛 함수는 넘쳐 썼고 보안 함수는 프로그램을 끝낸다). Debug 에서는 문자열 뒤가 0xFE 로 채워진다",
-     "when": {"since": 2005, "standing": True, "compat": 2, "deprecated": "fix"}},   # (0.15.2) suppress 면 경고만 끈다(R-T0-CRT-SECURE)
+     "when": {"since": 2005, "standing": True, "compat": 2}},   # (0.16.1) 4단계: --scope warn 이상. 그 밖에는 경고만 끈다(R-T0-CRT-SECURE)
     {"id": "R-T0-CRT-NONSTDC", "tier": "T0", "category": "CRT", "collapse": True,
-     "title": "POSIX 이름 함수 사용(C4996)", "when": {"since": 2005, "standing": True, "deprecated": "suppress"},
-     "pattern": r"(?<![\w.>:])(?:%s)\s*\(" % _NONSTDC,
-     "setting": "전처리기 정의 추가: _CRT_NONSTDC_NO_DEPRECATE"},
+     "title": "POSIX 이름 함수 사용(C4996)", "when": {"since": 2005, "standing": True},   # (0.16.1) 설정 안내는 늘
+     "pattern": r"(?<![\w.>:])(?:%s|%s)\s*\(" % (_NONSTDC, _NONSTDC_NEW),   # (0.16.1) UCRT 의 POSIX 이름 99개
+     "setting": "전처리기 정의 추가: _CRT_NONSTDC_NO_DEPRECATE (문서의 이름은 _CRT_NONSTDC_NO_WARNINGS. 둘 다 통한다)",
+     "defines": ["_CRT_NONSTDC_NO_DEPRECATE"]},
     {"id": "R-T1-CRT-NONSTDC", "tier": "T1", "category": "CRT",
      "title": "POSIX 이름 함수를 밑줄 이름으로 치환",
-     "when": {"since": 2005, "standing": True, "deprecated": "fix"},
+     "when": {"since": 2005, "standing": True},   # (0.16.1) 4단계: --scope warn 이상
      "pattern": r"(?<![\w.>:])(%s)\s*\(" % _NONSTDC, "group": 1, "action": {"type": "prefix", "text": "_"}},
     {"id": "R-T3-CRT-SECURE-REST", "tier": "T3", "category": "CRT", "llm": True, "soft": True, "detector": "crt_rest",
-     "title": "보안 CRT 경고(C4996)가 남은 호출을 sLLM 의 판단으로(--compat-llm 3, --deprecated fix)",
-     "when": {"since": 2005, "standing": True, "compat": 3, "deprecated": "fix"},
+     "title": "보안 CRT 경고(C4996)가 남은 호출을 sLLM 의 판단으로(--compat-llm 3, --scope warn 이상)",
+     "when": {"since": 2005, "standing": True, "compat": 3},
      "guidance": "이 호출은 사용 중단 경고(C4996) 대상이다. [근거: 보안 함수로 바꿀 수 있는지]에서 도구가 '바꿀 수 있다'고 판정한 호출만 바꾼다. "
                  "판정의 조건(받는 쪽 검사도 같다): 목적지가 이 함수의 지역 char 배열이거나 이 파일의 static char 배열이고, 크기를 숫자로 알며, "
                  "memcpy·send 같은 바이트 단위 함수에 쓰이지 않고, 쓸 내용의 최대 길이 + NUL 이 그 배열에 들어간다(원본이 리터럴이거나 크기를 아는 "
@@ -1935,20 +2001,20 @@ RULES = [
                  "inet_addr(문자열) 의 결과를 주소 변수에 넣는 문장은 inet_pton(AF_INET, 문자열, &주소변수) 로 고친다(반환값의 뜻이 다르다: 1 이 성공). "
                  "inet_ntoa(주소) 는 이 조각에 선언이 보이는 char 배열이 있을 때만 inet_ntop(AF_INET, &주소, 배열, sizeof(배열)) 로 고친다. "
                  "반환값을 바로 비교하거나 다른 함수에 넘기는 꼴, 확실하지 않은 꼴은 고치지 않는다. 고칠 줄이 없으면 NO_CHANGE 를 쓴다."},
-    {"id": "R-T0-WINSOCK-DEPR", "tier": "T0", "category": "Windows API", "collapse": True,
+    {"id": "R-T0-WINSOCK-DEPR", "defines": ["_WINSOCK_DEPRECATED_NO_WARNINGS"], "tier": "T0", "category": "Windows API", "collapse": True,
      "title": "사용 중단된 Winsock 함수 사용(C4996)", "when": {"since": 2013},
-     "pattern": r"(?<![\w.>:])(?:inet_addr|inet_ntoa|gethostbyname|gethostbyaddr|WSAAsyncSelect)\s*\(",
+     "pattern": r"(?<![\w.>:])(?:%s)\s*\(" % _WINSOCK_DEP,   # (0.16.1) SDK 의 _WINSOCK_DEPRECATED_BY 함수 35개와 A 판으로 바뀌는 일반 이름
      "setting": "전처리기 정의 추가: _WINSOCK_DEPRECATED_NO_WARNINGS",
      # (0.9.1 까지는 사용 줄을 sLLM 에 보내는 지침이 있었다. 새 함수는 인자와 반환값의 꼴이 달라 도구가 안전을 판정할 조건이 없어 뺐다)
     },
-    {"id": "R-T0-STD17-REMOVED", "tier": "T0", "category": "C++ 표준", "collapse": True,
+    {"id": "R-T0-STD17-REMOVED", "defines": ["_HAS_AUTO_PTR_ETC=1"], "tier": "T0", "category": "C++ 표준", "collapse": True,
      "title": "C++17에서 제거된 표준 라이브러리 기능 사용",
-     "when": {"min_std": "c++17", "deprecated": "suppress"},
+     "when": {"min_std": "c++17"},   # (0.16.1) 2단계: 설정 안내는 늘
      "pattern": r"\b(?:%s)\b" % _STD17_REMOVED,
      "setting": "전처리기 정의 추가: _HAS_AUTO_PTR_ETC=1 (또는 언어 표준을 C++14로 유지)"},
     {"id": "R-T3-STD17-REMOVED", "tier": "T3", "category": "C++ 표준", "llm": False,
      "title": "C++17에서 제거된 표준 라이브러리 기능 사용",
-     "when": {"min_std": "c++17", "deprecated": "fix"},
+     "when": {"min_std": "c++17"},   # (0.16.1) 2단계의 코드 처리: --scope all
      "pattern": r"\b(?:%s)\b" % _STD17_REMOVED,
      "guidance": "소유권 이전 등 타입에 따라 고치는 방법이 달라진다. 수동 검토 대상이다."},
     {"id": "R-T1-LITERAL-SPACE", "tier": "T1", "category": "언어 준수성",
@@ -1977,7 +2043,7 @@ RULES = [
      "pattern": r"->\s*_(?:ptr|cnt|base|flag|file|bufsiz|charbuf)\b|\b_iob\b|\b__iob_func\b",
      "guidance": "VS2015 이후 FILE 내부는 공개되지 않는다. 표준 함수로 다시 작성해야 한다."},
     {"id": "R-T3-HASH-MAP", "tier": "T3", "category": "C++ 표준", "llm": False,
-     "when": {"since": 2015, "deprecated": "fix", "removed": 2026},   # (0.16.0) VS2026(MSVC 14.51)에서 헤더가 없어져 방침과 무관하게 고쳐야 한다
+     "when": {"since": 2015, "removed": 2026},   # (0.16.1) 2단계의 코드 처리(--scope all). VS2026(MSVC 14.51)에서는 헤더가 없어져 1단계(늘)
      "title": "hash_map/hash_set 사용",
      "pattern": r"\bhash_(?:map|set|multimap|multiset)\b",
      "guidance": "unordered_map/unordered_set 으로 바꾸고 include 도 함께 바꿔야 한다."},
@@ -2025,7 +2091,7 @@ RULES = [
     {"id": "R-T2-WINVER-OLD", "tier": "T2", "category": "Windows API", "review": True, "when": {"since": 2010},
      "title": "WINVER / _WIN32_WINNT 값이 0x0501 미만(MFC, ATL 에서 C1189)", "detector": "winver_old",
      "ref": "MS 문서 'Update WINVER and _WIN32_WINNT'와 MFC 의 C1189 사례. 바꿀 값은 환경값의 대상 OS 로 정한다"},
-    {"id": "R-T0-KEYWORD-MACRO", "tier": "T0", "category": "C++ 표준", "collapse": True, "when": {"since": 2012},
+    {"id": "R-T0-KEYWORD-MACRO", "defines": ["_ALLOW_KEYWORD_MACROS"], "tier": "T0", "category": "C++ 표준", "collapse": True, "when": {"since": 2012},
      "title": "키워드를 매크로로 정의(C1189: forbids macroizing keywords)",
      "pattern": r"^[ \t]*#[ \t]*define[ \t]+(?:for|if|else|while|do|switch|case|default|break|continue|return|goto|private|"
                 r"protected|public|inline|const|static|virtual|explicit|typename|template|class|struct|union|enum|namespace|"
@@ -2076,24 +2142,26 @@ RULES = [
      "title": "wcstok 사용(인자 2개짜리는 표준과 달라 C4996 오류)", "pattern": r"(?<![\w.>:])wcstok\s*\(",
      "setting": "전처리기 정의 추가: _CRT_NON_CONFORMING_WCSTOK (인자 2개짜리 wcstok 을 쓰는 경우. 3개짜리면 필요 없다)",
      "ref": "MS 변경 이력 2015: wcstok 이 표준 형태(인자 3개)로 바뀜"},
-    {"id": "R-T0-HASH-MAP", "tier": "T0", "category": "C++ 표준", "collapse": True,
-     "title": "hash_map/hash_set 사용(C1189 사용 중단)", "when": {"since": 2015, "deprecated": "suppress", "until": 2026},
+    {"id": "R-T0-HASH-MAP", "defines": ["_SILENCE_STDEXT_HASH_DEPRECATION_WARNINGS"], "tier": "T0", "category": "C++ 표준", "collapse": True,
+     "title": "hash_map/hash_set 사용(C1189 사용 중단)", "when": {"since": 2015, "until": 2026},
      "pattern": r"\bhash_(?:map|set|multimap|multiset)\b",
      "setting": "전처리기 정의 추가: _SILENCE_STDEXT_HASH_DEPRECATION_WARNINGS (VS2022 까지. VS2026 의 MSVC 14.51 에서 헤더가 없어져 "
                 "unordered_map/unordered_set 으로 바꿔야 한다: 규칙 R-T3-HASH-MAP)",
      "ref": "MS 변경 이력 2015: hash_map, hash_set 사용 중단"},
-    {"id": "R-T0-EXP-FILESYSTEM", "tier": "T0", "category": "C++ 표준", "collapse": True, "when": {"since": 2019, "until": 2026},
+    {"id": "R-T0-EXP-FILESYSTEM", "defines": ["_SILENCE_EXPERIMENTAL_FILESYSTEM_DEPRECATION_WARNING"], "tier": "T0", "category": "C++ 표준", "collapse": True, "when": {"since": 2019, "until": 2026},
      "title": "<experimental/filesystem> 사용(C1189 사용 중단)",
      "pattern": r"^[ \t]*#[ \t]*include[ \t]*<experimental/filesystem>",
      "setting": "전처리기 정의 추가: _SILENCE_EXPERIMENTAL_FILESYSTEM_DEPRECATION_WARNING. 가능하면 <filesystem> 과 "
                 "std::filesystem 으로 바꾼다(C++17 필요)",
      "ref": "VS2019 16.3: experimental/filesystem 사용 중단"},
-    {"id": "R-T0-STD17-DEPRECATED", "tier": "T0", "category": "C++ 표준", "collapse": True, "ext": "cpp",
+    {"id": "R-T0-STD17-DEPRECATED", "defines": ["_SILENCE_ALL_CXX17_DEPRECATION_WARNINGS"], "tier": "T0", "category": "C++ 표준", "collapse": True, "ext": "cpp",
      "title": "C++17 에서 사용 중단된 표준 라이브러리 기능 사용(경고 C4996)", "when": {"min_std": "c++17"},
      "pattern": r"\bstd\s*::\s*(?:iterator\s*<|uncaught_exception\s*\(|result_of\b|not1\b|not2\b|unary_negate\b|binary_negate\b|"
                 r"get_temporary_buffer\b|return_temporary_buffer\b|raw_storage_iterator\b|is_literal_type\b|"
-                r"codecvt_utf8(?:_utf16)?\b|codecvt_utf16\b|wstring_convert\b|wbuffer_convert\b|allocator\s*<\s*void\s*>)|"
-                r"^[ \t]*#[ \t]*include[ \t]*<codecvt>",
+                r"codecvt_utf8(?:_utf16)?\b|codecvt_utf16\b|wstring_convert\b|wbuffer_convert\b|allocator\s*<\s*void\s*>|"
+                r"(?:i|o)?strstream(?:buf)?\b|codecvt\s*<\s*char(?:16|32)_t\b)|"                       # (0.16.1) STL4005, STL4020
+                r"^[ \t]*#[ \t]*include[ \t]*<(?:codecvt|strstream|ccomplex|cstdalign|cstdbool|ctgmath)>|"   # (0.16.1) STL4004, STL4005
+                r"::\s*(?:argument_type|first_argument_type|second_argument_type)\b",                    # (0.16.1) STL4007
      "setting": "C++17 에서는 경고만 난다(오류 아님). 끄려면 전처리기 정의 추가: _SILENCE_ALL_CXX17_DEPRECATION_WARNINGS. "
                 "단 C++20 이상에서는 그 가운데 result_of, not1/not2, uncaught_exception, raw_storage_iterator, is_literal_type, "
                 "get_temporary_buffer 가 없어져 오류다(규칙 R-T3-STD20-REMOVED)",
@@ -2103,17 +2171,17 @@ RULES = [
      "when": {"min_std": "c++17"}, "pattern": r"\busing\s+namespace\s+std\s*;",
      "setting": "C2872 'byte': 모호한 기호 가 나면 전처리기 정의 추가: _HAS_STD_BYTE=0",
      "ref": "C++17 std::byte 와 rpcndr.h 의 byte 충돌 사례"},
-    {"id": "R-T0-REGISTER", "tier": "T0", "category": "C++ 표준", "collapse": True, "ext": "cpp",
+    {"id": "R-T0-REGISTER", "cl_opts": ["/wd5033"], "tier": "T0", "category": "C++ 표준", "collapse": True, "ext": "cpp",
      "title": "register 저장 클래스 사용(C++17 에서 없어짐. 경고 C5033)", "when": {"min_std": "c++17"},
      "pattern": r"\bregister[ \t]+(?=[A-Za-z_])",
      "setting": "경고만 난다(오류 아님). 조치 불필요. 끄려면 컴파일러 옵션 /wd5033",
      "ref": "C++17: register 키워드 제거"},
-    {"id": "R-T0-DYN-EXCEPT", "tier": "T0", "category": "C++ 표준", "collapse": True, "ext": "cpp",
+    {"id": "R-T0-DYN-EXCEPT", "cl_opts": ["/wd5040"], "tier": "T0", "category": "C++ 표준", "collapse": True, "ext": "cpp",
      "title": "동적 예외 지정 throw(형식) 사용(C++17 에서 없어짐. 경고 C5040)", "when": {"min_std": "c++17"},
      "detector": "dyn_except_spec",
      "setting": "경고만 난다(오류 아님). 조치 불필요. 끄려면 컴파일러 옵션 /wd5040",
      "ref": "C++17: 동적 예외 지정 제거"},
-    {"id": "R-T0-STRICT-STRINGS", "tier": "T0", "category": "언어 준수성", "collapse": True,
+    {"id": "R-T0-STRICT-STRINGS", "cl_opts": ["/Zc:strictStrings-"], "tier": "T0", "category": "언어 준수성", "collapse": True,
      "title": "문자열 리터럴을 const 가 아닌 char* 로 받음(준수 모드에서 C2440/C2664)", "when": {"conformance": "on"},
      "pattern": r"(?<!const\s)\b(?:char|wchar_t|TCHAR|CHAR|WCHAR)\s*\*\s*\w+\s*(?:\[\s*\d*\s*\])?\s*=\s*(?:\{\s*)?"
                 r"(?:L|_T\s*\(\s*|TEXT\s*\(\s*)?\"|\b(?:LPSTR|LPTSTR|LPWSTR|PSTR|PTSTR|PWSTR|PCHAR)\s+\w+\s*=\s*"
@@ -2163,10 +2231,8 @@ RULES = [
                  "(소스가 UTF-8 이면 /utf-8). 프로젝트 전체를 예전대로 두려면 컴파일러 옵션 /Zc:char8_t- 를 준다.",
      "ref": "C++20 char8_t(P0482), /Zc:char8_t"},
     {"id": "R-T3-STD20-REMOVED", "tier": "T3", "category": "C++ 표준", "llm": False, "ext": "cpp", "when": {"min_std": "c++20"},
-     "title": "C++20 에서 제거된 표준 라이브러리 기능 사용(result_of, not1/not2, uncaught_exception 등)",
-     "pattern": r"(?<![\w.>:])(?:std\s*::\s*)?(?:result_of(?:_t)?\s*<|raw_storage_iterator\s*<|is_literal_type(?:_v)?\s*<|"
-                r"get_temporary_buffer\s*[<(]|return_temporary_buffer\s*[<(]|unary_negate\s*<|binary_negate\s*<|"
-                r"uncaught_exception\s*\(|not[12]\s*\()",
+     "title": "C++20 에서 제거된 표준 라이브러리 기능 사용(result_of, not1/not2, uncaught_exception 등). 코드 수정 검토(--scope all)",
+     "pattern": _STD20_REMOVED_PAT,
      "guidance": "/std:c++20 에서 없어졌다. result_of -> invoke_result, not1/not2 -> not_fn, uncaught_exception() -> uncaught_exceptions() > 0, "
                  "raw_storage_iterator 와 get_temporary_buffer -> uninitialized_copy, allocator 로 바꾼다. is_literal_type 은 쓰지 않게 고친다. "
                  "고치기 어려우면 언어 표준을 C++17 로 둔다.",
@@ -2205,7 +2271,7 @@ RULES = [
      "guidance": "VS2015 부터 런타임은 범용 CRT(ucrtbase.dll)와 vcruntime140.dll 로 나뉜다. 옛 DLL 이름을 LoadLibrary 등으로 직접 부르는 코드는 "
                  "대상 PC 에 그 런타임이 없으면 실패한다. 무엇을 위해 부르는지 확인한다.",
      "ref": "MS 변경 이력 2015(범용 CRT)"},
-    {"id": "R-T0-TR1-DEPR", "tier": "T0", "category": "C++ 표준", "collapse": True,
+    {"id": "R-T0-TR1-DEPR", "defines": ["_SILENCE_TR1_NAMESPACE_DEPRECATION_WARNING"], "tier": "T0", "category": "C++ 표준", "collapse": True,
      "when": {"since": 2017, "standing": True, "below_std": "c++17", "until": 2026},
      "title": "std::tr1 사용(VS2017 15.5 부터 C++14 모드에서 경고 STL4002, C4996)",
      "pattern": r"\btr1\s*::|\bstd\s*::\s*tr1\b",
@@ -2222,7 +2288,7 @@ RULES = [
      "pattern": r"^[ \t]*#[ \t]*include[ \t]*<experimental/filesystem>|\bstd\s*::\s*experimental\s*::\s*filesystem\b",
      "guidance": "<filesystem> 과 std::filesystem 으로 바꾼다(C++17 필요). path 의 일부 함수와 오류 처리의 뜻이 다르니 사용처를 확인한다.",
      "ref": "MSVC Build Tools 14.51: 오래 사용 중단된 비표준 기능 제거"},
-    {"id": "R-T0-STDEXT-ARR-ITERS", "tier": "T0", "category": "C++ 표준", "collapse": True, "when": {"since": 2022, "standing": True, "until": 2026},
+    {"id": "R-T0-STDEXT-ARR-ITERS", "defines": ["_SILENCE_STDEXT_ARR_ITERS_DEPRECATION_WARNING"], "tier": "T0", "category": "C++ 표준", "collapse": True, "when": {"since": 2022, "standing": True, "until": 2026},
      "title": "stdext::checked_array_iterator / unchecked_array_iterator 사용(VS2022 17.8 부터 C++17 이상에서 경고 STL4043)",
      "pattern": r"\b(?:make_)?(?:checked|unchecked)_array_iterator\b",
      "setting": "전처리기 정의 추가: _SILENCE_STDEXT_ARR_ITERS_DEPRECATION_WARNING (경고만 끈다. VS2026 의 MSVC 14.51 에서 없어진다: 규칙 R-T3-STDEXT-ARR-ITERS-REMOVED)",
@@ -2232,6 +2298,87 @@ RULES = [
      "pattern": r"\b(?:make_)?(?:checked|unchecked)_array_iterator\b",
      "guidance": "포인터를 그대로 쓰거나 std::span(C++20)으로 바꾼다. 범위 검사가 없어지므로 쓰는 범위가 배열 안인지 확인한다.",
      "ref": "MSVC Build Tools 14.51: 오래 사용 중단된 비표준 기능 제거"},
+    # ---- (0.16.1) 사용 중단 전수조사(docs/69)와 처리 범위(docs/70). level: 1 빌드 실패·코드, 2 빌드 실패·설정, 3 실행·동작, 4 경고, 5 권고 ----
+    {"id": "R-T3-CRT-SECURE-W", "tier": "T3", "category": "CRT", "llm": False, "collapse": True, "level": 4,
+     "when": {"since": 2005, "standing": True, "compat_max": 2},
+     "title": "보안 CRT 경고 대상 호출(설정으로 꺼진다). 보안 함수로 바꿀지 검토(--compat-llm 2 는 지역 char 배열의 strcpy·strcat·sprintf 만 바꾼다. "
+              "3 이면 줄마다 판정한다)", "detector": "scrt_w",   # (0.16.1) 2단계 규칙이 바꾸는 호출은 뺀다
+     "guidance": "경고는 _CRT_SECURE_NO_WARNINGS 로 꺼진다. 바꾸려면 버퍼 크기를 아는 곳만 _s 함수로 바꾼다(크기를 모르면 바꾸지 않는다)."},
+    {"id": "R-T1-CRT-NONSTDC-EXT", "tier": "T1", "category": "CRT", "level": 4, "detector": "posix_rename", "mode": "fix", "no_redetect": True,
+     "title": "POSIX 이름 함수를 밑줄 이름으로 치환(0.16.1 에 더한 82개. 그 함수를 선언하는 CRT 헤더를 include 하고, 패키지에 같은 이름이 없는 호출만)",
+     "when": {"since": 2005, "standing": True}},
+    {"id": "R-T3-CRT-NONSTDC-HOLD", "tier": "T3", "category": "CRT", "llm": False, "level": 4, "detector": "posix_rename", "mode": "hold",
+     "title": "POSIX 이름과 같은 이름의 호출인데 밑줄 이름으로 바꾸지 못함(CRT 헤더를 include 하지 않았거나 패키지에 같은 이름의 함수가 있다)",
+     "when": {"since": 2005, "standing": True},
+     "guidance": "CRT 함수를 부르는 것이면 밑줄 이름(open -> _open)으로 바꾸고 헤더를 include 한다. 패키지의 함수나 다른 라이브러리의 함수면 그대로 둔다."},
+    {"id": "R-T0-CRT-OBSOLETE", "tier": "T0", "category": "CRT", "collapse": True, "level": 4, "when": {"since": 2005, "standing": True},
+     "title": "폐기된 CRT 함수 사용(_sleep, _beep, _seterrormode 등. C4996)", "pattern": r"(?<![\w.>:])(?:%s)\s*\(" % _CRT_OBSOLETE,
+     "setting": "전처리기 정의 추가: _CRT_OBSOLETE_NO_WARNINGS", "defines": ["_CRT_OBSOLETE_NO_WARNINGS"],
+     "fix_hint": "_sleep -> Sleep, _beep -> Beep, _seterrormode -> SetErrorMode, _getsystime/_setsystime -> GetLocalTime/SetLocalTime, "
+                 "_loaddll/_unloaddll/_getdllprocaddr -> LoadLibrary/FreeLibrary/GetProcAddress, is_wctype -> iswctype"},
+    {"id": "R-T0-SWPRINTF-OLD", "tier": "T0", "category": "CRT", "collapse": True, "level": 4, "when": {"since": 2005, "standing": True},
+     "detector": "old_call", "mode": "swprintf",
+     "title": "크기 인자가 없는 옛 꼴 swprintf / vswprintf(표준 꼴은 둘째 인자가 크기다. C4996, C 파일은 오류)",
+     "setting": "크기 인자를 넣는다(swprintf(buf, _countof(buf), fmt, ...)). 옛 꼴을 그대로 쓰려면 전처리기 정의 _CRT_NON_CONFORMING_SWPRINTFS "
+                "(정의하면 그 파일의 모든 swprintf 가 옛 꼴이 된다. 표준 꼴과 섞여 있으면 쓰지 않는다)",
+     "fix_hint": "둘째 인자로 버퍼의 글자 수(_countof(buf))를 넣는다. 버퍼가 포인터면 크기를 아는 곳에서 넘긴다"},
+    {"id": "R-T3-WCSTOK-OLD", "tier": "T3", "category": "CRT", "llm": False, "level": 4, "when": {"since": 2015},
+     "detector": "old_call", "mode": "wcstok",
+     "title": "인자 2개짜리 wcstok(VS2015 부터 표준 꼴은 인자 3개. C4996, C 파일은 오류)",
+     "guidance": "셋째 인자로 wchar_t* 문맥 변수의 주소를 넣는다(wcstok(s, delim, &ctx)). 다음 호출에도 같은 변수를 넘긴다. "
+                 "그대로 두려면 _CRT_NON_CONFORMING_WCSTOK(R-T0-WCSTOK)"},
+    {"id": "R-T3-WINSOCK-DEPR-W", "tier": "T3", "category": "Windows API", "llm": False, "collapse": True, "level": 4, "when": {"since": 2013},
+     "title": "사용 중단된 Winsock 함수(inet_addr, inet_ntoa 말고). 새 함수로 바꿀지 검토",
+     "pattern": r"(?<![\w.>:])(?:%s)\s*\(" % "|".join(n for n in _WINSOCK_DEP.split("|") if n not in ("inet_addr", "inet_ntoa")),
+     "guidance": "gethostbyname -> getaddrinfo, gethostbyaddr -> getnameinfo, WSAAsync* -> WSAEventSelect 나 스레드, A 판 함수 -> W 판(WSASocketW 등). "
+                 "인자와 반환값의 꼴이 달라 사람이 바꾼다. 경고는 _WINSOCK_DEPRECATED_NO_WARNINGS 로 꺼진다."},
+    {"id": "R-T3-WINSOCK-INET-W", "tier": "T3", "category": "Windows API", "llm": False, "collapse": True, "level": 4,
+     "when": {"since": 2013, "compat_max": 2},
+     "title": "inet_addr / inet_ntoa 사용(--compat-llm 3 이면 sLLM 이 판단한다)", "pattern": r"(?<![\w.>:])(?:inet_addr|inet_ntoa)\s*\(",
+     "guidance": "inet_addr -> inet_pton(AF_INET, s, &addr)(반환값의 뜻이 다르다: 1 이 성공), inet_ntoa -> inet_ntop. 경고는 _WINSOCK_DEPRECATED_NO_WARNINGS 로 꺼진다."},
+    {"id": "R-T0-GETVERSIONEX", "tier": "T0", "category": "Windows API", "collapse": True, "level": 4, "when": {"since": 2013},
+     "title": "GetVersion / GetVersionEx 의 사용 중단 경고(C4996)", "pattern": r"(?<![\w.>:])(?:GetVersionEx[AW]?|GetVersion)\s*\(",
+     "setting": "이 경고를 끄는 정의가 없다(Windows SDK 의 __declspec(deprecated)). /sdl 이나 /WX 프로젝트면 그 줄을 #pragma warning(suppress: 4996) 으로 "
+                "감싸거나 프로젝트에서 4996 을 경고로 둔다(/wd4996 은 모든 사용 중단 경고를 끈다). 동작 변화는 R-T3-GETVERSIONEX"},
+    {"id": "R-T0-AFX-SECURE", "tier": "T0", "category": "MFC", "collapse": True, "level": 4, "detector": "tech", "include": r"(?i)^afx\w*\.h$",
+     "when": {"since": 2005, "standing": True},
+     "title": "MFC 사용(보안 때문에 사용 중단된 MFC 함수의 경고 C4996. 예: CRichEditCtrl::GetSelText(char*))",
+     "setting": "전처리기 정의 추가: _AFX_SECURE_NO_WARNINGS (stdafx.h/pch.h 에서 afx 헤더보다 먼저)", "defines": ["_AFX_SECURE_NO_WARNINGS"]},
+    {"id": "R-T0-ATL-SECURE", "tier": "T0", "category": "MFC", "collapse": True, "level": 4, "detector": "tech", "include": r"(?i)^atl\w*\.h$",
+     "when": {"since": 2005, "standing": True},
+     "title": "ATL 사용(보안 때문에 사용 중단된 ATL 함수의 경고 C4996)",
+     "setting": "전처리기 정의 추가: _ATL_SECURE_NO_WARNINGS (atl 헤더보다 먼저)", "defines": ["_ATL_SECURE_NO_WARNINGS"]},
+    {"id": "R-T3-AFX-ENABLE3D", "tier": "T3", "category": "MFC", "llm": False, "level": 4, "when": {"since": 2005, "standing": True},
+     "title": "CWinApp::Enable3dControls / Enable3dControlsStatic 호출(MFC 5.0 부터 쓸모없음. 사용 중단 경고)",
+     "pattern": r"(?<![\w])Enable3dControls(?:Static)?\s*\(",
+     "guidance": "3D 모양은 운영체제가 처리하므로 호출을 지운다(#ifdef _AFXDLL 로 감싼 줄이면 그 묶음째)."},
+    {"id": "R-T0-STD20-REMOVED", "tier": "T0", "category": "C++ 표준", "collapse": True, "ext": "cpp", "level": 2, "when": {"min_std": "c++20"},
+     "title": "C++20 에서 제거된 표준 라이브러리 기능 사용(result_of, not1/not2, uncaught_exception 등)", "pattern": _STD20_REMOVED_PAT,
+     "setting": "전처리기 정의 추가: _HAS_FEATURES_REMOVED_IN_CXX20=1 (MSVC STL 이 C++20 에서 뺀 기능을 되살린다. 코드 수정은 --scope all 의 R-T3-STD20-REMOVED)",
+     "defines": ["_HAS_FEATURES_REMOVED_IN_CXX20=1"], "ref": "MSVC STL yvals_core.h(_HAS_FEATURES_REMOVED_IN_CXX20 = !_HAS_CXX20)"},
+    {"id": "R-T0-STD20-DEPRECATED", "tier": "T0", "category": "C++ 표준", "collapse": True, "ext": "cpp", "level": 4, "when": {"min_std": "c++20"},
+     "title": "C++20 에서 사용 중단된 표준 라이브러리 기능 사용(u8path, 인자 없는 reserve(), is_pod, rel_ops, atomic_init, <ciso646> 등. STL4021~4036)",
+     "pattern": r"\bu8path\s*\(|\.\s*reserve\s*\(\s*\)|\bstd\s*::\s*is_pod(?:_v)?\b|\brel_ops\b|\bstd\s*::\s*atomic_init\s*\(|"
+                r"\ballocator\s*<[^<>;]*>\s*::\s*is_always_equal\b|^[ \t]*#[ \t]*include[ \t]*<ciso646>",
+     "setting": "전처리기 정의 추가: _SILENCE_ALL_CXX20_DEPRECATION_WARNINGS", "defines": ["_SILENCE_ALL_CXX20_DEPRECATION_WARNINGS"],
+     "fix_hint": "u8path -> path(u8string), reserve() -> shrink_to_fit(), is_pod -> is_standard_layout && is_trivial, rel_ops -> 연산자를 직접 정의, "
+                 "atomic_init -> 생성자나 store, <ciso646> -> <version> 또는 지움"},
+    {"id": "R-T0-STD23-DEPRECATED", "tier": "T0", "category": "C++ 표준", "collapse": True, "ext": "cpp", "level": 4, "when": {"min_std": "c++23preview"},
+     "title": "C++23 에서 사용 중단된 표준 라이브러리 기능 사용(aligned_storage, aligned_union, has_denorm, complex<정수> 등. STL4034~4042)",
+     "pattern": r"\bstd\s*::\s*aligned_(?:storage|union)(?:_t)?\b|\bhas_denorm(?:_loss)?\b|\bfloat_denorm_style\b|\bdenorm_(?:absent|present|indeterminate)\b|"
+                r"\bstd\s*::\s*complex\s*<\s*(?:int|long|short|char|unsigned|signed|bool)\b|"
+                r"\berrc\s*::\s*(?:no_message_available|no_stream_resources|not_a_stream|stream_timeout)\b",
+     "setting": "전처리기 정의 추가: _SILENCE_ALL_CXX23_DEPRECATION_WARNINGS", "defines": ["_SILENCE_ALL_CXX23_DEPRECATION_WARNINGS"],
+     "fix_hint": "aligned_storage -> alignas(T) std::byte buf[sizeof(T)], has_denorm -> 쓰지 않게, complex<int> -> complex<double>"},
+    {"id": "R-T1-TR1-NAMESPACE-W", "tier": "T1", "category": "C++ 표준", "level": 4,
+     "when": {"since": 2017, "standing": True, "below_std": "c++17", "until": 2026},
+     "title": "std::tr1:: 를 std:: 로 치환(C++14 대상의 사용 중단 경고 STL4002, --scope warn 이상)",
+     "pattern": r"\bstd\s*::\s*tr1\s*::", "action": {"type": "replace", "text": "std::"}},
+    {"id": "R-T3-TR1-BARE-W", "tier": "T3", "category": "C++ 표준", "llm": False, "level": 4,
+     "when": {"since": 2017, "standing": True, "below_std": "c++17", "until": 2026},
+     "title": "std:: 없이 쓴 tr1:: 또는 tr1 이름공간 자체를 씀(C++14 대상의 사용 중단 경고, --scope warn 이상)",
+     "pattern": r"(?<![\w:])tr1\s*::|\bstd\s*::\s*tr1\b(?!\s*::)",
+     "guidance": "tr1:: 를 std:: 로 바꾸고 using namespace std::tr1 은 지운다."},
     # ---- DB 접근 기술과 HMI/UI 구성 요소 (0.6.0) -------------------------------------------------------
     # 버전 전환에서 "코드가 쓰는 제품"에 따라 달라지는 것들이다. 어떤 제품을 쓰는지는 코드의 헤더, 클래스, 연결 문자열로
     # 알아낸다(탐지 함수 tech: include 는 #include/#import 의 파일 이름, strings 는 문자열 리터럴, code 는 본문).
@@ -2419,6 +2566,53 @@ def _mssql_txt(v):
 
 _RULE_INDEX = {}
 
+# (0.16.1) 규칙의 빌드 영향 단계(docs/70 의 4절). 규칙에 "level" 을 적으면 그 값을 쓴다. 없으면 이 표, 그다음 tier 로 정한다
+RULE_LEVELS = {
+    # 1 빌드 실패(코드를 고쳐야 한다)
+    "R-T2-WINABLE-H": 1, "R-T3-OSVER-GLOBALS": 1, "R-T2-AUTO-STORAGE": 1, "R-T2-MAKE-PAIR-NULL": 1, "R-T2-WINVER-OLD": 1,
+    "R-T3-STDINT-TYPEDEF": 1, "R-T3-KEYWORD-NAME-2010": 1, "R-T2-MAKE-PAIR": 1, "R-T2-C99-MATH-MACRO": 1, "R-T3-C99-MATH-FUNC": 1,
+    "R-T1-LITERAL-SPACE": 1, "R-T1-SNPRINTF-MACRO": 1, "R-T3-NARROWING-CHAR": 1, "R-T3-FILE-INTERNALS": 1, "R-T3-GETS-REMOVED": 1,
+    "R-T3-TIMESPEC": 1, "R-T3-CHAR16-TYPEDEF": 1, "R-T3-KEYWORD-NAME-2015": 1, "R-T1-TR1-NAMESPACE": 1, "R-T3-TR1-BARE": 1,
+    "R-T3-KEYWORD-NAME-CXX20": 1, "R-T3-U8-LITERAL": 1, "R-T3-EXP-FILESYSTEM-REMOVED": 1, "R-T3-STDEXT-ARR-ITERS-REMOVED": 1,
+    "R-T3-WINDOWLONG": 1, "R-T3-INLINE-ASM": 1, "R-T3-MSC-VER-BRANCH": 1,
+    # 2 빌드 실패(설정 한 줄로 풀린다)
+    "R-T0-KEYWORD-MACRO": 2, "R-T0-HASH-MAP": 2, "R-T3-HASH-MAP": 2, "R-T0-EXP-FILESYSTEM": 2, "R-T0-STD17-REMOVED": 2,
+    "R-T3-STD17-REMOVED": 2, "R-T0-STD-BYTE": 2, "R-T3-STD20-REMOVED": 2, "R-T0-STRICT-STRINGS": 2, "R-T0-ITER-DEBUG": 2,
+    # 3 실행·동작(빌드는 된다)
+    "R-T3-GETVERSIONEX": 3, "R-T3-TRIGRAPH": 3, "R-T3-VC-CRT-ASSEMBLY": 3, "R-T3-VC-CRT-DLL-NAME": 3, "R-T3-DTOR-THROW": 3,
+    "R-T3-SIZED-DELETE": 3, "R-T3-THROW0-THROWS": 3, "R-T3-PTR-TRUNC": 3,
+    # 4 경고
+    "R-T0-CRT-SECURE": 4, "R-T2-CRT-SECURE-LOCAL": 4, "R-T0-CRT-NONSTDC": 4, "R-T1-CRT-NONSTDC": 4, "R-T3-CRT-SECURE-REST": 4,
+    "R-T0-WINSOCK-DEPR": 4, "R-T3-WINSOCK-REST": 4, "R-T0-WCSTOK": 4, "R-T0-STD17-DEPRECATED": 4, "R-T0-REGISTER": 4,
+    "R-T0-DYN-EXCEPT": 4, "R-T0-TR1-DEPR": 4, "R-T0-STDEXT-ARR-ITERS": 4,
+    # 5 권고
+    "R-T3-STD-HEADER-NEED": 5,
+}
+
+
+def rule_level(rule, env=None):
+    """(0.16.1) 규칙의 빌드 영향 단계(0 환경, 1~5). 대상 VS 에서 제거된 것(when.removed 의 구간)은 1단계다"""
+    if "level" in rule:
+        lv = int(rule["level"])
+    elif rule["id"] in RULE_LEVELS:
+        lv = RULE_LEVELS[rule["id"]]
+    elif rule.get("category") in ("DB", "HMI"):
+        lv = 0
+    else:
+        lv = {"T0": 4, "T1": 1, "T2": 1}.get(rule.get("tier"), 3)
+    rem = (rule.get("when") or {}).get("removed")
+    if env and rem is not None and env.get("from_vs") is not None and env["from_vs"] < int(rem) <= env["to_vs"]:
+        return 1
+    return lv
+
+
+def env_scope(env):
+    """(0.16.1) 환경값의 처리 범위. 0.15 모양의 환경값(policy.deprecated_warnings)은 fix -> all, suppress -> build 로 읽는다(내부 시험용)"""
+    sc = (env or {}).get("scope")
+    if sc in SCOPES:
+        return sc
+    return {"fix": "all", "suppress": "build"}.get(((env or {}).get("policy") or {}).get("deprecated_warnings"), "build")
+
 
 def rule_state(rule, env):
     """규칙이 이 환경값에서 켜지는지와 그 이유. 돌려주는 값: (켜짐 여부, 이유)
@@ -2451,10 +2645,17 @@ def rule_state(rule, env):
         return False, "플랫폼 %s 에서만 해당(지금 %s)" % (w["platform"], env["platform"])
     if "conformance" in w and env["conformance"] != w["conformance"]:
         return False, "준수 모드 %s 에서만 해당(지금 %s)" % (w["conformance"], env["conformance"])
-    if "deprecated" in w and not rem_hit and env["policy"]["deprecated_warnings"] != w["deprecated"]:
-        return False, "deprecated 처리 방침 %s 에서만 해당(지금 %s)" % (w["deprecated"], env["policy"]["deprecated_warnings"])
+    if "deprecated" in w:                                      # (0.16.1) 외부 규칙 파일의 옛 키(load_rules 가 막는다)
+        return False, "when.deprecated 는 0.16.1 에서 없앴다(level 과 --scope 로 정한다)"
     if "compat" in w and int(env.get("compat") or 1) < int(w["compat"]):       # 환경 호환성 항목의 처리 깊이(--compat-llm)
         return False, "--compat-llm %d 이상에서만 해당(지금 %d)" % (int(w["compat"]), int(env.get("compat") or 1))
+    if "compat_max" in w and int(env.get("compat") or 1) > int(w["compat_max"]):   # (0.16.1)
+        return False, "--compat-llm %d 이하에서만 해당(지금 %d. 더 깊은 단계의 규칙이 맡는다)" % (int(w["compat_max"]), int(env.get("compat") or 1))
+    if rule.get("tier") != "T0":                               # (0.16.1) 처리 범위: 코드 처리(고침·수동 검토)는 단계마다 켜는 범위가 다르다
+        lv, sc = rule_level(rule, env), env_scope(env)
+        need = LEVEL_CODE_SCOPE.get(lv)
+        if need and SCOPE_RANK[sc] < SCOPE_RANK[need]:
+            return False, "처리 범위 %s 밖(%d단계 %s: 코드 처리는 --scope %s%s)" % (sc, lv, LEVEL_NAMES[lv], need, "" if need == "all" else " 이상")
     if "db_since" in w or "db_compat" in w or "db_compat_max" in w:   # (0.14.6) SQL Server 판의 구간과 DB 규칙의 처리 깊이
         a = env.get("db") or {}
         f, t2 = mssql_ver(a.get("from")), mssql_ver(a.get("to"))
@@ -2497,7 +2698,7 @@ def rule_when_text(rule):
     parts = []
     if "since" in w:
         parts.append("VS%s부터%s" % (w["since"], "(원본이 그 뒤여도)" if w.get("standing") else ""))
-    for key, label in (("min_std", "표준>="), ("below_std", "표준<"), ("platform", "플랫폼="), ("conformance", "준수모드="), ("deprecated", "deprecated=")):
+    for key, label in (("min_std", "표준>="), ("below_std", "표준<"), ("platform", "플랫폼="), ("conformance", "준수모드=")):
         if key in w:
             parts.append(label + str(w[key]))
     if "until" in w:                                                   # (0.16.0)
@@ -2506,6 +2707,8 @@ def rule_when_text(rule):
         parts.append("또는 VS%s 에서 제거(원본이 그 앞이면 다른 조건과 무관)" % w["removed"] if len(w) > 1 else "VS%s 에서 제거(원본이 그 앞일 때)" % w["removed"])
     if "compat" in w:
         parts.append("--compat-llm>=%s" % w["compat"])
+    if "compat_max" in w:
+        parts.append("--compat-llm<=%s" % w["compat_max"])
     if "db_since" in w:
         parts.append("SQL Server %s부터%s" % (_mssql_txt(float(w["db_since"])), "(원본이 그 뒤여도)" if w.get("db_standing") else ""))
     if "db_compat" in w:
@@ -2535,6 +2738,11 @@ def load_rules(extra_path):
                 if since is not None and since not in VERSION_MAP:
                     raise UserInputError("규칙 %s 의 when.%s 값이 올바르지 않습니다: %r. VS 제품 연도(%s)로 적습니다"
                                          % (r["id"], wk, since, ", ".join(str(y) for y in sorted(VERSION_MAP))))
+            if "deprecated" in (r.get("when") or {}):            # (0.16.1)
+                raise UserInputError("규칙 %s: when.deprecated 는 0.16.1 에서 없앴습니다. 규칙에 \"level\"(1 빌드 실패·코드, 2 빌드 실패·설정, "
+                                     "3 실행·동작, 4 경고, 5 권고)을 적으면 --scope 에 따라 켜집니다" % r["id"])
+            if "level" in r and str(r["level"]) not in ("0", "1", "2", "3", "4", "5"):
+                raise UserInputError("규칙 %s 의 level 값이 올바르지 않습니다: %r (0~5)" % (r["id"], r["level"]))
             for wk in ("min_std", "below_std"):
                 v = (r.get("when") or {}).get(wk)
                 if v is not None and v not in STD_RANK:
@@ -2649,6 +2857,35 @@ RULE_TESTS = {
     "R-T0-STDEXT-ARR-ITERS": [{"code": "auto it = stdext::make_checked_array_iterator(p, 10);", "hits": 1}, {"code": "auto it = p;", "hits": 0}],
     "R-T3-STDEXT-ARR-ITERS-REMOVED": [{"code": "stdext::checked_array_iterator<int*> it(p, 10);", "hits": 1},
                                       {"code": "int* it = p;", "hits": 0}],
+    # (0.16.1)
+    "R-T0-CRT-SECURE": [{"code": "void f(){ _tcscpy(a, b); _wfopen(p, m); setbuf(fp, 0); char* q = _pgmptr; strcpy(a, b); }", "hits": 5},
+                        {"code": "void f(){ strcpy_s(a, 4, b); obj.strcpy(a); my_fopen(p); _tcscpy_s(a, 4, b); }", "hits": 0}],
+    "R-T0-CRT-NONSTDC": [{"code": "void f(){ unlink(p); getcwd(b, 10); strdup(s); }", "hits": 3},
+                         {"code": "void f(){ _unlink(p); x.unlink(p); }", "hits": 0}],
+    "R-T1-CRT-NONSTDC-EXT": [
+        {"code": "#include <io.h>\n#include <direct.h>\nvoid f(){ int h = open(p, 0); close(h); mkdir(d); }", "hits": 3,
+         "after": "#include <io.h>\n#include <direct.h>\nvoid f(){ int h = _open(p, 0); _close(h); _mkdir(d); }"},
+        {"code": "#include <stdio.h>\nvoid f(){ int h = open(p, 0); }", "hits": 0},
+        {"code": "#include <io.h>\nint close(int x);\nvoid f(){ close(1); a.close(); }", "hits": 0}],
+    "R-T3-CRT-NONSTDC-HOLD": [{"code": "#include <stdio.h>\nvoid f(){ int h = open(p, 0); }\nint read(int);\nvoid g(){ read(1); }", "hits": 2},
+                              {"code": "#include <io.h>\nvoid f(){ close(1); }", "hits": 0}],
+    "R-T0-CRT-OBSOLETE": [{"code": "void f(){ _sleep(10); _beep(1, 2); }", "hits": 2}, {"code": "void f(){ Sleep(10); }", "hits": 0}],
+    "R-T0-SWPRINTF-OLD": [{"code": "void f(){ swprintf(buf, L\"%d\", n); vswprintf(buf, _T(\"%s\"), ap); }", "hits": 2},
+                          {"code": "void f(){ swprintf(buf, 10, L\"%d\", n); swprintf_s(buf, 10, L\"x\"); }", "hits": 0}],
+    "R-T3-WCSTOK-OLD": [{"code": "void f(){ p = wcstok(s, L\" \"); }", "hits": 1}, {"code": "void f(){ p = wcstok(s, L\" \", &c); }", "hits": 0}],
+    "R-T0-WINSOCK-DEPR": [{"code": "void f(){ WSASocketA(a, b, c, 0, 0, 0); gethostbyname(n); WSAStringToAddress(s, 2, 0, a, &l); }", "hits": 3},
+                          {"code": "void f(){ WSASocketW(a, b, c, 0, 0, 0); getaddrinfo(n, 0, 0, &r); }", "hits": 0}],
+    "R-T3-WINSOCK-DEPR-W": [{"code": "void f(){ gethostbyname(n); inet_addr(s); }", "hits": 1}],
+    "R-T0-AFX-SECURE": [{"code": "#include <afxwin.h>\n#include \"afxext.h\"", "hits": 2}, {"code": "#include <windows.h>", "hits": 0}],
+    "R-T3-AFX-ENABLE3D": [{"code": "BOOL A::InitInstance(){ Enable3dControls(); Enable3dControlsStatic(); }", "hits": 2},
+                          {"code": "void f(){ My3d(); }", "hits": 0}],
+    "R-T0-STD20-DEPRECATED": [{"code": "#include <ciso646>\nvoid f(){ v.reserve(); bool b = std::is_pod<T>::value; using namespace std::rel_ops; }", "hits": 4},
+                              {"code": "void f(){ v.reserve(10); }", "hits": 0}],
+    "R-T0-STD23-DEPRECATED": [{"code": "std::aligned_storage<8, 8>::type s; bool d = std::numeric_limits<float>::has_denorm; std::complex<int> c;", "hits": 3},
+                              {"code": "std::complex<double> c; alignas(8) unsigned char s[8];", "hits": 0}],
+    "R-T0-STD17-DEPRECATED": [{"code": "#include <strstream>\nstd::ostrstream os; typedef F::argument_type A; std::codecvt<char16_t, char, std::mbstate_t> c;", "hits": 4},
+                              {"code": "std::ostringstream os; typedef F::value_type V;", "hits": 0}],
+    "R-T1-TR1-NAMESPACE-W": [{"code": "std::tr1::shared_ptr<int> p;", "hits": 1, "after": "std::shared_ptr<int> p;"}],
 }
 
 
@@ -2656,7 +2893,7 @@ def run_rule_tests(rules):
     """규칙에 붙은 시험 예를 돌린다. 돌려주는 값: [(규칙 ID, 번호, 통과 여부, 설명)]
     규칙의 발동 조건(when)은 보지 않는다. 탐지와 치환만 본다."""
     env = {"from_vs": 2005, "to_vs": 2022, "cpp_standard": "c++17", "conformance": "on", "platform": "x64", "charset": "keep",
-           "policy": {"deprecated_warnings": "fix"}}
+           "scope": "all"}                                     # (0.16.1) 모든 단계(0.16.0 의 fix 와 같음)
     out = []
     for r in rules:
         for no, t in enumerate(list(r.get("tests") or []) or RULE_TESTS.get(r["id"], []), 1):
@@ -3127,6 +3364,109 @@ def _det_std_header_need(rule, doc, env=None):
             continue
         name = " ".join(doc.text[m.start():m.end()].split()).rstrip("(<:")
         hits.append({"start": m.start(), "end": m.end(), "detail": "%s 를 쓰는데 <%s> 를 include 하지 않음(이 파일과 include 로 닿는 패키지 헤더 기준)" % (name, h)})
+    return hits
+
+
+def _incl_seen(doc):
+    """(0.16.1) 이 파일과 include 로 닿는 패키지 헤더가 include 하는 헤더 이름(소문자, 경로 없이)"""
+    docs, ctx, out = [doc], _DET.get("ctx"), set()
+    if ctx is not None:
+        try:
+            docs += [get_doc(ctx, p) for p in _inc_reach(ctx, doc.rel) if p != doc.rel]
+        except Exception:
+            pass
+    for d in docs:
+        for m in _INCLUDE_LINE_RE.finditer(d.text):
+            if d.code[m.start(1)] == "#":
+                out.add(m.group(2).strip().replace("\\", "/").rsplit("/", 1)[-1].lower())
+    return out
+
+
+_DECL_NAME_RE = re.compile(r"(?<![\w.>:~])([A-Za-z_]\w*)\s*\(")
+
+
+def _pkg_declared(doc, names):
+    """(0.16.1) names 가운데 패키지(검사 단계 밖에서는 이 파일)에 함수로 선언·정의된 이름. 앞이 형식 이름·*·& 인 'name(' 를 선언으로 본다"""
+    ctx = _DET.get("ctx")
+    cache = _DET.setdefault("decl_cache", {})
+    key = id(ctx) if ctx is not None else ("doc", doc.rel, len(doc.text))
+    if key not in cache:
+        docs = [doc]
+        if ctx is not None:
+            try:
+                docs = [get_doc(ctx, r["path"]) for r in ctx.store.q("SELECT path FROM files WHERE kind='source'")]
+            except Exception:
+                docs = [doc]
+        found = set()
+        allnames = set(_NONSTDC_HDR)
+        for d in docs:
+            st = d.struct
+            for m in _DECL_NAME_RE.finditer(st):
+                n = m.group(1)
+                if n not in allnames:
+                    continue
+                before = st[max(0, m.start() - 60):m.start()].rstrip()
+                pw = re.search(r"(?<![\w])([A-Za-z_]\w*)$", before)
+                if (pw and pw.group(1) not in _KW_STOP and pw.group(1) not in ("return", "case")) or before.endswith(("*", "&")) \
+                        or re.search(r"\bdefine[ \t]+$", d.code[max(0, m.start() - 20):m.start()]):
+                    found.add(n)
+            for m in re.finditer(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)", d.code, re.M):   # 같은 이름의 매크로
+                if m.group(1) in allnames:
+                    found.add(m.group(1))
+        cache.clear()
+        cache[key] = found
+    return cache[key] & set(names)
+
+
+def _det_posix_rename(rule, doc, env=None):
+    """(0.16.1) 0.16.1 에 더한 POSIX 이름(_NONSTDC_NEW) 호출. mode fix: 바꿀 수 있는 호출(그 이름을 선언하는 CRT 헤더를 include 하고,
+    패키지에 같은 이름의 선언·정의·매크로가 없다)을 밑줄 이름으로. mode hold: 조건에 맞지 않는 호출(수동 검토)"""
+    ms = list(_rx(r"(?<![\w.>:~])(%s)\s*\(" % _NONSTDC_NEW).finditer(doc.code))
+    if not ms:
+        return []
+    have, decl = _incl_seen(doc), _pkg_declared(doc, {m.group(1) for m in ms})
+    hits = []
+    for m in ms:
+        n = m.group(1)
+        before = doc.struct[max(0, m.start() - 60):m.start()].rstrip()
+        pw = re.search(r"(?<![\w])([A-Za-z_]\w*)$", before)
+        if (pw and pw.group(1) not in _KW_STOP) or (before.endswith(("*", "&")) and not before.endswith("&&")):
+            continue                                          # 선언·정의의 자리(int close(int x);)는 호출이 아니다
+        hdrs = _NONSTDC_HDR.get(n, [])
+        if n in decl:
+            why = "패키지에 같은 이름의 함수(또는 매크로)가 있다"
+        elif not set(h.lower() for h in hdrs) & have:
+            why = "이 이름을 선언하는 CRT 헤더(<%s>)를 이 파일과 include 로 닿는 패키지 헤더가 include 하지 않는다" % ">, <".join(hdrs)
+        else:
+            why = ""
+        if rule.get("mode") == "hold":
+            if why:
+                hits.append({"start": m.start(1), "end": m.end(1), "detail": "%s: %s" % (n, why)})
+        elif not why:
+            hits.append({"start": m.start(1), "end": m.end(1), "after": "_" + n, "detail": "%s -> _%s" % (n, n)})
+    return hits
+
+
+def _det_old_call(rule, doc, env=None):
+    """(0.16.1) 옛 꼴 호출. mode swprintf: swprintf/vswprintf 의 둘째 인자가 문자열(크기 인자가 없는 옛 꼴), mode wcstok: wcstok 의 인자가 2개"""
+    mode = rule.get("mode")
+    names = "swprintf|vswprintf" if mode == "swprintf" else "wcstok"
+    hits = []
+    for m in _rx(r"(?<![\w.>:])(%s)\s*\(" % names).finditer(doc.code):
+        cl = _paren_close(doc.struct, m.end() - 1)
+        if cl < 0:
+            continue
+        parts = _split_top(doc.struct, m.end(), cl)
+        if mode == "swprintf":
+            if len(parts) < 2:
+                continue
+            a = doc.text[parts[1][0]:parts[1][1]].strip()
+            if not re.match(r'(?:L|u|U|u8)?"|_T\s*\(|TEXT\s*\(|_TEXT\s*\(', a):
+                continue
+        elif len(parts) != 2:
+            continue
+        la, lb = doc.line_span(doc.line_of(m.start()))
+        hits.append({"start": m.start(), "end": m.end(), "detail": doc.text[la:lb].strip()[:120]})
     return hits
 
 
@@ -3877,10 +4217,8 @@ def _det_scrt_local(rule, doc, env=None):
     """지역 char 배열에 쓰는 strcpy / strcat / sprintf 호출을 찾아 보안 CRT 함수로 바꾸는 수정을 만든다.
     한 줄에 보안 CRT 경고 대상 호출이 여럿이면 모두 조건에 맞아야 그 줄을 바꾼다.
     바꾸는 범위는 함수 이름부터 첫 인자의 끝까지다: strcpy(buf  ->  strcpy_s(buf, sizeof(buf)   (나머지 인자와 공백은 건드리지 않는다)"""
-    if _DET["pattern"] is None:
-        _DET["pattern"] = next(r["pattern"] for r in RULES if r["id"] == "R-T0-CRT-SECURE")
     by_line = OrderedDict()
-    for m in _rx(_DET["pattern"]).finditer(doc.code):
+    for m in _rx(_SCRT_OLD_PAT).finditer(doc.code):              # (0.16.1) 0.16.0 과 같은 목록(탐지 목록을 넓혀도 변환 판정은 그대로)
         if doc.code[m.start():m.end()].rstrip("( \t\r\n") == "gets":
             continue                                          # gets 는 없어진 함수다. 다른 규칙(R-T3-GETS-REMOVED)이 맡는다
         by_line.setdefault(doc.line_of(m.start()), []).append(m)
@@ -3925,21 +4263,39 @@ _CRT_REST_POSIX = r"(?<![\w.>:])(?:itoa|ltoa|ultoa|strlwr|strupr)\s*\("     # �
 def _det_crt_rest(rule, doc, env=None):
     """보안 CRT 경고(C4996)에 걸린 호출 전부. 이슈의 범위는 여는 괄호 한 글자다.
     그래야 이름만 바꾸는 규칙(itoa -> _itoa)의 수정과 겹치지 않고, 2단계가 바꾼 호출(이름부터 첫 인자까지)과는 겹쳐서 저절로 빠진다."""
-    if _DET["pattern"] is None:
-        _DET["pattern"] = next(r["pattern"] for r in RULES if r["id"] == "R-T0-CRT-SECURE")
     hits, seen = [], set()
-    for pat in (_DET["pattern"], _CRT_REST_POSIX):
+    for pat in (_SCRT_REST_PAT, _CRT_REST_POSIX):
         for m in _rx(pat).finditer(doc.code):
-            if doc.code[m.start():m.end()].rstrip("( \t\r\n") == "gets" or m.end() in seen:
+            name = doc.code[m.start():m.end()].rstrip("( \t\r\n").strip()
+            if name == "gets" or m.end() in seen:
                 continue                                      # gets 는 없어진 함수다. R-T3-GETS-REMOVED 가 맡는다
             seen.add(m.end())
             la, lb = doc.line_span(doc.line_of(m.start()))
             h = {"start": m.end() - 1, "end": m.end(), "detail": doc.text[la:lb].strip()[:120]}
+            if pat == _SCRT_REST_PAT and name not in _SCRT_OLD_SET:   # (0.16.1) 넓힌 목록의 이름: 증명할 수 있는 꼴이 없어 보내지 않는다
+                h["hold"] = ("보류(자동 변환·sLLM 대상 밖): %s 은(는) 도구가 안전을 증명하는 꼴(char 배열의 strcpy·strcat·sprintf)이 아니다. "
+                             "경고는 설정(_CRT_SECURE_NO_WARNINGS)으로 꺼진다. 고칠지는 사람이 정한다" % name)
+                hits.append(h)
+                continue
             hold = _crt_rest_hold(doc, m)
             if hold:
                 h["hold"] = hold
             hits.append(h)
     return sorted(hits, key=lambda h: h["start"])
+
+
+def _det_scrt_w(rule, doc, env=None):
+    """(0.16.1) R-T3-CRT-SECURE-W: 보안 CRT 경고가 남는 호출(수동 검토 목록). 2단계 규칙(R-T2-CRT-SECURE-LOCAL)이 켜져 있으면 그것이 바꾸는 호출은 뺀다"""
+    hits = [{k: v for k, v in h.items() if k != "hold"} for h in _det_crt_rest(rule, doc, env)]   # 수동 검토 항목이라 보류 사유는 쓰지 않는다
+    local = next((r for r in RULES if r["id"] == "R-T2-CRT-SECURE-LOCAL"), None)   # 2단계 규칙
+    if not hits or local is None or not env or not rule_state(local, env)[0]:
+        return hits                                            # 2단계가 꺼져 있으면 전부 남는다
+    keep, _DET["stat"] = _DET.get("stat"), None                # 2단계 판정의 집계를 두 번 세지 않게 잠시 끈다
+    try:
+        spans = [(h["start"], h["end"]) for h in _det_scrt_local(local, doc, env)]   # 2단계가 바꿀 범위(이름부터 첫 인자까지)
+    finally:
+        _DET["stat"] = keep                                    # 집계를 되돌린다
+    return [h for h in hits if not any(a <= h["start"] < b for a, b in spans)]   # 바뀌는 호출의 여는 괄호는 그 범위 안에 있다
 
 
 def _crt_rest_hold(doc, m):
@@ -3979,13 +4335,14 @@ def _det_winsock_rest(rule, doc, env=None):
     return hits
 
 
-_DETECTORS = {"str_replace": _det_str_replace, "crt_rest": _det_crt_rest, "winsock_rest": _det_winsock_rest, "scrt_local": _det_scrt_local, "tech": _det_tech, "literal_ident": _det_literal_ident, "snprintf_macro": _det_snprintf_macro,
+_DETECTORS = {"str_replace": _det_str_replace, "crt_rest": _det_crt_rest, "scrt_w": _det_scrt_w, "winsock_rest": _det_winsock_rest, "scrt_local": _det_scrt_local, "tech": _det_tech, "literal_ident": _det_literal_ident, "snprintf_macro": _det_snprintf_macro,
               "stdint_typedef": _det_stdint_typedef, "narrowing_char_init": _det_narrowing_char_init,
               "guarded_decl": _det_guarded_decl, "guard_macro": _det_guard_macro, "winver_old": _det_winver_old,
               "dyn_except_spec": _det_dyn_except_spec,
               # (0.16.0)
               "msc_ver_branch": _det_msc_ver_branch, "std_header_need": _det_std_header_need, "trigraph": _det_trigraph,
-              "keyword_name": _det_keyword_name, "u8_literal": _det_u8_literal, "throw_in_nothrow": _det_throw_in_nothrow}
+              "keyword_name": _det_keyword_name, "u8_literal": _det_u8_literal, "throw_in_nothrow": _det_throw_in_nothrow,
+              "posix_rename": _det_posix_rename, "old_call": _det_old_call}   # (0.16.1)
 
 
 def rule_hits(rule, doc, env=None):
@@ -4027,10 +4384,16 @@ KNOWN_CHANGES = [
     ("SQL2022", "DB", "SQL Server Native Client 제거, 새 드라이버의 암호화 기본값", "규칙", "R-T2-DB-ODBC-SNAC, R-T0-DB-ENCRYPT, R-T3-DB-SQLNCLI, R-T3-DB-SNAC-ODBC",
      "ODBC 연결 문자열의 SNAC 이름은 --compat-llm 2 부터 기계적으로 바꾼다"),
     # (기준, 분류, 변경 항목, 처리 방식, 규칙 ID 또는 오류 코드, 비고)
-    ("2005", "CRT", "보안 CRT 함수 사용 중단 경고(C4996)", "설정", "R-T0-CRT-SECURE, R-T2-CRT-SECURE-LOCAL, R-T3-CRT-SECURE-REST",
+    ("2005", "CRT", "보안 CRT 함수 사용 중단 경고(C4996). UCRT 의 191개와 TCHAR 이름 60개, 전역 변수 9개(0.16.1)", "설정",
+     "R-T0-CRT-SECURE, R-T2-CRT-SECURE-LOCAL, R-T3-CRT-SECURE-REST, R-T3-CRT-SECURE-W",
      "설정으로 경고를 끈다. --compat-llm 2 이상이면 지역 char 배열에 쓰는 호출만 규칙으로 바꾸고, 3 이면 남은 호출을 sLLM 의 판단에 맡긴다"),
-    ("2005", "CRT", "POSIX 이름 함수 사용 중단(strdup 등)", "규칙", "R-T0-CRT-NONSTDC, R-T1-CRT-NONSTDC", "방침에 따라 설정 또는 치환"),
-    ("2005", "CRT", "swprintf 에 크기 인자 필요", "오류표", "C4996, C2664", "인자 수를 세어야 해서 규칙으로 잡지 않는다"),
+    ("2005", "CRT", "POSIX 이름 함수 사용 중단(strdup 등). UCRT 의 99개(0.16.1)", "규칙",
+     "R-T0-CRT-NONSTDC, R-T1-CRT-NONSTDC, R-T1-CRT-NONSTDC-EXT, R-T3-CRT-NONSTDC-HOLD",
+     "설정 안내는 늘. --scope warn 이상에서 밑줄 이름으로(0.16.1 에 더한 82개는 CRT 헤더를 include 하고 패키지에 같은 이름이 없을 때만)"),
+    ("2005", "CRT", "swprintf 에 크기 인자 필요(옛 꼴 C4996, C 파일은 오류)", "규칙", "R-T0-SWPRINTF-OLD, R-T3-SWPRINTF-OLD-FIX", "둘째 인자가 문자열인 호출을 탐지"),
+    ("2005", "CRT", "폐기된 CRT 함수(_sleep, _beep 등 9개)", "설정", "R-T0-CRT-OBSOLETE, R-T3-CRT-OBSOLETE-FIX", ""),
+    ("2005", "MFC", "보안 때문에 사용 중단된 MFC·ATL 함수(_AFX_INSECURE_DEPRECATE), Enable3dControls", "설정",
+     "R-T0-AFX-SECURE, R-T0-ATL-SECURE, R-T3-AFX-ENABLE3D", "공개 목록이 없어 MFC·ATL 헤더를 쓰면 설정을 안내한다"),
     ("2005", "CRT", "time_t 가 64비트", "없음", "", "빌드는 된다. 구조체 크기와 파일 형식이 달라질 수 있어 동작 확인 대상"),
     ("2005", "CRT", "pow(int, int) 등 오버로드 제거", "오류표", "C2668", "타입 정보가 필요하다"),
     ("2005", "CRT", "단일 스레드 CRT(/ML) 제거", "프로젝트 점검", "LNK1104", ""),
@@ -4051,19 +4414,20 @@ KNOWN_CHANGES = [
     ("2010", "배포", "런타임이 매니페스트 공유 어셈블리가 아님(VC80/VC90 의존성, _BIND_TO_CURRENT_*)", "규칙", "R-T3-VC-CRT-ASSEMBLY", "탐지만"),
     ("2010", "표준 라이브러리", "stdint.h 추가(자체 typedef 와 충돌)", "규칙", "R-T3-STDINT-TYPEDEF", "sLLM"),
     ("2010", "표준 라이브러리", "make_pair(x, NULL) 의 NULL 이 int 로 추론됨(rvalue 참조)", "규칙", "R-T2-MAKE-PAIR-NULL", "make_pair 인자인 경우만"),
-    ("2010", "표준 라이브러리", "반복자 디버그 매크로가 _ITERATOR_DEBUG_LEVEL 로 통합", "설정", "R-T0-ITER-DEBUG", "불일치는 LNK2038"),
+    ("2010", "표준 라이브러리", "반복자 디버그 매크로가 _ITERATOR_DEBUG_LEVEL 로 통합", "설정", "R-T0-ITER-DEBUG, R-T3-ITER-DEBUG-FIX", "불일치는 LNK2038"),
     ("2010", "표준 라이브러리", "checked_, unchecked_ 함수 제거", "오류표", "C2039", "드물다"),
     ("2010", "프로젝트", "프로젝트 형식이 .vcxproj 로 바뀜", "없음", "", "변환은 Visual Studio 가 한다(build_guide.md)"),
     ("2012", "표준 라이브러리", "make_pair 의 명시적 템플릿 인자", "규칙", "R-T2-MAKE-PAIR", ""),
-    ("2012", "표준 라이브러리", "키워드를 매크로로 정의하면 오류", "설정", "R-T0-KEYWORD-MACRO", ""),
+    ("2012", "표준 라이브러리", "키워드를 매크로로 정의하면 오류", "설정", "R-T0-KEYWORD-MACRO, R-T3-KEYWORD-MACRO-FIX", ""),
     ("2012", "링크", "다른 버전·다른 런타임으로 만든 .lib 의 혼용 검사", "오류표", "LNK2038", "매니페스트의 .lib 목록(project_settings.md 3절)"),
     ("2012", "링크", "x86 에서 /SAFESEH 기본", "오류표", "LNK2026", ""),
     ("2012", "언어", "초기화되지 않은 포인터 검사 강화", "오류표", "C4703", ""),
     ("2012", "프로젝트", "x86 의 부동소수 명령 집합 기본값이 /arch:SSE2", "프로젝트 점검", "", "명령 집합을 정하지 않은 x86 구성. 계산 결과가 끝자리에서 다를 수 있다"),
     ("2012", "MFC", "MFC 클래스의 함수 시그니처 변경 다수", "오류표", "C2511, C2555, C2664", "재정의한 함수에서만 난다. 컴파일해야 알 수 있다"),
-    ("2013", "SDK", "Winsock 구 함수 사용 중단(C4996)", "설정", "R-T0-WINSOCK-DEPR, R-T3-WINSOCK-REST",
+    ("2013", "SDK", "Winsock 구 함수 사용 중단(C4996). SDK 의 35개와 A 판으로 바뀌는 일반 이름(0.16.1)", "설정",
+     "R-T0-WINSOCK-DEPR, R-T3-WINSOCK-REST, R-T3-WINSOCK-DEPR-W, R-T3-WINSOCK-INET-W",
      "설정으로 경고를 끈다. --compat-llm 3 이면 <ws2tcpip.h> 를 include 한 파일의 inet_addr, inet_ntoa 를 sLLM 의 판단에 맡긴다"),
-    ("2013", "SDK", "GetVersionEx 사용 중단", "규칙", "R-T3-GETVERSIONEX", "탐지만. 동작 확인 대상"),
+    ("2013", "SDK", "GetVersionEx 사용 중단", "규칙", "R-T3-GETVERSIONEX, R-T0-GETVERSIONEX", "탐지만. 동작 확인 대상. 경고를 끄는 정의는 없다"),
     ("2013", "CRT", "C99 수학 함수 추가(자체 round 등과 충돌)", "규칙", "R-T2-C99-MATH-MACRO, R-T3-C99-MATH-FUNC", "매크로는 가드, 함수는 탐지만"),
     ("2013", "표준 라이브러리", "std::min, std::max 에 <algorithm> 필요", "규칙", "R-T3-STD-HEADER-NEED", "탐지만"),
     ("2013", "MFC", "MFC 의 멀티바이트(MBCS) 라이브러리 분리", "프로젝트 점검", "MSB8031, LNK1104", ""),
@@ -4076,7 +4440,7 @@ KNOWN_CHANGES = [
     ("2015", "CRT", "gets 제거", "규칙", "R-T3-GETS-REMOVED", "sLLM"),
     ("2015", "CRT", "struct timespec 정의 추가", "규칙", "R-T3-TIMESPEC", "sLLM"),
     ("2015", "언어", "char16_t, char32_t 가 내장 형식", "규칙", "R-T3-CHAR16-TYPEDEF", "sLLM"),
-    ("2015", "CRT", "wcstok 이 인자 3개 형태로", "설정", "R-T0-WCSTOK", ""),
+    ("2015", "CRT", "wcstok 이 인자 3개 형태로", "설정", "R-T0-WCSTOK, R-T3-WCSTOK-OLD", "인자 2개짜리 호출은 --scope warn 이상에서 수동 검토"),
     ("2015", "언어", "좁히기 변환 진단(균일 초기화 C2397, 집합 초기화 경고 C4838)", "규칙", "R-T3-NARROWING-CHAR", "char 배열의 상수 초기값만 탐지"),
     ("2015", "언어", "constexpr, noexcept, alignas, alignof, thread_local 이 키워드가 됨", "규칙", "R-T3-KEYWORD-NAME-2015", "이름으로 쓴 곳은 탐지만"),
     ("2015", "언어", "소멸자가 암시적으로 noexcept(던지면 std::terminate)", "규칙", "R-T3-DTOR-THROW", "본문에 throw 가 있는 소멸자만 탐지"),
@@ -4088,26 +4452,33 @@ KNOWN_CHANGES = [
     ("2015", "CRT", "printf 형식 문자열 검사 경고", "오류표", "C4477", ""),
     ("2015", "언어", "/Zc:forScope- 사용 중단", "프로젝트 점검", "D9035", ""),
     ("2015", "배포", "CRT 가 범용 CRT 로 분리", "없음", "", "실행 환경의 재배포 패키지 문제. 소스와 무관"),
-    ("2017", "언어", "준수 모드(/permissive-): 문자열 리터럴의 const", "설정", "R-T0-STRICT-STRINGS", "준수 모드를 켤 때만"),
+    ("2017", "언어", "준수 모드(/permissive-): 문자열 리터럴의 const", "설정", "R-T0-STRICT-STRINGS, R-T3-STRICT-STRINGS-FIX", "준수 모드를 켤 때만"),
     ("2017", "언어", "준수 모드: 2단계 이름 조회 등 그 밖의 검사", "오류표", "C3861, C2065, C7510", "컴파일해야 알 수 있다"),
     ("2017", "표준 라이브러리", "C++17: auto_ptr, bind1st 등 제거", "규칙", "R-T0-STD17-REMOVED, R-T3-STD17-REMOVED", "방침에 따라 설정 또는 탐지"),
-    ("2017", "표준 라이브러리", "std::tr1: C++14 모드는 경고(15.5 부터), C++17 모드는 없음", "규칙", "R-T0-TR1-DEPR, R-T1-TR1-NAMESPACE, R-T3-TR1-BARE",
+    ("2017", "표준 라이브러리", "std::tr1: C++14 모드는 경고(15.5 부터), C++17 모드는 없음", "규칙",
+     "R-T0-TR1-DEPR, R-T1-TR1-NAMESPACE, R-T3-TR1-BARE, R-T1-TR1-NAMESPACE-W, R-T3-TR1-BARE-W",
      "C++14 는 설정, C++17 은 std::tr1:: 를 std:: 로 치환(std:: 없이 쓴 것은 탐지만)"),
-    ("2017", "표준 라이브러리", "C++17: std::iterator, codecvt 등 사용 중단", "설정", "R-T0-STD17-DEPRECATED", "경고(그 가운데 일부는 C++20 에서 제거)"),
-    ("2017", "표준 라이브러리", "C++17: std::byte 와 Windows 헤더의 byte 충돌", "설정", "R-T0-STD-BYTE", ""),
-    ("2017", "언어", "C++17: register, 동적 예외 지정 제거", "설정", "R-T0-REGISTER, R-T0-DYN-EXCEPT", "경고"),
+    ("2017", "표준 라이브러리", "C++17: std::iterator, codecvt, strstream, ccomplex 등 사용 중단(STL4004~4020)", "설정",
+     "R-T0-STD17-DEPRECATED, R-T3-STD17-DEPRECATED-FIX", "경고(그 가운데 일부는 C++20 에서 제거)"),
+    ("2017", "표준 라이브러리", "C++17: std::byte 와 Windows 헤더의 byte 충돌", "설정", "R-T0-STD-BYTE, R-T3-STD-BYTE-FIX", ""),
+    ("2017", "언어", "C++17: register, 동적 예외 지정 제거", "설정", "R-T0-REGISTER, R-T0-DYN-EXCEPT, R-T3-REGISTER-FIX, R-T3-DYN-EXCEPT-FIX", "경고"),
     ("2017", "언어", "C++17: throw() 가 noexcept 와 같아짐(던지면 std::terminate)", "규칙", "R-T3-THROW0-THROWS", "본문에 throw 가 있는 정의만 탐지"),
     ("2017", "설치", "MFC, ATL 이 선택 설치 구성 요소", "프로젝트 점검", "MSB8041, C1083", ""),
-    ("2019", "표준 라이브러리", "<experimental/filesystem> 사용 중단", "설정", "R-T0-EXP-FILESYSTEM", ""),
+    ("2019", "표준 라이브러리", "<experimental/filesystem> 사용 중단", "설정", "R-T0-EXP-FILESYSTEM, R-T3-EXP-FILESYSTEM-FIX", ""),
     ("2019", "언어", "/std:c++20 이 준수 모드를 켬(16.11 부터)", "환경값", "",
      "c++20, c++23preview, c++23 이면 준수 모드를 켠 것으로 처리. c++latest 는 대상이 VS2019 이상일 때만"),
     ("2019", "언어", "C++20: u8 리터럴이 char8_t", "규칙", "R-T3-U8-LITERAL", "탐지만. /Zc:char8_t- 로 예전대로"),
     ("2019", "언어", "C++20: 새 키워드(concept, requires, co_await, char8_t 등)", "규칙", "R-T3-KEYWORD-NAME-CXX20", "이름과 매크로로 쓴 곳은 탐지만"),
-    ("2019", "표준 라이브러리", "C++20: result_of, not1/not2, uncaught_exception, raw_storage_iterator 등 제거", "규칙", "R-T3-STD20-REMOVED", "탐지만"),
+    ("2019", "표준 라이브러리", "C++20: result_of, not1/not2, uncaught_exception, raw_storage_iterator 등 제거", "규칙", "R-T0-STD20-REMOVED, R-T3-STD20-REMOVED",
+     "설정(_HAS_FEATURES_REMOVED_IN_CXX20=1) 안내. 코드 수정은 --scope all 에서 탐지"),
+    ("2019", "표준 라이브러리", "C++20: u8path, 인자 없는 reserve(), is_pod, rel_ops, atomic_init, <ciso646> 등 사용 중단", "설정",
+     "R-T0-STD20-DEPRECATED, R-T3-STD20-DEPRECATED-FIX", ""),
     ("2019", "언어", "C++20: 집합체 규칙, 비교 연산자 재작성 등", "없음", "", "레거시 코드에서 드물다. 컴파일로 확인"),
     ("2019", "옵션", "/Gm 등 옵션 사용 중단", "오류표", "D9035", "경고"),
     ("2022", "환경", "64비트 호스트 도구 기본, 구 플랫폼 지원 종료", "없음", "", "소스와 무관"),
-    ("2022", "표준 라이브러리", "stdext::checked_array_iterator 사용 중단(17.8, C++17 이상에서 경고 STL4043)", "설정", "R-T0-STDEXT-ARR-ITERS", ""),
+    ("2022", "표준 라이브러리", "stdext::checked_array_iterator 사용 중단(17.8, C++17 이상에서 경고 STL4043)", "설정", "R-T0-STDEXT-ARR-ITERS, R-T3-STDEXT-ARR-ITERS-FIX", ""),
+    ("2022", "표준 라이브러리", "C++23: aligned_storage, aligned_union, has_denorm, complex<정수> 등 사용 중단(STL4034~4042)", "설정",
+     "R-T0-STD23-DEPRECATED, R-T3-STD23-DEPRECATED-FIX", "--to-cpp c++23preview 이상"),
     ("2022", "언어", "/std:c++23preview(17.13 부터)", "환경값", "", "--to-cpp c++23preview"),
     ("2026", "환경", "툴셋 v145(MSVC 14.50, _MSC_VER 1950), Windows 7, 8, 8.1 대상 지원 종료", "환경값", "",
      "대상 OS 와의 조합을 경고하고, 대상 OS 를 모르면 WINVER 를 Windows 10 값으로 올린다"),
@@ -4186,17 +4557,44 @@ def _db_llm_rules():
 
 RULES += _db_llm_rules()
 
+# (0.16.1) 설정으로 끄는 항목(T0)의 코드 처리 짝. 4단계(경고)는 --scope warn 이상, 2단계(설정으로 풀리는 빌드 실패)는 --scope all 에서
+# 수동 검토 목록에 올린다. 설정 안내는 범위와 무관하게 늘 낸다. 고치는 규칙이 따로 있는 것(보안 CRT, POSIX, Winsock, hash_map, auto_ptr,
+# C++20 제거, tr1)은 짝을 만들지 않는다
+_TWIN_OF = ("R-T0-STD17-DEPRECATED", "R-T0-REGISTER", "R-T0-DYN-EXCEPT", "R-T0-STDEXT-ARR-ITERS", "R-T0-CRT-OBSOLETE", "R-T0-STD20-DEPRECATED",
+            "R-T0-STD23-DEPRECATED", "R-T0-SWPRINTF-OLD", "R-T0-KEYWORD-MACRO", "R-T0-EXP-FILESYSTEM", "R-T0-STD-BYTE", "R-T0-STRICT-STRINGS",
+            "R-T0-ITER-DEBUG")
+
+
+def _scope_twins():
+    out = []
+    for base in [r for r in RULES if r["id"] in _TWIN_OF]:
+        t = {k: v for k, v in base.items() if k not in ("setting", "defines", "cl_opts", "tier", "collapse", "fix_hint", "ref")}
+        lv = rule_level(base)
+        t.update({"id": "R-T3-" + base["id"][5:] + "-FIX", "tier": "T3", "llm": False, "collapse": True, "level": lv, "twin_of": base["id"],
+                  "title": "(코드 수정 검토, --scope %s) %s" % (LEVEL_CODE_SCOPE[lv], base["title"]),
+                  "guidance": "설정(%s)으로 %s 항목이다. 설정 없이 빌드되게 코드를 고칠지 검토한다. %s"
+                              % (base.get("setting", ""), "경고를 끄는" if lv == 4 else "빌드 오류를 푸는", base.get("fix_hint") or "")})
+        out.append(t)
+    return out
+
+
+RULES += _scope_twins()
+
 
 def coverage_rows(rules):
-    """커버리지 표를 줄 목록으로 만든다. 규칙 ID 가 실제 규칙에 없으면 표가 낡은 것이므로 오류로 알린다."""
-    ids = {r["id"] for r in rules}
+    """커버리지 표를 줄 목록으로 만든다. 규칙 ID 가 실제 규칙에 없으면 표가 낡은 것이므로 오류로 알린다.
+    (0.16.1) 단계 칸: 그 줄의 규칙들의 빌드 영향 단계(1 빌드 실패·코드, 2 빌드 실패·설정, 3 실행·동작, 4 경고, 5 권고, 0 환경)"""
+    byid = {r["id"]: r for r in rules}
     rows = []
     for since, area, item, how, by, note in KNOWN_CHANGES:
+        lv = "-"
         if how in ("규칙", "설정"):
-            for rid in [x.strip() for x in by.split(",") if x.strip()]:
-                if rid not in ids:
+            rids = [x.strip() for x in by.split(",") if x.strip()]
+            for rid in rids:
+                if rid not in byid:
                     raise ValueError("커버리지 표의 규칙 ID 가 규칙 목록에 없습니다: %s" % rid)
-        rows.append((since, area, item, how, by or "-", note or ""))
+            lv = "·".join(str(x) for x in sorted({rule_level(byid[rid]) for rid in rids}))
+        rows.append((since, area, item, how, lv, by or "-", note or ""))
     return rows
 
 
@@ -5019,6 +5417,7 @@ def cl_flags_for(env, cfg, proj_dir, alt_dir=None, extra_dirs=(), roots=None, tu
         flags.append("/std:" + env["cpp_standard"])
     if env["conformance"] == "on":
         flags.append("/permissive-")
+    flags += [f for f in (env.get("settings_flags") or []) if f not in flags]   # (0.16.1) 이번 실행이 안내한 설정을 적용한 빌드로 검사한다
     use_rel = bool(cfg and roots and "inc_rel" in cfg)
     if use_rel:                                                # (0.14.5) 패키지 기준으로 푼 폴더
         for rd in cfg["inc_rel"]:
@@ -5267,6 +5666,80 @@ def _bk_write_report(ctx, stat):
     write_text(ctx.p("out", "backup_excluded.md"), "\n".join(L) + "\n")
 
 
+_DEPSCAN_HEADERS = ("stdio.h", "stdlib.h", "string.h", "wchar.h", "time.h", "io.h", "direct.h", "process.h", "conio.h", "mbstring.h",
+                    "malloc.h", "search.h", "math.h", "tchar.h", "winsock2.h", "ws2tcpip.h", "mswsock.h", "windows.h")
+
+
+def parse_deprecations(text):
+    """(0.16.1) 전처리한 글에서 사용 중단 표시(__declspec(deprecated("…")), [[deprecated("…")]])가 붙은 이름을 모은다(docs/69 와 같은 방법).
+    돌려주는 값: {계열: {이름: 글}}. 계열: secure(보안 CRT), posix, obsolete, conform(비표준 꼴), winsock, stl, other"""
+    out = OrderedDict((k, OrderedDict()) for k in ("secure", "posix", "obsolete", "conform", "winsock", "stl", "other"))
+    for m in re.finditer(r'(?:__declspec\(\s*deprecated|\[\[\s*deprecated)\s*\(((?:\s*"(?:[^"\\]|\\.)*")+)\s*\)', text):
+        msg = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(1)))
+        end = [i for i in (text.find(";", m.end()), text.find("{", m.end())) if i >= 0]
+        decl = re.sub(r"__declspec\([^()]*(?:\([^()]*\))*[^()]*\)|\[\[[^\]]*\]\]", " ", text[m.end():min(end) if end else m.end() + 400])
+        p = decl.find("(")
+        names = re.findall(r"[A-Za-z_]\w*", decl[:p] if p >= 0 else decl)
+        if not names:
+            continue
+        name = names[-1]
+        low = msg.lower()
+        kind = ("posix" if "posix name" in low else "secure" if ("may be unsafe" in low or "_crt_secure_no_warnings" in low) else
+                "obsolete" if "superceded" in low or "superseded" in low else "conform" if "to conform with the iso c" in low else
+                "winsock" if "_winsock_deprecated_no_warnings" in low else "stl" if "warning stl4" in low else "other")
+        out[kind].setdefault(name, msg[:160])
+    return out
+
+
+def scan_deprecations(ctx):
+    """(0.16.1) 안 B(docs/69): 이 PC 의 컴파일러로 CRT·SDK 헤더를 전처리(cl /E)해 사용 중단 표시를 모으고, 내장 목록에 없는 이름을
+    설정 안내 규칙(R-T0-CRT-SECURE, R-T0-CRT-NONSTDC, R-T0-WINSOCK-DEPR, R-T0-CRT-OBSOLETE)의 탐지에 더한다. 코드 수정 규칙은 바꾸지 않는다.
+    Windows 이고 컴파일러가 있을 때만 한다(limits.deprecation_scan). 결과: out/deprecation_scan.md"""
+    if not bool((ctx.cfg.get("limits") or {}).get("deprecation_scan", True)):
+        return None
+    if not sys.platform.startswith("win") or not (ctx.tools.get("cl_in_path") or ctx.tools.get("vsdevcmd")):
+        LOG0.info("사용 중단 목록 수집(헤더 전처리): Windows 의 컴파일러가 없어 건너뜀. 내장 목록(대상 헤더에서 센 것)을 쓴다")
+        return None
+    env = get_vs_env(ctx.tools, "x64" if ctx.env.get("platform") == "x64" else "x86")
+    if env is None:
+        return None
+    work = ctx.p("work", "depscan")
+    os.makedirs(work, exist_ok=True)
+    tu = os.path.join(work, "depscan.cpp")
+    write_text(tu, "".join("#include <%s>\n" % h for h in _DEPSCAN_HEADERS))
+    cl = shutil.which("cl", path=next((v for k, v in env.items() if k.upper() == "PATH"), "")) or ctx.tools.get("cl_modern") or "cl"
+    cmd = [cl, "/nologo", "/E", "/EHsc", "/D_CRT_DECLARE_NONSTDC_NAMES=1"] + (["/std:" + ctx.env["cpp_standard"]] if ctx.env.get("cpp_standard") else []) + [tu]
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=180, env=env, cwd=work)
+        text = p.stdout.decode("mbcs" if sys.platform.startswith("win") else "utf-8", "replace")
+    except Exception as e:
+        LOG0.warn("사용 중단 목록 수집(cl /E) 실패, 내장 목록을 쓴다: %s" % e)
+        return None
+    found = parse_deprecations(text)
+    builtin = {"secure": set((_SCRT_OLD + "|" + _SCRT_NEW).split("|")), "posix": set((_NONSTDC + "|" + _NONSTDC_NEW).split("|")),
+               "obsolete": set(_CRT_OBSOLETE.split("|")), "winsock": set(_WINSOCK_DEP.split("|"))}
+    target = {"secure": "R-T0-CRT-SECURE", "posix": "R-T0-CRT-NONSTDC", "obsolete": "R-T0-CRT-OBSOLETE", "winsock": "R-T0-WINSOCK-DEPR"}
+    rows, added = [], {}
+    for kind, names in found.items():
+        extra = sorted(n for n in names if kind in builtin and n not in builtin[kind] and re.match(r"^[A-Za-z_]\w*$", n))
+        rows.append((kind, len(names), len(builtin.get(kind, ())) or "-", len(extra), ", ".join(extra[:30]) + (" …" if len(extra) > 30 else "")))
+        if extra and kind in target:
+            added[target[kind]] = extra
+    for i, r in enumerate(ctx.rules):                          # 규칙 사전은 모든 실행이 함께 쓰므로 고친 사본으로 바꿔 넣는다
+        if r["id"] in added:
+            r2 = dict(r, pattern=r["pattern"] + r"|(?<![\w.>:])(?:%s)\s*\(" % "|".join(added[r["id"]]))
+            ctx.rules[i] = r2
+            ctx.rule_by_id[r["id"]] = r2
+    L = ["# 사용 중단 목록 수집(헤더 전처리, 0.16.1)", "",
+         "- 명령: `%s`" % subprocess.list2cmdline(cmd), "- 헤더: %s" % ", ".join(_DEPSCAN_HEADERS),
+         "- 내장 목록에 없는 이름은 설정 안내 규칙의 탐지에만 더했다(코드 수정 규칙은 그대로)", ""]
+    L += _table(["계열", "헤더에서 찾은 수", "내장 목록 수", "내장에 없는 것", "예"], rows)
+    write_text(ctx.p("out", "deprecation_scan.md"), "\n".join(L) + "\n")
+    LOG0.info("사용 중단 목록 수집: %s" % ", ".join("%s %d" % (k, len(v)) for k, v in found.items()))
+    ctx.store.set_meta("deprecation_scan", {k: len(v) for k, v in found.items()})
+    return found
+
+
 def s0_prepare(ctx):
     st = ctx.store
     LOG0.info("환경 점검 시작")
@@ -5277,6 +5750,11 @@ def s0_prepare(ctx):
     LOG0.info("컴파일러 동작 확인: %s" % detail)
     ctx.grade = decide_grade(ctx.tools)
     st.set_meta("tools", ctx.tools)
+    try:
+        os.makedirs(ctx.p("out"), exist_ok=True)
+        scan_deprecations(ctx)                                 # (0.16.1) 안 B
+    except Exception as e:
+        LOG0.warn("사용 중단 목록 수집 중 오류(내장 목록을 쓴다): %s" % e)
     st.set_meta("grade", ctx.grade)
     LOG0.info("환경 등급: %s (%s)" % (ctx.grade, "파일 단위 컴파일 검사 가능" if ctx.grade == "나"
                                   else "컴파일 검사 불가. 텍스트/구문 수준으로 진행"))
@@ -5751,6 +6229,16 @@ def s3_absorb(ctx):
         LOG3.info("%s: 파일 %d개 -> %s" % (r["rule_id"], r["n"], rule.get("setting", "")))
     st.x("UPDATE issues SET status='absorbed' WHERE tier='T0'")
     st.set_meta("settings", settings)
+    flags = []                                                 # (0.16.1) 설정 안내의 정의와 옵션을 컴파일 검사에도 넣는다
+    for srow in settings:
+        rule = ctx.rule_by_id.get(srow["rule_id"], {})
+        for f in ["/D" + d for d in rule.get("defines") or []] + list(rule.get("cl_opts") or []):
+            if f not in flags:
+                flags.append(f)
+    ctx.env["settings_flags"] = flags
+    st.set_meta("settings_flags", flags)
+    if flags:
+        LOG3.info("컴파일 검사에 설정 안내를 반영합니다: %s" % " ".join(flags))
     LOG3.info("설정으로 흡수할 항목 %d종" % len(settings))
 
 
@@ -10939,14 +11427,38 @@ def _stage_tally(ctx, db=False):
     return [(k, _STAGE_NAMES[k], _tally_rows(ctx, rows, by_rule=True)) for k, rows in buckets.items() if rows]
 
 
+def _level_report_lines(ctx):
+    """(0.16.1) 빌드 영향 단계별 집계: 단계마다 켜진 규칙, 처리 범위 밖으로 꺼진 규칙, 탐지, 고침, 설정 안내, 수동 검토"""
+    st, sc = ctx.store, env_scope(ctx.env)
+    per = OrderedDict((lv, {"on": 0, "off": 0, "n": 0, "fixed": 0, "absorbed": 0, "manual": 0}) for lv in LEVEL_NAMES)
+    for r in ctx.rules:
+        per[rule_level(r, ctx.env)]["on"] += 1
+    for rid, _t, why in ctx.rules_off or []:
+        if str(why).startswith("처리 범위") and rid in ctx.rule_by_id:
+            per[rule_level(ctx.rule_by_id[rid], ctx.env)]["off"] += 1
+    for r in st.q("SELECT rule_id, COUNT(*) AS n, SUM(status='fixed') AS fixed, SUM(status='manual') AS manual, "
+                  "SUM(status='absorbed') AS absorbed FROM issues WHERE source='rule' GROUP BY rule_id"):
+        rule = ctx.rule_by_id.get(r["rule_id"])
+        if not rule:
+            continue
+        p = per[rule_level(rule, ctx.env)]
+        for k in ("n", "fixed", "absorbed", "manual"):
+            p[k] += r[k] or 0
+    rows = [("%d %s" % (lv, nm) if lv else nm, p["on"], p["off"], p["n"], p["fixed"], p["absorbed"], p["manual"])
+            for (lv, nm), p in zip(LEVEL_NAMES.items(), per.values()) if any(p.values())]
+    L = ["", "빌드 영향 단계별 집계(--scope %s). 설정 안내(4단계 경고 포함)는 범위와 무관하게 늘 낸다. 범위 밖 규칙은 "
+             "--scope warn(경고까지), --scope all(권고까지)로 켠다:" % SCOPE_TEXT[sc], ""]
+    return L + _table(["단계", "켜진 규칙", "범위 밖 규칙", "탐지", "고침", "설정 안내", "수동 검토"], rows)
+
+
 def _stage_extra(ctx):
     """단계 집계에 붙이는 설명 줄: 지금 단계, 보안 CRT 경고 줄 가운데 코드가 그대로 남은 줄 수(설정으로 경고만 끈 것)."""
     lvl, out = compat_level(ctx), []
     out.append("지금 단계는 --compat-llm %d 이다(1 기계적 변경만 / 2 선언을 읽는 기계적 변환까지 / 3 sLLM 수정까지)" % lvl)
-    dep = (ctx.env.get("policy") or {}).get("deprecated_warnings", "fix")
-    out.append("보안 CRT 정책(0.15.2): 경고 억제(_CRT_SECURE_NO_WARNINGS)는 늘 한다. 보안 함수로 바꾸기는 --deprecated fix 이고 --compat-llm 2 이상일 때만 한다"
-               "(지금 %s: %s). 없어진 함수(gets 등) 같은 필수 오류 수정은 --deprecated 와 관계없이 --compat-llm 을 따른다"
-               % (dep, "바꾼다" if dep == "fix" and lvl >= 2 else "바꾸지 않고 경고만 끈다"))
+    sc = env_scope(ctx.env)
+    out.append("보안 CRT 정책(0.16.1): 경고 억제(_CRT_SECURE_NO_WARNINGS)는 늘 한다. 보안 함수로 바꾸기는 --scope warn 이상이고 --compat-llm 2 이상일 때만 한다"
+               "(지금 --scope %s: %s). 없어진 함수(gets 등) 같은 1단계(빌드 실패) 수정은 범위와 관계없이 --compat-llm 을 따른다"
+               % (sc, "바꾼다" if SCOPE_RANK[sc] >= SCOPE_RANK["warn"] and lvl >= 2 else "바꾸지 않고 경고만 끈다"))
     pj = ctx.store.get_meta("prejudge_stat", {}) or {}
     if pj:                                                     # (0.14.6) 도구가 이미 판정해 보내지 않은 줄
         out.append("보안 함수 줄 가운데 %d곳은 도구가 [근거]로 이미 판정해 sLLM 에 보내지 않았다(보류 %d, 고칠 대상 아님 %d)"
@@ -13050,7 +13562,7 @@ def _scrt_evidence(ctx, rel, aux, big, text1, ls1, members, vline_of, holds=None
     """(0.14.4) [근거: 보안 함수로 바꿀 수 있는지] 보안 CRT 대상 줄마다 목적지·원본·형식의 최대 길이·뒤의 쓰임과 도구의 판정.
     받는 쪽 검사(_scrt_judge)와 같은 계산이다. 판정이 '바꾸지 않음'인 호출은 모델이 바꿔도 받지 않는다.
     holds(dict)를 주면 줄의 호출이 모두 '바꾸지 않음'인 이슈의 보류 사유를 넣는다(모델이 NO_CHANGE 로 답해도 '수정 불필요'로 적지 않게)"""
-    rx = _rx(next(r["pattern"] for r in RULES if r["id"] == "R-T0-CRT-SECURE"))
+    rx = _rx(_SCRT_OLD_PAT)                                   # (0.16.1) 0.16.0 과 같은 목록
     s1, out = aux["struct1"], []
     for line, i in members:
         if i["rule_id"] != "R-T3-CRT-SECURE-REST":
@@ -18303,7 +18815,8 @@ def write_merged(ctx, rel, d, text):
         return False
     data = encode_work(d, text)
     write_bytes(merged, data)
-    write_bytes(changed, data)
+    if env_scope(ctx.env) != "suppress":                      # (0.16.1) 안내 모드는 사본을 만들지 않는다(제안은 out/diff 와 보고서)
+        write_bytes(changed, data)
     return True
 
 
@@ -18396,7 +18909,7 @@ def verify_static(ctx, d, text):
     d2 = make_doc(d.rel, encode_work(d, text))
     left = []
     for rule in ctx.rules:
-        if rule["tier"] == "T1":
+        if rule["tier"] == "T1" and not rule.get("no_redetect"):   # (0.16.1) 패키지 전체를 보고 정한 치환은 파일 하나로 다시 보지 않는다
             n = len(rule_hits(rule, d2, ctx.env))
             if n:                                              # (0.12.2) 검증이 일부러 뺀 규칙 수정의 자리는 다시 탐지돼도 된다(빼서 원본으로 돌아간 곳)
                 n -= min(n, ctx.store.one("SELECT COUNT(*) FROM edits WHERE path=? AND origin='rule' AND ref=? AND status='rejected' "
@@ -19477,7 +19990,8 @@ def s9_report(ctx):
     # --- 빌드 환경용 절차서 ---
     G = ["# 빌드 환경에서 할 일", "",
          "1. 원본 패키지를 복사한다. 변환은 되돌릴 수 없으므로 복사본에서 한다.",
-         "2. `out/changed/` 의 파일을 복사본의 같은 위치에 덮어쓴다.",
+         ("2. `out/diff/all.patch` 를 복사본에 적용한다(안내 모드라 `out/changed/` 를 만들지 않았다)." if env_scope(ctx.env) == "suppress"
+          else "2. `out/changed/` 의 파일을 복사본의 같은 위치에 덮어쓴다."),
          "3. 복사본의 .sln 을 대상 Visual Studio 로 열어 프로젝트를 변환한다. 변환 보고서(UpgradeLog.htm)를 보관한다.",
          "4. `project_settings.md` 의 설정을 프로젝트 속성에 적용한다.",
          "5. 빌드하고 오류 로그를 파일로 남긴다. 개발자 PowerShell 에서:",
@@ -19539,12 +20053,17 @@ def s9_report(ctx):
         R += ["", "> **컴파일 검사를 하지 못한 변경 파일이 %d개 있다.** 원본이 치명적 오류(열 수 없는 헤더 등)로 컴파일이 중단돼, "
               "바뀐 줄까지 검사하지 못했다. 이 파일들의 검증 수준은 L2(정적 검사)다. 프로젝트의 include 경로가 잡히도록 한 뒤 다시 돌려야 한다. "
               "파일별 오류는 `logs/compile/` 에 있다. 예: %s" % (len(blocked), ", ".join("`%s`" % x for x in blocked[:5]))]
+    if env_scope(env) == "suppress":                          # (0.16.1)
+        R += ["", "> **안내 모드(--scope suppress).** 1~3단계를 분석해 수정을 만들고 검증했지만, 고친 코드 사본(`out/changed/`)은 만들지 않았다. "
+              "제안한 수정은 `out/diff/`(파일별 .diff 와 all.patch)와 이 보고서에 있다. 적용하려면 diff 를 원본의 복사본에 적용하거나 "
+              "`--scope build` 로 다시 돌린다"]
     R += ["", "## 1. 적용한 환경값", ""] + ["- " + s for s in env_summary_lines(env)]
     R += ["", "실행 옵션:", ""] + ["- " + s for s in opt_lines]
     if ctx.request.get("common"):
         R += ["", "공통 요청(sLLM 에 보내는 모든 조각에 붙였다. 규칙 수정에는 영향이 없다):", ""] + [
             "- " + s for s in ctx.request["common"]]
     R += ["", "규칙 %d개 중 이 환경값에서 켜진 것 %d개." % (len(ctx.rule_by_id), len(ctx.rules))]
+    R += _safe_lines(ctx, "빌드 영향 단계별 집계", _level_report_lines, ctx)          # (0.16.1)
     if ctx.rules_off:
         R += ["", "꺼진 규칙(이 환경값에는 해당하지 않아 탐지하지 않았다):", ""] + _table(["규칙", "내용", "꺼진 이유"], ctx.rules_off)
     cov = coverage_summary()
@@ -20929,7 +21448,7 @@ def _make_ctx(args, need_env=True):
         else:
             ctx.env = {"from_vs": 2008, "to_vs": 2022, "from_toolset": "v90", "to_toolset": "v143",
                        "cpp_standard": "c++14", "conformance": "off", "platform": "keep", "charset": "keep",
-                       "policy": {"deprecated_warnings": "fix"}}
+                       "scope": "all"}                         # (0.16.1) 모든 단계(0.16.0 의 fix 와 같음)
         ctx.dry_run = bool(getattr(args, "dry_run", False))
     ctx.opts = collect_opts(args, saved_opts)
     _API_ENV.clear()
@@ -21016,6 +21535,7 @@ def _make_ctx(args, need_env=True):
     for rid, _title, why in ctx.rules_off:
         LOGA.debug("꺼진 규칙 %s: %s" % (rid, why))
     ctx.store = Store(ctx.p("state.db"))
+    ctx.env["settings_flags"] = ctx.store.get_meta("settings_flags", []) or []   # (0.16.1) 재처리: 기준 실행이 안내한 설정
     _cc_load(ctx)                                 # (0.14.0) 같은 입력의 컴파일 결과 기록
     if rinfo:
         _retry_prepare(ctx, rinfo)                # 고른 주제를 다시 열고, 코멘트와 막을 실패를 meta 에 적는다. F5 는 요청문을 바꾼다
@@ -21090,6 +21610,8 @@ def cmd_status(args):
 def cmd_rules(args):
     """규칙 목록. --from-vs/--to-vs 를 주면 그 환경값에서 켜지는지와 꺼진 이유도 보여 준다.
     --coverage 를 주면 알려진 변경 항목과 처리 방식의 표(커버리지 표)를 낸다."""
+    if getattr(args, "deprecated", None):                     # (0.16.1) 없앤 옵션: 환경값 없이도 run 과 같은 입력 오류로 알린다
+        build_env(argparse.Namespace(deprecated=args.deprecated))
     rules = load_rules(getattr(args, "rules", None))
     if getattr(args, "test", False):
         res = run_rule_tests(rules)
@@ -21100,16 +21622,18 @@ def cmd_rules(args):
               % (len(rules), tested, len(res), sum(1 for _r, _n, ok, _m in res if ok)))
         return EXIT_OK if all(ok for _r, _n, ok, _m in res) else EXIT_REVIEW
     if getattr(args, "coverage", False):
-        print("\n".join(_table(["기준", "분류", "변경 항목", "처리 방식", "규칙 또는 오류 코드", "비고"], coverage_rows(rules))))
+        print("\n".join(_table(["기준", "분류", "변경 항목", "처리 방식", "단계", "규칙 또는 오류 코드", "비고"], coverage_rows(rules))))
         cov = coverage_summary()
         print("")
         print("알려진 변경 항목 %d건: %s" % (sum(cov.values()), ", ".join("%s %d건" % kv for kv in cov.items())))
         print("기준은 문제가 생긴 VS 연도다. x64, 문자셋, 인코딩은 버전과 무관한 축이다.")
+        print("단계: 1 빌드 실패(코드), 2 빌드 실패(설정), 3 실행·동작, 4 경고, 5 권고, 0 환경. --scope build 는 1~3, warn 은 1~4, all 은 1~5 를 처리한다"
+              "(설정 안내는 늘 낸다)")
         return EXIT_OK
     env = None
     if getattr(args, "from_vs", None) or getattr(args, "to_vs", None):
         env = build_env(args)
-    print("%-22s %-3s %-6s %-34s %s" % ("규칙 ID", "단계", "상태" if env else "", "켜지는 조건", "내용"))
+    print("%-22s %-3s %-5s %-6s %-34s %s" % ("규칙 ID", "티어", "영향", "상태" if env else "", "켜지는 조건", "내용"))
     n_on = 0
     for r in rules:
         state, why = "", ""
@@ -21118,8 +21642,8 @@ def cmd_rules(args):
             state = "켜짐" if on else "꺼짐"
             n_on += 1 if on else 0
         how = "" if r["tier"] != "T3" else (" [sLLM]" if r.get("llm") else " [수동]")
-        print("%-22s %-3s %-6s %-34s %s%s%s" % (r["id"], r["tier"], state, rule_when_text(r), r["title"], how,
-                                              ("  <- " + why) if why else ""))
+        print("%-22s %-3s %-5s %-6s %-34s %s%s%s" % (r["id"], r["tier"], "%d단계" % rule_level(r, env) if rule_level(r, env) else "환경",
+                                                   state, rule_when_text(r), r["title"], how, ("  <- " + why) if why else ""))
     if env:
         print("")
         print("규칙 %d개 중 켜짐 %d개 (%s)" % (len(rules), n_on, "; ".join(env_summary_lines(env))))
@@ -21315,7 +21839,10 @@ def _selftest_ns(work, pkg, url, **over):
     ns = argparse.Namespace(package=pkg, request=None, from_vs="2008", to_vs="2022", to_cpp=None, from_cpp=None,
                             server_config=None, rules=None, out=os.path.join(work, "runs"), dry_run=False,
                             retry=None, retry_list=None, max_parallel=2, no_compile=False, llm_endpoint=url, compat_llm=3)
+    ns.scope = "all"                                           # (0.16.1) 자체 시험은 0.16.0 의 기본(--deprecated fix)과 같은 범위로 돈다
     for k, v in over.items():
+        if k == "deprecated":                                  # (0.16.1) 시험 코드의 옛 키: fix -> all, suppress -> build
+            k, v = "scope", {"fix": "all", "suppress": "build"}.get(v, v)
         setattr(ns, k, v)
     return ns
 
@@ -21738,7 +22265,11 @@ USAGE = [
         ("--platform", "x64 로 전환", "--platform x64", "keep(기본), x86, x64. x64 면 64비트 규칙이 켜진다"),
         ("--platform", "x86 을 명시", "--platform x86", "프로젝트 설정 안내에 x86 을 적는다. 64비트 규칙은 켜지지 않는다"),
         ("--conformance", "준수 모드 켬", "--conformance on", "off(기본), on. on 이면 /permissive- 에서 걸리는 규칙이 켜진다"),
-        ("--deprecated", "경고만 설정으로 끔", "--deprecated suppress", "fix(기본, 0.15.0): strdup -> _strdup 처럼 이름을 고친다. suppress: 코드는 두고 설정으로 경고를 끈다"),
+        ("--scope", "경고까지 정리", "--scope warn", "(0.16.1) 처리 범위. build(기본): 1~3단계(빌드 실패, 실행·동작), warn: + 4단계 경고, all: + 5단계 권고. "
+         "설정 안내는 범위와 무관하게 늘 낸다"),
+        ("--scope", "모든 변경 추적(0.16.0 의 기본과 같은 처리)", "--scope all", "경고 함수의 이름 바꾸기, 보안 CRT 변환(--compat-llm 2·3), 권고 항목까지"),
+        ("--scope", "고친 코드 없이 안내만", "--scope suppress", "build 와 같이 분석하고(sLLM 포함) 고친 코드 사본(out/changed)은 만들지 않는다. 제안은 out/diff 와 보고서"),
+
         ("--from-os, --to-os", "OS 판 올림", "--from-os \"Windows 7\" --to-os \"Windows 11\"", "선택. sLLM 요청의 [환경]과 보고서에 들어가고, 낮은 WINVER 를 대상 OS 의 값으로 올린다"),
         ("--to-os", "대상 OS 만", "--to-os \"Windows Server 2022\"", "원본을 모르면 대상만 줘도 된다"),
         ("--from-db, --to-db", "DB 판 올림", "--from-db \"Oracle 11g\" --to-db \"Oracle 19c\"", "선택. sLLM 요청의 [환경]과 보고서에 들어간다"),
@@ -21856,8 +22387,8 @@ def _run_actions():
     sub = next(a for a in p._actions if isinstance(a, argparse._SubParsersAction))
     out = []
     for a in p._actions + sub.choices["run"]._actions:
-        if not a.option_strings or isinstance(a, (argparse._HelpAction, argparse._VersionAction)):
-            continue
+        if not a.option_strings or isinstance(a, (argparse._HelpAction, argparse._VersionAction)) or a.help == argparse.SUPPRESS:
+            continue                                           # (0.16.1) 숨긴 옵션(없앤 옵션을 알리려고만 받는 것)은 옵션 목록에 넣지 않는다
         key = max(a.option_strings, key=len).lstrip("-")
         if key not in [k for k, _a in out]:
             out.append((key, a))
@@ -21958,7 +22489,10 @@ def build_parser():
     r.add_argument("--platform", help="대상 플랫폼(keep, x86, x64). 기본 keep. x64 면 64비트 규칙이 켜진다")
     r.add_argument("--conformance", help="준수 모드 /permissive- (off, on). 기본 off. --to-cpp c++20 이상이면 on. "
                                          "on 이면 표준에 엄격한 컴파일러 검사(예: 문자열 상수를 char* 에 넣는 코드를 오류로)로 확인하고 그 규칙이 켜진다")
-    r.add_argument("--deprecated", help="사용 중단 경고 처리(fix: 코드를 고친다, suppress: 설정으로 끈다). 기본 fix(0.15.0)")
+    r.add_argument("--scope", choices=list(SCOPES), help="(0.16.1) 처리 범위. 항목은 빌드 영향으로 1~5단계로 나뉜다(1 빌드 실패·코드, 2 빌드 실패·설정, "
+                        "3 실행·동작, 4 경고, 5 권고). build(기본): 1~3단계, warn: 1~4단계, all: 1~5단계, suppress: 1~3단계를 분석하고 안내만(고친 코드 사본을 "
+                        "만들지 않는다). 4단계(경고)를 끄는 설정 안내는 범위와 무관하게 늘 낸다")
+    r.add_argument("--deprecated", help=argparse.SUPPRESS)    # (0.16.1) 없앤 옵션. 받아서 --scope 를 알리는 입력 오류(종료 코드 3)로 멈춘다(별칭 아님)
     r.add_argument("--from-os", dest="from_os", metavar="\"이름 판\"", help="원본 OS(선택). 예: \"Windows 7\"")
     r.add_argument("--to-os", dest="to_os", metavar="\"이름 판\"",
                    help="대상 OS(선택). 예: \"Windows 11\". 주면 sLLM 요청의 [환경]과 보고서에 들어가고, 낮은 WINVER 를 이 OS 의 값으로 올린다")
@@ -22040,7 +22574,8 @@ def build_parser():
     u.add_argument("--from-cpp", dest="from_cpp", help="원본 C++ 언어 표준(run 과 같다)")
     u.add_argument("--platform")
     u.add_argument("--conformance")
-    u.add_argument("--deprecated")
+    u.add_argument("--scope", choices=list(SCOPES))
+    u.add_argument("--deprecated", help=argparse.SUPPRESS)    # (0.16.1) 없앤 옵션: run 과 같은 입력 오류로 알린다
     u.add_argument("--from-os", dest="from_os")
     u.add_argument("--to-os", dest="to_os")
     u.add_argument("--from-db", dest="from_db")

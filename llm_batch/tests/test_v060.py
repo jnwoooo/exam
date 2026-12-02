@@ -47,7 +47,7 @@ write(pkg3, "Src/Dao.cpp", ["#include <afxdao.h>", '#import "c:\\Program Files\\
                             "CDaoDatabase g_db;", 'const char* g_cs = "Provider=SQLOLEDB;Data Source=srv";', "// CDaoRecordset 는 주석이라 잡지 않는다"])
 write(pkg3, "Src/Hmi.cpp", ['#include "opcda.h"', '#import "mscomm32.ocx"', "#include <gl\\glaux.h>", "void Help(CWnd* w) { ::WinHelp(w->m_hWnd, \"app.hlp\", HELP_CONTENTS, 0); }",
                             "IOPCServer* g_srv;"])
-code, text = cli("run", "--package", pkg3, "--from-vs", "2008", "--to-vs", "2022", "--no-llm", "--no-compile", "--deprecated", "fix", "--out", os.path.join(work, "r3"))
+code, text = cli("run", "--package", pkg3, "--from-vs", "2008", "--to-vs", "2022", "--no-llm", "--no-compile", "--scope", "all", "--out", os.path.join(work, "r3"))
 settings, manual3, pc = out_of(os.path.join(work, "r3"), "project_settings.md"), out_of(os.path.join(work, "r3"), "manual_review.md"), out_of(os.path.join(work, "r3"), "changed", "Src", "Db.pc")
 check("DB 규칙: 임베디드 SQL, ADO 가져오기를 설정 항목으로 냄", "[DB] 임베디드 SQL" in settings and "[DB] ADO 형식 라이브러리" in settings and "선행 컴파일러" in settings)
 check("DB 규칙: DAO 와 SQL Server 의 구 공급자(연결 문자열)를 수동 검토로, 주석은 잡지 않음",

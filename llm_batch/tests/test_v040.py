@@ -80,7 +80,7 @@ for rid, pos, neg in CASES:
         bad.append("%s(잡음 %d, 잘못 잡음 %d)" % (rid, n_pos, n_neg))
 print("새 규칙 %d개 시험. 어긋난 것: %s" % (len(CASES), ", ".join(bad) or "없음"))
 check("새 규칙 %d개: 잡아야 할 코드를 잡고 비슷한 다른 코드는 잡지 않음" % len(CASES), not bad and len(CASES) == 21)
-check("내장 규칙이 105개(0.4.0 의 38개 + 0.6.0 의 DB·HMI 27개 + 0.9.3 의 보안 CRT 기계적 변환 1개 + 0.10.3 의 3단계 sLLM 규칙 2개 + 0.14.6 의 SQL Server 판 규칙 19개 + 0.16.0 의 VS 연도·언어 표준 규칙 18개)", len(V.RULES) == 105 and len({r["id"] for r in V.RULES}) == 105)
+check("내장 규칙이 135개(0.4.0 의 38개 + 0.6.0 의 DB·HMI 27개 + 0.9.3 의 보안 CRT 기계적 변환 1개 + 0.10.3 의 3단계 sLLM 규칙 2개 + 0.14.6 의 SQL Server 판 규칙 19개 + 0.16.0 의 VS 연도·언어 표준 규칙 18개 + 0.16.1 의 사용 중단 규칙 17개와 코드 처리 짝 13개)", len(V.RULES) == 135 and len({r["id"] for r in V.RULES}) == 135)
 
 # 자동 수정 결과
 h = hits("R-T2-AUTO-STORAGE", "auto int i;")[0]
@@ -151,7 +151,7 @@ check("오류 응답 분류: 한도 초과의 두 형식(vLLM 문구, 값), 과�
 rows = V.coverage_rows(V.RULES)
 cov = V.coverage_summary()
 code, text = cli("rules", "--coverage")
-used = {x.strip() for r in rows if r[3] in ("규칙", "설정") for x in r[4].split(",")}
+used = {x.strip() for r in rows if r[3] in ("규칙", "설정") for x in r[5].split(",")}   # (0.16.1) 넷째 칸 뒤에 단계 칸이 생겼다
 print("커버리지: %s" % dict(cov))
 check("커버리지 표: 규칙 ID 가 모두 실제 규칙이고, 모든 내장 규칙이 표에 있음",
       used == {r["id"] for r in V.RULES} and sum(cov.values()) == len(rows) and code == 0 and "알려진 변경 항목 %d건" % len(rows) in text)

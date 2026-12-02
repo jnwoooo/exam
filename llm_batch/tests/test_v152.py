@@ -145,7 +145,7 @@ rs = run("sup", pk2, compat_llm=2, no_compile=True, deprecated="suppress")
 check("보안 CRT 정책: --deprecated suppress 면 2단계여도 보안 함수로 바꾸지 않고 경고만 끔",
       "_s(" not in changed(rs, "Src/A.cpp") and "바꾸지 않고 경고만 끈다" in rs["report"]
       and not any(i["rule_id"] == "R-T2-CRT-SECURE-LOCAL" for i in rs["issues"]))
-check("보고서: 보안 CRT 정책 한 줄", "보안 CRT 정책(0.15.2)" in r3["report"] and "(지금 fix: 바꾼다)" in r3["report"])
+check("보고서: 보안 CRT 정책 한 줄", "보안 CRT 정책(0.16.1)" in r3["report"] and "(지금 --scope all: 바꾼다)" in r3["report"])
 check("보고서: 결과 단계 표(적용, 설정으로 해결, 호출 전 판정, 보낸 뒤 미수정, 대기, 수동, 비고 그룹/위치, 작업/호출)",
       "| 처리 단계 | 적용 | 설정으로 해결 | 호출 전 판정 | 보낸 뒤 미수정 | 대기 | 수동 | 비고 그룹/위치 | 작업/호출 |" in r3["report"])
 src_m = SRC2.replace('#define VER2 "1.0.10"', '#define VER2 "1.0.10"\n#ifdef X\n#define APP_NAME GetName()\n#endif')

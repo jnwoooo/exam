@@ -119,7 +119,7 @@ def by_targets(fn):
     return responder
 
 
-BASE = ["run", "--from-vs", "2010", "--to-vs", "2022", "--no-compile"]
+BASE = ["run", "--from-vs", "2010", "--to-vs", "2022", "--no-compile", "--scope", "all"]   # (0.16.1) 기본이 build 로 바뀌어 0.16.0 의 기본(fix)과 같은 --scope all 을 준다
 
 # ------------------------------------------------------------------ 1. 세 단계
 pkg = os.path.join(work, "LV")
@@ -251,7 +251,7 @@ f3 = out_of(os.path.join(work, "f3"), "changed", "Src", "Form.c")
 check("(0.15.0 기능보류:1130) --disable-rule, --exceptions 는 명령줄에서 뺐다(입력 오류)",
       not f2 and code == 2 and code3 == 2 and not f3 and "--exceptions" in t3)
 c_r, t_r = cli("rules", "--from-vs", "2010", "--to-vs", "2022")
-c_r2, t_r2 = cli("rules", "--from-vs", "2010", "--to-vs", "2022", "--compat-llm", "2")
+c_r2, t_r2 = cli("rules", "--from-vs", "2010", "--to-vs", "2022", "--compat-llm", "2", "--scope", "all")
 line1 = next((l for l in t_r.split("\n") if l.startswith("R-T2-CRT-SECURE-LOCAL")), "")
 line2 = next((l for l in t_r2.split("\n") if l.startswith("R-T2-CRT-SECURE-LOCAL")), "")
 check("규칙 목록: 보안 CRT 변환 규칙은 1단계에서 꺼짐(이유가 나옴), 2단계 이상에서 켜짐",
@@ -379,7 +379,7 @@ for rel in ("Src/Net/Sock.cpp", "Src/Ui/View.cpp", "ThirdParty/Lib.cpp"):
 V.write_bytes(os.path.join(work, "ex_rules.json"), json.dumps([{"id": "R-X-EXAMPLE", "tier": "T3", "title": "예시 규칙", "pattern": "OldVendorCall\\s*\\("}],
                                                                ensure_ascii=False).encode("utf-8"))
 mock = Mock(lambda user: "고칠 수 없습니다")                  # (0.14.0) 형식에 맞지 않는 답: 실패 주제(F2)가 생겨 --retry 예를 돌릴 수 있다
-c0, t0 = cli("run", "--package", pkg, "--from-vs", "2010", "--to-vs", "2022", "--no-compile", "--compat-llm", "3", "--llm-endpoint", mock.url,
+c0, t0 = cli("run", "--package", pkg, "--from-vs", "2010", "--to-vs", "2022", "--no-compile", "--compat-llm", "3", "--scope", "all", "--llm-endpoint", mock.url,
              "--out", os.path.join(work, "ex_seed"))
 run_seed = [b for b, _d, fs in os.walk(os.path.join(work, "ex_seed")) if "state.db" in fs][0]
 seed_list = os.path.join(run_seed, "out", "retry_list.md")

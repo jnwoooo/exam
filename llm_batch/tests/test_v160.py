@@ -35,7 +35,7 @@ def make_pkg(name, files):
 
 
 def env(**kw):
-    base = {"from_vs": "2008", "to_vs": "2022"}
+    base = {"from_vs": "2008", "to_vs": "2022", "scope": "all"}   # (0.16.1) 0.16.0 의 기본(fix)과 같은 범위
     base.update(kw)
     return V.build_env(argparse.Namespace(**base))
 
@@ -82,9 +82,9 @@ check("VS2026 + 대상 OS Windows 7: 지원하지 않는 조합이라고 환경 
 # ---------------------------------------------------------------- 2. 규칙 조건의 새 키(removed, until, below_std)
 on = lambda rid, **kw: V.rule_state(rule(rid), env(**kw))
 check("hash_map: VS2026 대상이면 설정 규칙은 꺼지고(이유) 고치는 규칙이 방침과 무관하게 켜짐, VS2022 는 0.15 와 같음",
-      not on("R-T0-HASH-MAP", to_vs="2026", deprecated="suppress")[0] and "통하지 않음" in on("R-T0-HASH-MAP", to_vs="2026", deprecated="suppress")[1]
-      and on("R-T3-HASH-MAP", to_vs="2026", deprecated="suppress")[0] and on("R-T3-HASH-MAP", from_vs="2022", to_vs="2026")[0]
-      and on("R-T0-HASH-MAP", deprecated="suppress")[0] and not on("R-T3-HASH-MAP", deprecated="suppress")[0]
+      not on("R-T0-HASH-MAP", to_vs="2026", scope="build")[0] and "통하지 않음" in on("R-T0-HASH-MAP", to_vs="2026", scope="build")[1]
+      and on("R-T3-HASH-MAP", to_vs="2026", scope="build")[0] and on("R-T3-HASH-MAP", from_vs="2022", to_vs="2026")[0]
+      and on("R-T0-HASH-MAP", scope="build")[0] and not on("R-T3-HASH-MAP", scope="build")[0]
       and not on("R-T3-HASH-MAP", from_vs="2015", to_vs="2022")[0])
 check("tr1: C++14 대상은 경고 설정(VS2017 부터), C++17 이면 치환, VS2026 이면 언어 표준과 무관하게 치환과 탐지",
       on("R-T0-TR1-DEPR")[0] and not on("R-T0-TR1-DEPR", to_cpp="c++17")[0] and not on("R-T0-TR1-DEPR", to_vs="2015")[0]
@@ -222,6 +222,7 @@ pkg = make_pkg("PKG160", (("Src/stdafx.h", "#pragma once\n#include <vector>\n#in
 
 def run(tag, *extra):
     outb = os.path.join(work, "runs_" + tag)
+    extra = extra if "--scope" in extra else extra + ("--scope", "all")   # (0.16.1) 0.16.0 의 기본(fix)과 같은 범위
     code, text = cli("run", "--package", pkg, "--from-vs", "2008", "--no-llm", "--no-compile", *extra, out=outb)
     runs = sorted(os.path.join(b, d) for b, ds, _f in os.walk(outb) for d in ds if re.match(r"^\d{8}_\d{6}", d))
     base = runs[-1] if runs else ""
@@ -245,7 +246,7 @@ check("VS2026: include 로 닿는 패키지 헤더(stdafx.h)의 <algorithm> 은 
       "<algorithm> 를 include 하지 않음" not in man26 and "<numeric> 를 include 하지 않음" in man26 and "_MSC_VER < 1600" not in man26 and "R-T3-KEYWORD-NAME-2010" not in man26)
 check("VS2026: 보고서의 환경에 VS2026 의 전제가, 프로젝트 점검에 SSE2 가 적힘",
       "MSVC 14.51 이상으로 본다" in rep26 and "/arch:SSE2" in set26)
-c22, t22, rd22 = run("22", "--to-vs", "2022", "--deprecated", "suppress")
+c22, t22, rd22 = run("22", "--to-vs", "2022", "--scope", "build")
 man22, set22, main22 = rd22("manual_review.md"), rd22("project_settings.md"), rd22("changed", "Src", "Main.cpp")
 check("VS2022(suppress): hash_map, tr1, experimental/filesystem 은 0.15 처럼 설정으로, tr1 은 치환하지 않음",
       c22 in (0, 1, 4) and "_SILENCE_STDEXT_HASH_DEPRECATION_WARNINGS" in set22 and "_SILENCE_TR1_NAMESPACE_DEPRECATION_WARNING" in set22

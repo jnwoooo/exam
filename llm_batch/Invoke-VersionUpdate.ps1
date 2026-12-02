@@ -48,7 +48,8 @@ param(
     [string]$FromCpp,
     [string]$Platform,
     [string]$Conformance,
-    [string]$Deprecated,
+    [ValidateSet('suppress', 'build', 'warn', 'all')]
+    [string]$Scope,
     [string]$FromOs,
     [string]$ToOs,
     [string]$FromDb,
@@ -95,7 +96,7 @@ if ($ToCpp)       { $a += @("--to-cpp", $ToCpp) }
 if ($FromCpp)     { $a += @("--from-cpp", $FromCpp) }
 if ($Platform)    { $a += @("--platform", $Platform) }
 if ($Conformance) { $a += @("--conformance", $Conformance) }
-if ($Deprecated)  { $a += @("--deprecated", $Deprecated) }
+if ($Scope)       { $a += @("--scope", $Scope) }
 if ($FromOs)      { $a += @("--from-os", $FromOs) }
 if ($ToOs)        { $a += @("--to-os", $ToOs) }
 if ($FromDb)      { $a += @("--from-db", $FromDb) }
