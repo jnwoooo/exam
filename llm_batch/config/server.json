@@ -17,7 +17,8 @@
   },
   "limits": {
     "big_init_chars": 2000,
-    "slice_context_lines": 25,
+    "slice_context_lines": 40,
+    "whole_func_lines": 150,
     "cluster_gap_lines": 30,
     "chunk_enabled": true,
     "chunk_ledger_chars": 1500,
@@ -34,7 +35,9 @@
     "known_names": [],
     "decl_change_check": true,
     "size_arg_check": true,
-    "ask_check_over": 8
+    "ask_check_over": 8,
+    "conflict_rejudge": true,
+    "conflict_rejudge_max": 20
   },
   "compile": {
     "mode": "changed"

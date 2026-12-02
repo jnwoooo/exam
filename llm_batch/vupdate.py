@@ -140,7 +140,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.15.4"
+VERSION = "0.15.5"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -435,7 +435,8 @@ DEFAULT_SERVER = {
     },
     "limits": {
         "big_init_chars": 2000,      # 이보다 긴 초기화 목록은 sLLM에 보내지 않고 자리표시자로 바꾼다
-        "slice_context_lines": 25,   # 수정 지점 앞뒤로 같이 보낼 줄 수
+        "slice_context_lines": 40,   # 수정 지점 앞뒤로 같이 보낼 줄 수(0.15.5: 25 -> 40. 토큰 한도를 넘으면 절반, 5, 0 줄로 줄여 간다)
+        "whole_func_lines": 150,     # (0.15.5) 요청(ASK) 작업: 함수가 이 줄 수 이하면 함수 전체와 앞뒤 줄을 합친 범위를 먼저 시도한다. 0 이면 쓰지 않는다
         "cluster_gap_lines": 30,     # 이 줄 수 안의 수정 지점은 한 작업으로 묶는다
         "chunk_enabled": True,       # 한도를 넘는 구간을 나눠 순서대로 처리(분할 순차). False 면 수동 검토로 보낸다
         "chunk_ledger_chars": 1500,  # 뒤 조각에 넘기는 "앞 조각에서 바꾼 내용"의 최대 글자 수
@@ -450,6 +451,8 @@ DEFAULT_SERVER = {
         "word_suffixes": ["s", "er", "ger", "ing", "ging", "ed", "ged"],   # 요청문: 낱말 뒤에 붙어도 같은 낱말로 보는 꼴(log -> logs, logger, logging)
         "ask_max_candidates": 600,   # 요청문: 낱말로 고른 후보 이름의 최대 수(많이 쓰인 순서로 자른다)
         "ask_check_over": 8,         # 요청문: 낱말로 고른 후보가 이 수를 넘으면 sLLM 에 번호로 추리게 한다. 0 이면 묻지 않고 전부 대상으로 한다
+        "conflict_rejudge": True,    # (0.15.5) 같은 줄을 서로 다르게 고친 수정 후보를 sLLM 에 다시 고르게(또는 합치게) 한다. False 면 앞 후보를 남긴다
+        "conflict_rejudge_max": 20,  # (0.15.5) 겹친 수정 재판정에 쓰는 sLLM 호출 수의 상한
         "scrt_rule_judge": True,     # (0.15.2) 2단계 규칙도 sLLM 의 답을 검사하는 판정과 같은 판정(추적 포함)으로 증명된 줄을 바꾼다
         "llm_prejudge": True,        # (0.14.6) 도구가 [근거]로 이미 판정한 보안 함수 줄(보류, 고칠 대상 아님)은 sLLM 에 보내지 않는다
         "db_odbc_driver": "ODBC Driver 17 for SQL Server",   # (0.14.6) R-T2-DB-ODBC-SNAC 가 SNAC 대신 넣는 드라이버(17 은 암호화 기본값이 SNAC 와 같다)
@@ -1057,6 +1060,35 @@ def decode_bytes(data):
         return None
 
 
+def decode_lossy(data):
+    """(0.15.5) 판별하지 못한 파일을 찾기·보고용으로 읽는다. 깨진 바이트는 U+FFFD 로, NUL 은 빈칸으로 바꾼다(고치는 데는 쓰지 않는다).
+    돌려주는 값: (본문, 코덱, 표시 이름, 깨진 곳이 있는 줄 목록) 또는 None(NUL 이 많아 이진 파일이나 BOM 없는 UTF-16 으로 보임)"""
+    if not data:
+        return None
+    nul = data.count(b"\x00")
+    if nul > max(4, len(data) // 200):
+        return None
+    clean = data.replace(b"\x00", b" ")
+    best = None
+    for codec in ("cp949", "utf-8"):
+        txt = clean.decode(codec, errors="replace")
+        n = txt.count("\ufffd")
+        if best is None or n < best[2]:
+            best = (txt, codec, n)
+    txt, codec, n = best
+    lines = {txt.count("\n", 0, m.start()) + 1 for m in re.finditer("\ufffd", txt)}
+    p = data.find(b"\x00")
+    while p >= 0:
+        lines.add(data.count(b"\n", 0, p) + 1)
+        p = data.find(b"\x00", p + 1)
+    return txt, codec, "%s(깨진 바이트 %d곳)" % (codec, n + nul), sorted(lines)
+
+
+def _short_lines(lines, k=8):
+    lines = list(lines)
+    return (", ".join(str(x) for x in lines[:k]) + (" 외 %d" % (len(lines) - k) if len(lines) > k else "")) or "-"
+
+
 def normalize_eol(raw_text):
     """줄끝이 전부 CRLF 인 파일만 LF 로 바꿔 작업한다. 섞여 있으면 원문 그대로 둔다."""
     n_crlf = raw_text.count("\r\n")
@@ -1205,6 +1237,7 @@ class Doc:
         self.text = self.code = self.struct = ""
         self.strings, self.funcs, self.inits, self.line_starts = [], [], [], [0]
         self.parse_ok = False
+        self.lossy, self.bad_lines = False, []           # (0.15.5) 판별하지 못해 깨진 바이트를 바꿔 읽은 파일(찾기·보고만)
         self._blocks, self.blocks_ok = None, False       # 블록 목록은 get_blocks 가 필요할 때 만든다
 
     def line_of(self, pos):
@@ -1263,15 +1296,25 @@ def make_doc(rel, data, analyze=True):
     d = Doc()
     d.rel = rel
     dec = decode_bytes(data)
+    lossy = None
     if dec is None:
-        d.note = "인코딩 판별 불가"
-        return d
-    raw_text, d.codec, d.label, d.bom = dec
+        lossy = decode_lossy(data)                     # (0.15.5) 깨진 바이트를 바꿔 읽는다. 찾기·보고만 하고 고치지 않는다(roundtrip 거짓)
+        if lossy is None:
+            d.note = "인코딩 판별 불가"
+            return d
+        raw_text, d.codec, d.label, d.bad_lines = lossy
+        d.bom, d.lossy = b"", True
+        d.note = "인코딩 판별 불가: 깨진 바이트를 바꿔 읽음(줄 %s). 찾기·보고만 하고 고치지 않는다" % _short_lines(d.bad_lines)
+    else:
+        raw_text, d.codec, d.label, d.bom = dec
     d.text, d.eol = normalize_eol(raw_text)
-    try:
-        d.roundtrip = encode_work(d, d.text) == data
-    except UnicodeEncodeError:
+    if lossy is not None:
         d.roundtrip = False
+    else:
+        try:
+            d.roundtrip = encode_work(d, d.text) == data
+        except UnicodeEncodeError:
+            d.roundtrip = False
     d.line_starts = [0] + [m.end() for m in re.finditer("\n", d.text)]
     if analyze:
         d.code, d.strings = mask_code(d.text)
@@ -4814,6 +4857,7 @@ def s1_inventory(ctx):
         st.x("DELETE FROM %s" % tbl)
     big = ctx.cfg["limits"]["big_init_chars"]
     projects, n_src, n_bad, n_ro, n_fn, n_big, n_parse_fail, n_out = {}, 0, 0, 0, 0, 0, 0, 0
+    n_lossy = 0                                                # (0.15.5) 깨진 바이트를 바꿔 읽은 파일
     only, exclude = ctx.opts.get("only") or [], []      # (0.15.0) --exclude 를 없앴다
     deps = {x.lower() for x in ((st.get_meta("backup_stat", None) or {}).get("deps") or [])}   # (0.15.2) 읽기 전용 의존성
     n_dep = 0
@@ -4844,7 +4888,11 @@ def s1_inventory(ctx):
             LOG1.warn("인코딩을 판별하지 못해 제외합니다: %s" % rel)
             continue
         status, note = "대상", ""
-        if not d.roundtrip:
+        if d.lossy:                                            # (0.15.5) 판별하지 못한 파일: 바꿔 읽어 탐지·요청 검색·보고만 한다
+            status, note = "읽기전용", d.note
+            n_lossy += 1
+            LOG1.warn("인코딩을 판별하지 못해 깨진 바이트를 바꿔 읽습니다(찾기·보고만, 고치지 않음): %s (줄 %s)" % (rel, _short_lines(d.bad_lines)))
+        elif not d.roundtrip:
             status, note = "읽기전용", "같은 바이트로 다시 쓸 수 없는 인코딩/줄끝이라 수정하지 않는다"
             n_ro += 1
         if not in_scope(rel, only, exclude):
@@ -4886,8 +4934,8 @@ def s1_inventory(ctx):
     if notes:
         LOG1.info("프로젝트 파일 점검: 확인할 설정 %d건(out/project_settings.md 4절)" % len(notes))
     st.commit()
-    LOG1.info("소스 %d개: 인코딩 판별 불가 %d, 읽기전용 %d, 괄호 짝 분석 실패 %d, 처리 범위 밖 %d, 읽기 전용 의존성 %d"
-              % (n_src, n_bad, n_ro, n_parse_fail, n_out, n_dep))
+    LOG1.info("소스 %d개: 인코딩 판별 불가(이진 파일로 보여 읽지 않음) %d, 판별 불가(바꿔 읽어 찾기·보고만) %d, 읽기전용 %d, 괄호 짝 분석 실패 %d, "
+              "처리 범위 밖 %d, 읽기 전용 의존성 %d" % (n_src, n_bad, n_lossy, n_ro, n_parse_fail, n_out, n_dep))
     LOG1.info("함수 %d개, 큰 초기화 목록 %d개, 프로젝트 파일 %d개" % (n_fn, n_big, len(projects)))
     write_preflight_report(ctx, ctx.p("out", "preflight.md"))
 
@@ -4968,7 +5016,8 @@ def s2_detect(ctx):
             for h in hits:
                 status, note = "open", ""
                 if not editable and tier != "T0":
-                    status, note = "manual", "파일을 같은 바이트로 다시 쓸 수 없어 자동 수정하지 않음"
+                    status, note = "manual", ("인코딩을 판별하지 못한 파일(깨진 바이트를 바꿔 읽음)이라 자동 수정하지 않음" if d.lossy
+                                              else "파일을 같은 바이트로 다시 쓸 수 없어 자동 수정하지 않음")
                 elif tier == "T3" and not rule.get("llm"):
                     status, note = "manual", "자동 수정 대상이 아닌 유형"
                 elif h.get("hold"):                            # (0.14.3) 바꿀 수 있음을 증명할 수 없는 줄: 보내지 않고 보류
@@ -9919,6 +9968,20 @@ def _in_spans(flt, pos):
     return i >= 0 and pos < flt[1][i]
 
 
+def _ask_unsearched(ctx):
+    """(0.15.5) 요청문 검색에서 빠지는 소스 파일과 까닭. out/ask_unsearched.md 에 적는다. 돌려주는 값: [(경로, 상태, 까닭)]"""
+    rows = [(r["path"], r["status"], r["note"] or "") for r in ctx.store.q(
+        "SELECT path, status, note FROM files WHERE kind='source' AND status IN ('제외','범위제외','백업제외') ORDER BY path")]
+    why = {"제외": "인코딩을 판별하지 못함(NUL 이 많아 이진 파일로 보여 읽지 않음)", "범위제외": "처리 범위 밖", "백업제외": "백업 파일"}
+    rows = [(p, st_, why["제외"] if st_ == "제외" else (n or why.get(st_, st_))) for p, st_, n in rows]
+    if rows:
+        L = ["# 요청문 검색에서 빠진 파일", "", "요청문(--ask)의 대상을 찾을 때 읽지 않은 소스 파일이다(0.15.5). 이 파일 안의 대상은 결과에 없다.",
+             "인코딩을 판별하지 못했지만 읽을 수 있는 파일(깨진 바이트만 있는 파일)은 바꿔 읽어 검색했고, 찾은 곳은 고치지 않고 수동 검토로 올렸다.", ""]
+        L += _table(["파일", "상태", "까닭"], rows[:3000])
+        write_text(ctx.p("out", "ask_unsearched.md"), "\n".join(L) + "\n")
+    return rows
+
+
 def _user_asks(ctx, files):
     """분석이 끝난 의도(ctx.request['asks'])마다 대상 줄을 찾아 sLLM 대상 이슈로 넣는다. find 의도는 목록 파일만 낸다.
     대상 줄: 이름이 쓰인 줄(구문 조건이 있으면 그 안의 것만). 이름 없이 구문만 받은 의도는 그 구문의 머리 줄.
@@ -9926,6 +9989,7 @@ def _user_asks(ctx, files):
     돌려주는 값: 변경 계약 요약 목록(보고서의 "변경 계약"에 실린다)."""
     st, out = ctx.store, []
     cap = max(0, int(ctx.cfg["limits"].get("ask_max_sites", 0) or 0))   # 0 이면 상한 없음
+    unsearched = _ask_unsearched(ctx) if ctx.request.get("asks") else []   # (0.15.5) 검색하지 못한 파일과 까닭
     sql = ("INSERT INTO issues(path,start,end,line,source,rule_id,tier,llm,title,detail,after,review,status,note) "
            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
     for a in ctx.request.get("asks") or []:
@@ -9941,11 +10005,12 @@ def _user_asks(ctx, files):
         if pats and not any(in_scope(rel) for rel in files):
             LOG5.warn("요청 %s: 파일 범위 %s 에 맞는 파일이 없어 범위를 두지 않습니다" % (a["id"], ", ".join(pats)))
             pats = []
-        n_llm = n_over = n_files = 0
+        n_llm = n_over = n_files = n_ro = 0
         for rel in files:
             if pats and not in_scope(rel):
                 continue
             d = get_doc(ctx, rel)
+            wr = _writable(ctx, rel)                          # (0.15.5) 고칠 수 없는 파일(읽기전용, 판별 불가): 찾은 곳만 수동 검토로
             hits = []
             if rxs:
                 flt = _where_filter(d, where)             # 구문 조건(if 문 안 등)에 맞는 구간. 조건이 없으면 None
@@ -9964,8 +10029,15 @@ def _user_asks(ctx, files):
                 lines_done.add(line)
                 la, lb = d.line_span(line)
                 if find_only:                             # 찾기 전용: 이슈로 올리지 않고 목록에만 넣는다
-                    found.append((rel, line, name[:40], " ".join(d.text[la:lb].split())[:140]))
+                    found.append((rel, line, name[:40] + ("" if wr else " (고치지 않는 파일)"), " ".join(d.text[la:lb].split())[:140]))
                     n_llm += 1
+                    continue
+                if not wr:                                # (0.15.5) 찾았지만 고치지 않는 파일: sLLM 에 보내지 않고 수동 검토로
+                    fn = st.one("SELECT note FROM files WHERE path=?", (rel,)) or "같은 바이트로 다시 쓸 수 없는 파일"
+                    st.x(sql, (rel, pos, end, line, "request", a["id"], "T3", 0,
+                               "사용자 요청: %s" % a["text"][:140], d.text[la:lb].strip()[:160], None, 0, "manual",
+                               ("찾은 곳(고치지 않음): " + fn)[:600]))
+                    n_ro += 1
                     continue
                 over = bool(cap) and n_llm >= cap
                 st.x(sql, (rel, pos, end, line, "request", a["id"], "T3", 0 if over else 1,
@@ -9975,29 +10047,40 @@ def _user_asks(ctx, files):
                 n_over += 1 if over else 0
                 n_llm += 0 if over else 1
             n_files += 1 if lines_done else 0
-        a["_sites"], a["_files"], a["_over"] = n_llm, n_files, n_over
+        a["_sites"], a["_files"], a["_over"], a["_ro"] = n_llm, n_files, n_over, n_ro
+        uns = [u for u in unsearched if not pats or in_scope(u[0])]
+        uns_txt = (" / 검색하지 못한 파일 %d개(ask_unsearched.md)" % len(uns)) if uns else ""
         tg_txt = (", ".join(a["targets"][:12]) + (" 외 %d개" % (len(a["targets"]) - 12) if len(a["targets"]) > 12 else "")) or "(구문만)"
         cond = (" [%s]" % _WHERE_KO.get(where, where)) if where != "any" else ""
         if find_only:
             L = ["# 요청 %s: 찾은 곳" % a["id"], "", "- 요청문: %s" % a["text"], "- 대상: %s" % (", ".join(a["targets"]) or "(구문만)"),
                  "- 구문 조건: %s" % (_WHERE_KO.get(where) or "없음"), "- 찾은 곳: %d곳(파일 %d개)" % (len(found), n_files),
-                 "- 이 의도는 찾기 전용이다. 코드를 고치지 않았고 수정 요청을 보내지 않았다.", ""]
+                 "- 이 의도는 찾기 전용이다. 코드를 고치지 않았고 수정 요청을 보내지 않았다."]
+            if uns:
+                L += ["- 검색하지 못한 파일: %d개(까닭은 out/ask_unsearched.md)" % len(uns)]
+            L += [""]
             L += _table(["파일", "줄", "이름", "코드"], found[:5000]) if found else ["찾은 곳이 없다."]
             if len(found) > 5000:
                 L += ["", "(5,000곳까지만 실었다. 전체 %d곳)" % len(found)]
             write_text(ctx.p("out", "found_%s.md" % a["id"]), "\n".join(L) + "\n")
             LOG5.info("요청 %s (%s)%s: 찾기 전용. %d곳(파일 %d개)을 out/found_%s.md 에 적음" % (a["id"], tg_txt, cond, len(found), n_files, a["id"]))
             out.append({"id": a["id"], "type": "요청문(찾기)", "target": tg_txt + cond, "rename": {},
-                        "counts": {"찾은 곳": len(found)}, "note": "요청문: %s / 목록: found_%s.md" % (a["text"], a["id"])})
+                        "counts": {"찾은 곳": len(found)}, "note": "요청문: %s / 목록: found_%s.md%s" % (a["text"], a["id"], uns_txt)})
             continue
-        LOG5.info("요청 %s (%s)%s: 대상 줄 %d곳(파일 %d개)을 sLLM 에 맡김%s"
-                  % (a["id"], tg_txt, cond, n_llm, n_files, (", 상한을 넘어 수동 검토로 보낸 곳 %d곳" % n_over) if n_over else ""))
-        if not n_llm:
+        LOG5.info("요청 %s (%s)%s: 대상 줄 %d곳(파일 %d개)을 sLLM 에 맡김%s%s%s"
+                  % (a["id"], tg_txt, cond, n_llm, n_files, (", 상한을 넘어 수동 검토로 보낸 곳 %d곳" % n_over) if n_over else "",
+                     (", 고치지 않는 파일에서 찾은 곳 %d곳(수동 검토)" % n_ro) if n_ro else "",
+                     (", 검색하지 못한 파일 %d개(out/ask_unsearched.md)" % len(uns)) if uns else ""))
+        if not n_llm and n_ro:
+            _ask_unresolved(ctx, a["id"], "대상이 고치지 않는 파일에만 있음", a["text"],
+                            "대상 %s 이(가) 고치지 않는 파일(인코딩 판별 불가, 같은 바이트로 다시 쓸 수 없음)에서만 %d곳 쓰임(수동 검토)" % (tg_txt, n_ro))
+        elif not n_llm:
             why = "대상 %s 이(가) 처리 범위의 코드에서 쓰인 곳이 없음%s" % (tg_txt, "(구문 조건 %s)" % _WHERE_KO.get(where) if where != "any" else "")
+            why += ("(검색하지 못한 파일 %d개: out/ask_unsearched.md)" % len(uns)) if uns else ""
             LOG5.warn("요청 %s: %s" % (a["id"], why))
             _ask_unresolved(ctx, a["id"], "요청의 대상을 찾지 못함", a["text"], why)
         out.append({"id": a["id"], "type": "요청문", "target": tg_txt + cond, "rename": {},
-                    "counts": {"sLLM 대상": n_llm, "상한 초과(수동)": n_over}, "note": "요청문: " + a["text"]})
+                    "counts": {"sLLM 대상": n_llm, "상한 초과(수동)": n_over, "고치지 않는 파일(수동)": n_ro}, "note": "요청문: " + a["text"] + uns_txt})
     return out
 
 
@@ -10472,6 +10555,7 @@ def s5_impact(ctx):
     st.set_meta("sx_layout_checks", {})
     st.set_meta("sx_llm_fix", {})
     files = [r["path"] for r in st.q("SELECT path FROM files WHERE kind='source' AND status='대상' ORDER BY path")]
+    files_ask = [r["path"] for r in st.q("SELECT path FROM files WHERE kind='source' AND status IN ('대상','읽기전용') ORDER BY path")]   # (0.15.5) 고칠 수 없는 파일도 찾아 보고한다
     ask_notes, plan = _analyze_asks(ctx, files)            # 요청문을 의도별로 나눈다. 배열 의도는 features 에, 조건은 common 에 들어간다
     contracts = []
     for ft in ctx.request.get("features", []):
@@ -10489,7 +10573,7 @@ def s5_impact(ctx):
     _safe_lines(ctx, "구조 분석 결과 문서(struct_scan.md)", _sx_write_scan, ctx)     # 구조 분석을 했으면 문장별 표를 낸다
     contracts += ask_notes
     try:
-        contracts += _user_asks(ctx, files)
+        contracts += _user_asks(ctx, files_ask)
     except Exception as e:                                 # (0.10.6) 요청문의 대상을 찾다 난 오류: 남은 요청문은 수동 검토로 올리고 계속한다
         LOG5.error("요청문의 대상을 찾다 오류가 났습니다(%s: %s). 처리하지 못한 요청문은 수동 검토 목록에 올립니다" % (type(e).__name__, e))
         LOG5.error("  " + " | ".join(x.strip() for x in traceback.format_exc().strip().split("\n")[-6:])[:900])
@@ -10832,6 +10916,174 @@ def _trim_same_lines(ts, te, before, after):
     return ts + len(head), te - len(tail), nb, na
 
 
+def _alt_bad(ctx, t, e):
+    """(0.15.5) 겹친 수정 후보로 남길 블록의 검사(받는 블록과 같은 검사). 걸리면 사유를 로그에 남기고 후보로 두지 않는다"""
+    try:
+        why = _api_arg_check(t, [e], ctx.env) or (_sizeof_pointer_check(ctx, t, [e]) + _secure_convert_check(ctx, t, [e])) or _fail_check(t, e)
+    except Exception as ex:
+        why = ["검사를 하지 못함(%s)" % type(ex).__name__]
+    if why:
+        LOG6.info("%s: 작업 %d 의 겹친 블록 %s 은(는) 검사에 걸려 후보로 두지 않음: %s" % (t["path"], t["id"], e.get("bi", "?"), "; ".join(why)[:300]))
+    return bool(why)
+
+
+def _blocks_to_edits(t, raw, quiet=False):
+    """(0.15.5) 블록 목록을 수정 목록으로. 돌려주는 값: (수정 목록, 기각 사유 목록, 기각된 블록의 REPLACE 글 목록).
+    수정에는 원래 블록(raws)과 응답 안의 번호(bi)를 붙인다"""
+    edits, reasons, bad = [], [], []
+    for bi, (search, replace) in enumerate(raw, 1):
+        e, why = check_block(t, search, replace)
+        if not quiet:
+            LOG6.trace("C23", "작업=%d 블록=%d/%d 결과=%s 사유=%s SEARCH앞=%s REPLACE앞=%s" % (
+                t["id"], bi, len(raw), "받음" if e else ("버림(같은 글)" if not why else "기각"), _tv(why or "", 300),
+                _tv(search[:160], 180), _tv(replace[:160], 180)))
+            if why:
+                _TRACE.add("block", why)
+        if e:
+            e["raws"], e["bi"] = [(search, replace)], bi
+            edits.append(e)
+        elif why:
+            reasons.append("블록 %d: %s" % (bi, why))
+            bad.append(replace)
+    return edits, reasons, bad
+
+
+def _span_hit(a, b):
+    """두 수정의 범위가 겹치는가(같은 자리에 넣는 두 수정, 다른 수정의 안에 넣는 수정도 겹침으로 본다)"""
+    if a["start"] == a["end"] and b["start"] == b["end"]:
+        return a["start"] == b["start"]
+    if a["start"] == a["end"]:
+        return b["start"] < a["start"] < b["end"]
+    if b["start"] == b["end"]:
+        return a["start"] < b["start"] < a["end"]
+    return a["start"] < b["end"] and b["start"] < a["end"]
+
+
+def _dedupe_edits(edits):
+    """(0.15.5) 같은 자리를 같은 글로 바꾸는 수정은 하나만 남긴다. 돌려주는 값: (수정 목록, 뺀 수)"""
+    out, n = [], 0
+    for e in edits:
+        same = next((x for x in out if x["start"] == e["start"] and x["end"] == e["end"] and x["after"] == e["after"]), None)
+        if same is not None:
+            same["raws"] = (same.get("raws") or []) + [rw for rw in e.get("raws") or [] if rw not in (same.get("raws") or [])]
+            n += 1
+        else:
+            out.append(e)
+    return out, n
+
+
+def _line_bounds(text, a, b):
+    """[a, b) 를 줄 단위로 넓힌다(시작은 줄 머리, 끝은 그 줄의 줄바꿈 다음)"""
+    s = text.rfind("\n", 0, a) + 1
+    k = text.find("\n", max(a, b - 1) if b > a else b)
+    return s, (k + 1 if k >= 0 else len(text))
+
+
+def _merge_line_cands(base, fulls):
+    """(0.15.5) 같은 원문(base)을 고친 후보 글들(fulls)을 줄 단위로 합친다.
+    후보끼리 서로 다른 줄만 고쳤으면(같은 변경은 하나로) 합친 글, 같은 줄을 다르게 고쳤거나 같은 자리에 다른 줄을 넣었으면 None"""
+    bl = base.splitlines(True)
+    ops = []
+    for k, full in enumerate(fulls):
+        fl = full.splitlines(True)
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, bl, fl, autojunk=False).get_opcodes():
+            if tag != "equal":
+                ops.append((i1, i2, "".join(fl[j1:j2]), k))
+    uniq = []
+    for op in sorted(ops, key=lambda o: (o[0], o[1], o[3])):
+        if any(o[0] == op[0] and o[1] == op[1] and o[2] == op[2] for o in uniq):
+            continue
+        for o in uniq:
+            a1, a2, b1, b2 = o[0], o[1], op[0], op[1]
+            if a1 == a2 and b1 == b2:
+                if a1 == b1:
+                    return None
+            elif a1 == a2:
+                if b1 < a1 < b2:
+                    return None
+            elif b1 == b2:
+                if a1 < b1 < a2:
+                    return None
+            elif a1 < b2 and b1 < a2:
+                return None
+        uniq.append(op)
+    out, pos = [], 0
+    for i1, i2, txt, _k in sorted(uniq, key=lambda o: (o[0], 0 if o[0] == o[1] else 1, o[3])):
+        out.append("".join(bl[pos:i1]))
+        out.append(txt)
+        pos = max(pos, i2)
+    out.append("".join(bl[pos:]))
+    return "".join(out)
+
+
+def _merge_overlaps(t, edits):
+    """(0.15.5) 한 응답 안의 겹친 블록을 줄 단위로 합친다. 돌려주는 값: (겹치지 않는 수정 목록, 합치지 못한 묶음 목록, 합친 묶음 수)"""
+    text1 = t["text1"]
+    edits = sorted(edits, key=lambda e: (e["start"], e["end"]))
+    groups = []
+    for e in edits:
+        if groups and any(_span_hit(e, x) for x in groups[-1]):
+            groups[-1].append(e)
+        else:
+            groups.append([e])
+    out, bad, n = [], [], 0
+    for g in groups:
+        if len(g) == 1:
+            out.append(g[0])
+            continue
+        g.sort(key=lambda e: e.get("bi", 0))
+        if any(e.get("replaces") for e in g):                 # 재처리에서 기준 수정을 덮는 블록은 합치지 않는다
+            bad.append(g)
+            continue
+        s0, e0 = min(e["start"] for e in g), max(e["end"] for e in g)
+        s, en = _line_bounds(text1, s0, e0)
+        if any(_span_hit({"start": s, "end": en}, x) for x in edits if not any(x is y for y in g)):
+            s, en = s0, e0
+        base = text1[s:en]
+        merged = _merge_line_cands(base, [base[:e["start"] - s] + e["after"] + base[e["end"] - s:] for e in g])
+        if merged is None:
+            bad.append(g)
+            continue
+        n += 1
+        out.append({"start": s, "end": en, "before": base, "after": merged, "replaces": [], "bi": min(e.get("bi", 0) for e in g),
+                    "raws": [rw for e in g for rw in e.get("raws") or []]})
+        LOG6.trace("C23", "작업=%d 블록합침 %s 위치=%d~%d" % (t["id"], ",".join(str(e.get("bi")) for e in g), s, en))
+    return sorted(out, key=lambda e: e["start"]), bad, n
+
+
+_CF_IDENT = re.compile(r"\b[A-Za-z_]\w*\b")
+_CF_KW = frozenset("""if else for while do switch case default return break continue goto sizeof struct union enum typedef static const
+volatile extern register auto void char short int long float double signed unsigned bool true false NULL nullptr new delete this
+class public private protected virtual inline template typename namespace using try catch throw operator""".split())
+
+
+def _coupled_edits(t, edits, others):
+    """(0.15.5) 걸린 블록(others 의 글)과 새 이름을 함께 쓰는 블록. 하나만 받으면 이름이 어긋나므로 함께 빼거나 함께 다시 묻는다"""
+    seen = set(_CF_IDENT.findall(mask_code(t["view"])[0])) | _CF_KW
+    oth = set()
+    for o in others:
+        oth |= set(_CF_IDENT.findall(mask_code(o or "")[0])) - seen
+    if not oth:
+        return []
+    return [e for e in edits if (set(_CF_IDENT.findall(mask_code(e["after"])[0])) - seen) & oth]
+
+
+def _block_feedback(t, reasons, conflicts, held):
+    """(0.15.5) 되묻기 안내: 걸린 블록의 사유, 겹친 블록의 줄과 그 줄의 요청, 받아 둔 블록"""
+    ln = lambda p: bisect.bisect_right(t["ls1"], p)
+    L = ["- " + r for r in reasons[:4]]
+    for g in conflicts:
+        a, b = ln(min(e["start"] for e in g)), ln(max(max(e["start"], e["end"] - 1) for e in g))
+        reqs = list(OrderedDict.fromkeys("[%s] %s" % (i["rule_id"], (i["title"] or "")[:50])
+                                         for line, i in t["plan"]["members"] if a - 2 <= line <= b + 2))
+        L.append("- 블록 %s 이(가) 같은 %d~%d줄을 서로 다르게 고친다. 이 줄들의 요청(%s)을 수정 블록 하나에 함께 반영해 다시 쓴다. "
+                 "같은 줄을 고치는 블록을 둘 쓰지 않는다." % (", ".join(str(e.get("bi", "?")) for e in g), a, b, "; ".join(reqs[:4]) or "-"))
+    if held:
+        L.append("- 블록 %s(%s줄)은 받아 두었다. 다시 쓰지 않아도 된다. 다시 쓰면 같은 글로 쓴다." % (
+            ", ".join(str(e.get("bi", "?")) for e in held), ", ".join("%d~%d" % (ln(e["start"]), ln(max(e["start"], e["end"] - 1))) for e in held)))
+    return "\n".join(L)
+
+
 def check_block(task, search, replace):
     """수정 블록 하나의 수용 검사. 돌려주는 값: (수정 dict 또는 None, 기각 사유 또는 '')"""
     view, text1 = task["view"], task["text1"]
@@ -10844,8 +11096,27 @@ def check_block(task, search, replace):
     if n == 1:
         vs = view.find(search)
         ve = vs + len(search)
-    elif n > 1:
-        return None, "SEARCH 가 코드 조각에서 %d번 일치함(한 번만 일치해야 함)" % n
+    elif n > 1:                                               # (0.15.5) 여러 번 일치해도 [수정 대상 줄]에 걸친 것이 하나면 그것으로 정한다
+        occ, k = [], view.find(search)
+        while k >= 0:
+            occ.append(k)
+            k = view.find(search, k + 1)
+        tl = {ln for ln, _i in ((task.get("plan") or {}).get("members") or [])}
+        inside, at = [], []
+        for v0 in occ:
+            sp = view_to_text(task["segs"], v0, v0 + len(search))
+            if not sp:
+                continue
+            l1 = bisect.bisect_right(task["ls1"], sp[0])
+            l2 = bisect.bisect_right(task["ls1"], max(sp[0], sp[1] - 1))
+            at.append(l1)
+            if any(l1 <= x <= l2 for x in tl):
+                inside.append(v0)
+        if len(inside) != 1:
+            return None, ("SEARCH 가 코드 조각에서 %d번 일치함(%s줄). [수정 대상 줄]을 넣고 앞뒤 줄을 더 넣어 한 곳만 가리키게 한다"
+                          % (n, ", ".join(str(x) for x in at[:6])))
+        vs = inside[0]
+        ve = vs + len(search)
     else:
         span = _fuzzy_find(view, search)
         if not span:
@@ -12798,6 +13069,139 @@ def _issue_coupled(ctx, issue):
     return False
 
 
+_FAIL_COND = re.compile(r"NULL|nullptr|!\s*[\w(]|==\s*0\b|<\s*0\b|==\s*-\s*1\b|FAILED\s*\(|INVALID_HANDLE_VALUE|!=\s*ERROR_SUCCESS|!=\s*S_OK|==\s*FALSE\b|==\s*false\b")
+_RET_QUAL = frozenset("""static inline __inline __forceinline virtual extern explicit friend constexpr WINAPI CALLBACK APIENTRY PASCAL WINAPIV
+__stdcall __cdecl __fastcall __thiscall STDMETHODCALLTYPE STDAPICALLTYPE afx_msg AFX_API""".split())
+_RES_ACQ = re.compile(r"\b([A-Za-z_]\w*)\s*=\s*(?:\([^();]*\)\s*)?(fopen|_tfopen|_wfopen|_fsopen|_tfsopen|_wfsopen|malloc|calloc|realloc|_strdup|strdup|"
+                      r"_tcsdup|_wcsdup|new|CreateFile\w*|socket|accept|OpenProcess|OpenThread|CreateEvent\w*|CreateMutex\w*|CreateSemaphore\w*|"
+                      r"LoadLibrary\w*|GlobalAlloc|LocalAlloc|HeapAlloc|VirtualAlloc|CreateThread|_beginthreadex|FindFirstFile\w*|"
+                      r"CreateToolhelp32Snapshot|CreateFileMapping\w*|MapViewOfFile\w*|_open|_wopen|_topen|_popen|popen)\b")
+_RES_OUT = re.compile(r"\b(fopen_s|_tfopen_s|_wfopen_s|_dupenv_s|_sopen_s|_wsopen_s|RegOpenKeyEx\w*|RegCreateKeyEx\w*|RegOpenKey\w*)\s*\(([^;]*)\)\s*;")
+_RES_FREE = r"fclose|free|delete|CloseHandle|RegCloseKey|closesocket|FreeLibrary|GlobalFree|LocalFree|HeapFree|VirtualFree|FindClose|UnmapViewOfFile|_close|_pclose|pclose"
+_EMPTY_BRANCH = re.compile(r"\b(?:if\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|else)\s*(?:\{\s*\}|;)")
+_RET_STMT = re.compile(r"\b(return\b[^;{}]*|goto\s+[A-Za-z_]\w*)\s*;")
+
+
+def _norm_ret(x):
+    """return/goto 문을 비교할 꼴로(빈칸 하나, return(X) -> return X)"""
+    x = " ".join(x.replace(";", " ").split())
+    m = re.match(r"^return\s*\((.*)\)$", x)
+    if m and m.group(1).count("(") == m.group(1).count(")"):
+        x = "return " + m.group(1).strip()
+    return x + ";"
+
+
+def _fail_ref(ctx, rel, d, fn, members):
+    """(0.15.5) 요청(ASK) 작업에 붙이는 [참고: 이 함수의 실패 처리]. 도구가 함수 전체(스냅샷)에서 찾는다.
+    - 반환형: 함수 머리에서 수식어(static, WINAPI 등)를 뺀 것. 없으면 생성자·소멸자
+    - 실패 반환: 실패를 가리키는 조건(NULL, !x, == -1, < 0, FAILED 등)의 if 안에 있는 return. 이 값만 쓸 수 있다
+    - void·생성자·소멸자면 return; 정리 라벨(goto 로 쓰이는 라벨)이 있으면 goto 라벨;
+    - 대상 줄 앞에서 열고 아직 닫지 않은 자원(fopen, malloc, new, CreateFile 등). 있으면 return 은 쓸 수 없고 goto 만. goto 도 없으면 HOLD
+    - 쓸 수 있는 처리가 없으면 HOLD. 로그 호출은 다루지 않는다
+    돌려주는 값: (글, {"allowed": [...], "hold": 사유 또는 "", "ret": 반환형}) 또는 ("", None)"""
+    row = ctx.store.q("SELECT * FROM functions WHERE path=? AND sig_start=? LIMIT 1", (rel, fn[0]["sig_start"]))
+    if not row:
+        return "", None
+    f = row[0]
+    s0, b0, e0 = f["sig_start"], f["body_start"], f["end"]
+    code, struct, text = d.code, d.struct, d.text
+    head = struct[s0:b0]
+    k = head.find("(")
+    pre = head[:k] if k >= 0 else head
+    m = re.search(r"([~\w:]+)\s*$", pre)
+    name = m.group(1) if m else (f["name"] or "")
+    rt = re.sub(r"template\s*<[^>]*>", " ", pre[:m.start()] if m else pre)
+    toks = [x for x in re.findall(r"[A-Za-z_]\w*|\*|&", rt) if x not in _RET_QUAL]
+    ret = " ".join(toks).replace(" *", "*").replace(" &", "&").strip()
+    short = name.split("::")[-1]
+    ctor = not ret or short.startswith("~") or ("::" in name and name.split("::")[-2] == short)
+    blocks = d.get_blocks()
+    body = code[b0:e0]
+    vals = OrderedDict()
+    for mm in re.finditer(r"\breturn\b[^;{}]*;", body):
+        p = b0 + mm.start()
+        cond = ""
+        st_ = max(code.rfind(";", b0, p), code.rfind("{", b0, p), code.rfind("}", b0, p))
+        seg = code[st_ + 1:p]
+        mi = re.search(r"\bif\s*\(([\s\S]*)\)\s*$", seg)
+        if mi:
+            cond = mi.group(1)
+        else:
+            kb = block_at(blocks, p)
+            if kb >= 0 and blocks[kb]["kind"] == "if":
+                cond = struct[blocks[kb]["head"]:blocks[kb]["open"]]
+        if cond and _FAIL_COND.search(cond):
+            v = _norm_ret(text[p:b0 + mm.end()])
+            vals[v] = vals.get(v, 0) + 1
+    labels = []
+    for ml in re.finditer(r"(?m)^[ \t]*([A-Za-z_]\w*)[ \t]*:(?!:)", body):
+        lb = ml.group(1)
+        if lb not in ("default", "public", "private", "protected") and re.search(r"\bgoto\s+%s\s*;" % re.escape(lb), body) and lb not in labels:
+            labels.append(lb)
+    tpos = min(i["start"] for _l, i in members)
+    tl0 = d.line_starts[d.line_of(tpos) - 1]
+    res = []
+    if b0 < tl0:
+        zone = code[b0:tl0]
+        acq = [(mm.group(1), mm.group(2), b0 + mm.start()) for mm in _RES_ACQ.finditer(zone)]
+        for mm in _RES_OUT.finditer(zone):
+            amp = re.findall(r"&\s*([A-Za-z_]\w*)", mm.group(2))
+            if amp:
+                acq.append((amp[-1] if mm.group(1).startswith("Reg") else amp[0], mm.group(1), b0 + mm.start()))
+        for var, how, p in acq:
+            kb = block_at(blocks, p)
+            if kb >= 0 and blocks[kb]["kind"] != "func" and blocks[kb]["close"] < tl0:
+                continue                                       # 이미 끝난 블록 안에서 연 것
+            if re.search(r"\b(?:%s)\s*(?:\[\s*\]\s*)?\(?\s*(?:\([^()]*\)\s*)?&?\s*%s\b" % (_RES_FREE, re.escape(var)), code[p:tl0]):
+                continue                                       # 대상 줄 앞에서 닫음
+            if not any(r[0] == var for r in res):
+                res.append((var, how, d.line_of(p)))
+    allowed, hold = [], ""
+    if res:
+        allowed = ["goto %s;" % lb for lb in labels]
+        if not allowed:
+            hold = "대상 줄 앞에서 연 자원(%s)이 있고 정리 경로(goto 라벨)가 없다" % ", ".join("%s(%s)" % (v, h) for v, h, _l in res)
+    else:
+        allowed = list(vals) + (["return;"] if (ret == "void" or ctor) and "return;" not in vals else []) + ["goto %s;" % lb for lb in labels]
+        if not allowed:
+            hold = "이 함수가 실패 분기에서 쓰는 반환값이 없어 실패 처리를 정할 근거가 없다(반환형 %s)" % (ret or "-")
+    L = ["", "[참고: 이 함수의 실패 처리] 도구가 함수 전체에서 찾은 것이다. 고칠 수 없다.",
+         "- 함수: %s (%s)" % (name, ("반환형 " + ret) if not ctor else "생성자·소멸자: 값을 돌려주지 않음"),
+         "- 이 함수가 실패 분기에서 쓰는 반환: %s" % (", ".join("`%s`(%d번)" % kv for kv in vals.items()) or "없음"),
+         "- 정리 경로: %s" % (", ".join("`goto %s;`" % lb for lb in labels) or "없음"),
+         "- 대상 줄 앞에서 열고 아직 닫지 않은 자원: %s" % (", ".join("%s(%s, %d줄)" % r for r in res) or "없음")]
+    if hold:
+        L.append("- NULL·실패 확인을 넣는 요청이면: %s. 실패 처리를 지어내지 말고 고치지 않은 채 HOLD: 사유 를 쓴다." % hold)
+    else:
+        L.append("- NULL·실패 확인을 넣는 요청이면: 실패 분기에는 다음 중 하나만 쓴다: %s. 다른 값을 지어내거나 주석만 넣거나 빈 분기를 두지 않는다."
+                 % ", ".join("`%s`" % a for a in allowed))
+    return "\n".join(L) + "\n", {"allowed": allowed, "hold": hold, "ret": ret, "ctor": ctor}
+
+
+def _fail_check(t, e):
+    """(0.15.5) 요청(ASK) 작업의 받는 쪽 검사. 새 분기의 본문이 비었거나 주석뿐이면, 새 if 를 넣은 수정의 새 return/goto 가 [참고: 이 함수의 실패 처리]에 없으면 받지 않는다"""
+    if not t.get("is_ask"):
+        return []
+    ma, mb = mask_code(e["after"])[0], mask_code(e["before"])[0]
+    why = []
+    if len(_EMPTY_BRANCH.findall(ma)) > len(_EMPTY_BRANCH.findall(mb)):
+        why.append("새 분기의 본문이 비었거나 주석뿐이다. 실제 처리 문장을 쓰고, 정할 근거가 없으면 고치지 말고 HOLD: 사유 를 쓴다")
+    fr = t.get("fail_ref")
+    if fr and len(re.findall(r"\bif\s*\(", ma)) > len(re.findall(r"\bif\s*\(", mb)):   # 새 분기를 넣은 수정만(다른 요청의 return 고침은 보지 않는다)
+        old = [_norm_ret(e["before"][m.start():m.end()]) for m in _RET_STMT.finditer(mb)]
+        new = [_norm_ret(e["after"][m.start():m.end()]) for m in _RET_STMT.finditer(ma)]
+        for x in old:
+            if x in new:
+                new.remove(x)
+        for x in OrderedDict.fromkeys(new):
+            if fr["hold"]:
+                why.append("보류(실패 처리 근거 없음): %s. `%s` 을(를) 넣지 말고 HOLD: 사유 를 쓴다" % (fr["hold"], x))
+            elif x not in fr["allowed"]:
+                why.append("새로 쓴 `%s` 은(는) 이 함수의 실패 처리에 없다. 쓸 수 있는 처리: %s. 없으면 HOLD: 사유 를 쓴다"
+                           % (x, ", ".join("`%s`" % a for a in fr["allowed"])))
+    return why
+
+
 def _make_task(rel, d, text1, ls1, big, members, la, lb, fn, guidance, env_txt, note_ctx="", aux=None):
     """본문 text1 의 la~lb 줄을 조각으로 하는 작업 하나를 만든다. members 는 (줄 번호, 이슈) 목록.
     plan 에는 이 작업을 더 작게 다시 만들 때(_replan) 필요한 재료를 넣어 둔다.
@@ -12847,6 +13251,21 @@ def _make_task(rel, d, text1, ls1, big, members, la, lb, fn, guidance, env_txt, 
                 refs_text += ("\n[근거: 보안 함수로 바꿀 수 있는지] 도구가 목적지·원본·형식의 최대 길이로 판정한 것이다. 받는 쪽 검사도 같은 판정을 쓴다. "
                               "'바꿀 수 있다'인 호출만 바꾸고, '바꾸지 않는다(HOLD)'인 호출은 바꾸지 말고 HOLD: 사유 를 쓴다.\n%s\n" % "\n".join(ev))
         context += refs_text
+    is_ask = any(str(i["rule_id"] or "").startswith("ASK-") for _l, i in members)
+    fail_ref = None
+    if is_ask and aux and aux.get("ctx") and fn:                # (0.15.5) 요청 작업: 이 함수의 실패 처리(반환형, 쓰는 실패 값, 정리 경로, 열린 자원)
+        try:
+            ck = (fn[0]["sig_start"], min(i["start"] for _l, i in members))
+            cache = aux.setdefault("_fail_ref", {})
+            if ck not in cache:
+                cache[ck] = _fail_ref(aux["ctx"], rel, d, fn, members)
+            ftxt, fail_ref = cache[ck]
+        except Exception as e:
+            LOG6.debug("%s %d줄: 함수의 실패 처리를 정리하지 못함(%s)" % (rel, members[0][0], e))
+            ftxt, fail_ref = "", None
+        if ftxt:
+            refs_text += ftxt
+            context += ftxt
     api = _api_spec_block("\n".join(targets), view, (aux or {}).get("ctx").env if (aux or {}).get("ctx") else None)   # (0.15.3) 이 작업의 호출에 대한 명세만
     if api:
         refs_text += api
@@ -12858,7 +13277,8 @@ def _make_task(rel, d, text1, ls1, big, members, la, lb, fn, guidance, env_txt, 
             "plan": {"d": d, "big": big, "fn": fn, "guidance": guidance, "env": env_txt, "members": list(members), "aux": aux},
             "view_edits": list((aux or {}).get("view_edits") or []), "view_post": (aux or {}).get("view_post"),
             "extra": "", "feedback": "", "attempts": 0, "ctx_rounds": 0, "over": 0,
-            "scrt_hold": scrt_hold}                            # (0.14.4) 도구의 판정이 '바꾸지 않음'인 이슈 -> 보류 사유
+            "scrt_hold": scrt_hold,                            # (0.14.4) 도구의 판정이 '바꾸지 않음'인 이슈 -> 보류 사유
+            "is_ask": is_ask, "fail_ref": fail_ref}           # (0.15.5) 요청 작업과 그 함수의 실패 처리(받는 쪽 검사에 쓴다)
 
 
 def _function_head(ctx, rel, d, fn, lim):
@@ -13152,13 +13572,31 @@ def plan_tasks(ctx, only_ids=None):
                 item = "- [%s] %s: %s" % (i["rule_id"], i["title"], g)
                 if item not in guidance:
                     guidance.append(item)
+            near = sorted({l1 for l1, i1 in cl for l2, i2 in cl if i1["rule_id"] != i2["rule_id"] and abs(l1 - l2) <= 2})
+            if near:                                           # (0.15.5) 같은(가까운) 줄의 여러 요청은 한 블록으로
+                guidance.append("- 가까운 줄(2줄 이내)에 서로 다른 요청이 함께 걸린 곳(%s줄)은 그 요청들을 수정 블록 하나에 함께 반영한다. "
+                                "같은 줄을 고치는 블록을 둘 쓰지 않는다." % _short_lines(near))
             guidance += common
             fn = st.q("SELECT name, sig_start, body_start, start_line FROM functions WHERE path=? AND sig_start<=? AND end>? "
                       "ORDER BY sig_start DESC LIMIT 1", (rel, cl[0][1]["start"], cl[0][1]["start"]))
             task = None
             ctx_lines = lim["slice_context_lines"]
-            for attempt_ctx in (ctx_lines, ctx_lines // 2, 5, 0):     # 주변 줄을 줄여 가며 한도에 맞춘다
-                la, lb = max(1, t_first - attempt_ctx), min(len(ls1), t_last + attempt_ctx)
+            spans = []
+            wf = int(lim.get("whole_func_lines", 150) or 0)
+            if wf and any(str(i["rule_id"] or "").startswith("ASK-") for _l, i in cl):   # (0.15.5) 요청 작업: 짧은 함수는 전체를 먼저
+                try:
+                    kf = block_at(aux["blocks1"], ls1[t_first - 1], kinds=("func",))
+                    if kf >= 0:
+                        bf = aux["blocks1"][kf]
+                        fa, fb = bisect.bisect_right(ls1, bf["head"]), bisect.bisect_right(ls1, bf["close"])
+                        if fa <= t_first and t_last <= fb and fb - fa + 1 <= wf:   # 함수 전체와 앞뒤 줄을 합친 범위(앞뒤 줄보다 좁아지지 않게)
+                            wa, wb = min(fa, max(1, t_first - ctx_lines)), max(fb, min(len(ls1), t_last + ctx_lines))
+                            if (wa, wb) != (max(1, t_first - ctx_lines), min(len(ls1), t_last + ctx_lines)):
+                                spans.append((wa, wb))
+                except Exception as ex:
+                    LOG6.debug("%s %d줄: 함수 범위를 찾지 못함(%s)" % (rel, t_first, ex))
+            spans += [(max(1, t_first - c), min(len(ls1), t_last + c)) for c in (ctx_lines, ctx_lines // 2, 5, 0)]
+            for la, lb in spans:                                   # 주변 줄을 줄여 가며 한도에 맞춘다
                 task = _make_task(rel, d, text1, ls1, big, cl, la, lb, fn, guidance, env_txt, aux=aux)
                 need = count_tokens(llm, ctx.system_prompt + ctx.user_template.format(extra="", feedback="", **task["fmt"]))
                 if fits_limit(llm, need):
@@ -15198,6 +15636,246 @@ def _impact_report_lines(ctx):
             % (POST_RETRY_ROUNDS, p["retried"], p["retry_ok"], p["failed"], p["rule_flag"])]
 
 
+CONFLICT_SYSTEM = """너는 C/C++ 소스 수정을 검토한다. 같은 줄을 서로 다르게 고친 수정 후보가 있다. 후보 하나를 고르거나, 모든 요청을 함께 반영한 수정을 하나 쓴다.
+규칙:
+1. [원문] 밖은 고치지 않는다. 요청에 없는 변경을 하지 않는다. 후보에 없는 새 동작을 지어내지 않는다.
+2. 답은 아래 셋 중 하나만 쓴다. 설명은 쓰지 않는다.
+가) 후보 하나로 충분할 때(그 후보가 다른 후보의 요청도 이루면 COVERS 에 그 글자를 쓴다. 없으면 NONE):
+SELECT: A
+COVERS: B
+나) 모든 요청을 함께 반영한 수정을 새로 쓸 때(SEARCH 에는 [원문] 전체를 그대로 쓴다):
+<<<<<<< SEARCH
+(원문)
+=======
+(고친 글)
+>>>>>>> REPLACE
+다) 정할 근거가 없을 때:
+HOLD: 사유"""
+
+
+def _cf_task(ctx, row):
+    """수정 레코드를 만든 작업(이번 단계의 작업 표에서). 없으면 None"""
+    m = re.match(r"task(\d+)$", str(row["ref"] or ""))
+    return (getattr(ctx, "_all_tasks", None) or {}).get(int(m.group(1))) if m else None
+
+
+def _cf_ids(row):
+    return [int(x) for x in str(row["issue_ids"] or "").split(",") if x.strip().isdigit()]
+
+
+def _cf_groups(ctx):
+    """(0.15.5) 같은 줄을 고친 수정의 묶음(규칙 수정 반영 본문 기준의 살아 있는 수정과 후보). 묶음마다 후보가 둘 이상"""
+    rows = ctx.store.q("SELECT * FROM edits WHERE base='post_rule' AND status IN ('accepted','candidate') ORDER BY path, start, end, id")
+    groups = []
+    for r in rows:
+        r = dict(r)
+        if groups and groups[-1][0]["path"] == r["path"] and any(_span_hit(r, x) for x in groups[-1]):
+            groups[-1].append(r)
+        else:
+            groups.append([r])
+    return [g for g in groups if len(g) > 1]
+
+
+def _cf_reqs(ctx, row):
+    """후보를 만든 요청(이슈의 규칙/요청과 제목)"""
+    ids = _cf_ids(row)
+    if not ids:
+        return "-"
+    rs = ctx.store.q("SELECT rule_id, title FROM issues WHERE id IN (%s)" % ",".join(str(x) for x in ids))
+    return "; ".join(OrderedDict.fromkeys("[%s] %s" % (r["rule_id"], (r["title"] or "")[:80]) for r in rs)) or "-"
+
+
+def _cf_open(ctx, ids, note=""):
+    if ids:
+        ctx.store.x("UPDATE issues SET status='open', note=? WHERE id IN (%s) AND status IN ('manual','open')" % ",".join(str(x) for x in ids), (note,))
+
+
+def _cf_ask(ctx, rel, la, lb, before_ctx, base, after_ctx, cands):
+    """후보를 sLLM 에 다시 고르게 한다. 돌려주는 값: ("select", 글자, [COVERS 글자]) / ("merge", 새 글) / ("hold", 사유) / None(묻지 못함)"""
+    llm = ctx.cfg["llm"]
+    prompt = ["[파일] %s" % rel, "[줄] %d~%d" % (la, lb), "[앞 줄(고칠 수 없음)]", before_ctx.rstrip("\n") or "(없음)",
+              "[원문]", base.rstrip("\n"), "[뒤 줄(고칠 수 없음)]", after_ctx.rstrip("\n") or "(없음)", ""]
+    for lab, row, full in cands:
+        prompt += ["[후보 %s] 요청: %s" % (lab, _cf_reqs(ctx, row)), full.rstrip("\n"), ""]
+    prompt = "\n".join(prompt)
+    key = sha256_bytes(("conflict\0" + llm["model"] + "\0" + CONFLICT_SYSTEM + "\0" + prompt).encode("utf-8"))
+    cached = ctx.store.one("SELECT response FROM llm_cache WHERE key=?", (key,))
+    if cached is None:
+        ctx.llm_calls += 1
+        ok, content, _ms, _info = llm_chat(llm, CONFLICT_SYSTEM, prompt)
+        if not ok:
+            return None
+        ctx.store.x("INSERT OR REPLACE INTO llm_cache(key,response) VALUES(?,?)", (key, content))
+    else:
+        content = cached
+    k = ctx._cf_no = getattr(ctx, "_cf_no", 0) + 1
+    write_text(ctx.p("logs", "llm", "conflict%04d_prompt.txt" % k), CONFLICT_SYSTEM + "\n\n=====\n\n" + prompt)
+    write_text(ctx.p("logs", "llm", "conflict%04d_response.txt" % k), content)
+    labs = [c[0] for c in cands]
+    blocks = _SR_RE.findall(content or "")
+    if len(blocks) == 1:
+        norm = lambda x: [l.rstrip() for l in x.replace("\r\n", "\n").strip("\n").split("\n")]
+        if norm(blocks[0][0]) != norm(base):
+            return ("hold", "합친 수정의 SEARCH 가 [원문]과 다름")
+        new = blocks[0][1].replace("\r\n", "\n")
+        if base.endswith("\n") and not new.endswith("\n"):
+            new += "\n"
+        return ("merge", new)
+    m = re.search(r"(?m)^\s*SELECT\s*:\s*([A-Z])\b", content or "")
+    if m and m.group(1) in labs:
+        cv = re.search(r"(?m)^\s*COVERS\s*:\s*(.+)$", content or "")
+        cov = [x for x in re.findall(r"\b([A-Z])\b", cv.group(1)) if x in labs and x != m.group(1)] if cv else []
+        return ("select", m.group(1), cov)
+    h = _HOLD_RE.search(content or "")
+    return ("hold", (h.group(1).strip() if h else "답의 형식이 맞지 않음")[:200])
+
+
+def _conflict_rejudge(ctx):
+    """(0.15.5) S6 끝: 같은 줄을 서로 다르게 고친 수정(다른 작업의 수정, 같은 작업의 겹친 수정 후보)을 후보 A/B/C 로 묶어 정한다.
+    1) 같은 글이면 하나로 2) 서로 다른 줄만 고쳤으면 줄 단위로 합침 3) sLLM 에 고르게(SELECT, COVERS) 또는 합치게 함
+    4) 못 하면 앞 후보(먼저 받은 수정)를 남긴다. 뺀 후보의 요청은 수동 검토로, 후보와 결정은 out/conflicts.md 에 적는다"""
+    st, lim, llm = ctx.store, ctx.cfg["limits"], ctx.cfg["llm"]
+    groups = _cf_groups(ctx)
+    if not groups:
+        st.x("UPDATE edits SET status='rejected', note='겹친 수정 후보였으나 겹치는 수정이 없어짐' WHERE status='candidate'")
+        return []
+    can_ask = bool(lim.get("conflict_rejudge", True)) and bool(llm.get("endpoint")) and not ctx.opts.get("no_llm")
+    max_ask, n_ask = int(lim.get("conflict_rejudge_max", 20) or 0), 0
+    rows_md, detail, stat = [], [], OrderedDict((k, 0) for k in ("같은 수정", "줄 단위로 합침", "sLLM 이 고름", "sLLM 이 합침", "앞 후보를 남김"))
+    texts = {}
+    for gi, g in enumerate(groups, 1):
+        rel = g[0]["path"]
+        if rel not in texts:
+            texts[rel] = (get_doc(ctx, rel), apply_edits(get_doc(ctx, rel).text, live_edits(ctx, rel, "snapshot"))[0])
+        d, text1 = texts[rel]
+        if any(text1[r["start"]:r["end"]] != r["before"] for r in g):
+            LOG6.warn("%s: 겹친 수정 묶음 %d 의 원문이 기록과 달라 재판정하지 않습니다(앞 후보를 남김)" % (rel, gi))
+        g = sorted(g, key=lambda r: (r["status"] != "accepted", r["start"], r["id"]))
+        labs = [chr(ord("A") + k) for k in range(len(g))]
+        s0, e0 = min(r["start"] for r in g), max(r["end"] for r in g)
+        s, en = _line_bounds(text1, s0, e0)
+        gids = {r["id"] for r in g}
+        others = [dict(x) for x in st.q("SELECT id, start, end FROM edits WHERE path=? AND base='post_rule' AND status IN ('accepted','candidate')", (rel,))
+                  if x["id"] not in gids]
+        if any(_span_hit({"start": s, "end": en}, x) for x in others):
+            s, en = s0, e0
+        base = text1[s:en]
+        cands = [(lab, r, base[:r["start"] - s] + r["after"] + base[r["end"] - s:]) for lab, r in zip(labs, g)]
+        la, lb = text1.count("\n", 0, s) + 1, text1.count("\n", 0, max(s, en - 1)) + 1
+        ok_base = all(text1[r["start"]:r["end"]] == r["before"] for r in g)
+        decision, win, merged, cover, why = "", None, None, [], ""
+        uniq = []
+        for c in cands:
+            if any(c[2] == u[2] for u in uniq):
+                continue
+            uniq.append(c)
+        if not ok_base:
+            decision, win, why = "앞 후보를 남김", cands[0], "원문이 기록과 다름"
+        elif len(uniq) == 1:
+            decision, win, cover = "같은 수정", cands[0], [c[0] for c in cands[1:]]
+        else:
+            m_ = _merge_line_cands(base, [c[2] for c in uniq])
+            if m_ is not None:
+                decision, merged, why = "줄 단위로 합침", m_, "후보마다 서로 다른 줄만 고침"
+            elif can_ask and n_ask < max_ask:
+                n_ask += 1
+                lines1 = text1.split("\n")
+                res = _cf_ask(ctx, rel, la, lb, "\n".join(lines1[max(0, la - 6):la - 1]), base, "\n".join(lines1[lb:lb + 5]), uniq)
+                if res and res[0] == "select":
+                    win = next(c for c in cands if c[0] == res[1])
+                    cover = res[2]
+                    decision = "sLLM 이 고름"
+                elif res and res[0] == "merge":
+                    merged, decision, why = res[1], "sLLM 이 합침", ""
+                else:
+                    decision, win, why = "앞 후보를 남김", cands[0], ("sLLM 보류: " + res[1]) if res else "sLLM 을 부르지 못함"
+            else:
+                decision, win, why = "앞 후보를 남김", cands[0], "재판정 꺼짐 또는 sLLM 없음" if not can_ask else "재판정 호출 상한(%d)" % max_ask
+        if merged is not None:                                 # 합친 수정 검사: 괄호 짝, 인코딩, API 명세
+            bad = ""
+            if balance_of(mask_preprocessor(mask_code(merged)[0])) != balance_of(mask_preprocessor(mask_code(base)[0])):
+                bad = "괄호 짝이 원문과 달라짐"
+            else:
+                try:
+                    merged.encode(d.codec)
+                except UnicodeEncodeError:
+                    bad = "원본 파일의 인코딩으로 표현할 수 없는 문자"
+            bad = bad or "; ".join(_api_arg_check({}, [{"before": base, "after": merged}], ctx.env))
+            tk = _cf_task(ctx, g[0])
+            if not bad and tk:
+                bad = "; ".join(_fail_check(tk, {"before": base, "after": merged}))
+            if bad:
+                decision, win, merged, why = "앞 후보를 남김", cands[0], None, "합친 수정을 받지 않음(%s)" % bad
+        if win is not None and win[1]["status"] == "candidate":
+            tk = _cf_task(ctx, win[1])
+            bad = "; ".join(_api_arg_check({}, [dict(win[1])], ctx.env) + (_fail_check(tk, dict(win[1])) if tk else []))
+            if bad:
+                decision, win, cover, why = "앞 후보를 남김", cands[0], [], "고른 후보가 검사에 걸림(%s)" % bad
+        all_ids = list(OrderedDict.fromkeys(x for r in g for x in _cf_ids(r)))
+        if merged is not None:
+            cur = st.x("INSERT INTO edits(path,base,start,end,before,after,origin,ref,issue_ids,review,status,note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (rel, "post_rule", s, en, base, merged, "llm", g[0]["ref"] or "conflict%d" % gi, ",".join(str(x) for x in all_ids), 1, "accepted",
+                        "겹친 수정 %d: 후보 %s 를 합침(%s)" % (gi, ",".join(labs), decision)))
+            reject_edits(ctx, [(r["id"], "겹친 수정 %d: 후보를 합친 수정 #%d 로 대체" % (gi, cur.lastrowid)) for r in g])
+            _cf_open(ctx, all_ids, "겹친 수정 %d: 후보 %s 를 합친 수정으로 고침(out/conflicts.md)" % (gi, ",".join(labs)))
+            result = "%s → 수정 #%d" % (decision, cur.lastrowid)
+        else:
+            wl, wr = win[0], win[1]
+            if wr["status"] == "candidate":
+                st.x("UPDATE edits SET status='accepted', note=? WHERE id=?", ("겹친 수정 %d: 후보 %s 로 정함(%s)" % (gi, wl, decision), wr["id"]))
+            losers = [(lab, r) for lab, r, _f in cands if r["id"] != wr["id"]]
+            reject_edits(ctx, [(r["id"], "겹친 수정 %d: 후보 %s 를 남김(이 후보 %s 는 뺌. %s)" % (gi, wl, lab, decision + (": " + why if why else "")))
+                               for lab, r in losers])
+            w_ids = _cf_ids(wr)
+            add = [x for lab, r in losers if lab in cover for x in _cf_ids(r) if x not in w_ids]
+            if add:
+                st.x("UPDATE edits SET issue_ids=? WHERE id=?", (",".join(str(x) for x in w_ids + add), wr["id"]))
+            _cf_open(ctx, w_ids, "")
+            _cf_open(ctx, add, "겹친 수정 %d: 후보 %s 가 이 요청도 이룸(%s)" % (gi, wl, decision))
+            for lab, r in losers:
+                rest = [x for x in _cf_ids(r) if x not in w_ids and x not in add]
+                if rest:
+                    st.x("UPDATE issues SET status='manual', note=? WHERE id IN (%s)" % ",".join(str(x) for x in rest),
+                         (("겹친 수정 %d: 후보 %s 를 남겨 이 요청(후보 %s)은 반영하지 않음(%s). 후보는 out/conflicts.md"
+                           % (gi, wl, lab, decision + (": " + why if why else "")))[:600],))
+            result = "%s: 후보 %s%s" % (decision, wl, (" (함께 이룸: %s)" % ",".join(cover)) if cover else "")
+        stat[decision] = stat.get(decision, 0) + 1
+        rows_md.append((gi, rel, "%d~%d" % (la, lb), ", ".join("%s(#%d)" % (lab, r["id"]) for lab, r, _f in cands), result + (" - " + why if why else "")))
+        detail += ["", "## %d. %s %d~%d줄" % (gi, rel, la, lb), "", "- 결정: %s%s" % (result, (" - " + why) if why else "")]
+        for lab, r, full in cands:
+            tid = str(r["ref"] or "")
+            detail += ["- 후보 %s: 수정 #%d(%s, 처음 상태 %s), 요청 %s, 이슈 %s" % (lab, r["id"], tid, r["status"], _cf_reqs(ctx, r), r["issue_ids"] or "-"),
+                       "", "```diff"] + [x.rstrip("\n") for x in difflib.unified_diff(base.splitlines(True), full.splitlines(True), n=1)][2:60] + ["```", ""]
+        LOG6.info("%s %d~%d줄: 겹친 수정 %d(후보 %s): %s" % (rel, la, lb, gi, ",".join(labs), result + (" - " + why if why else "")))
+    st.x("UPDATE edits SET status='rejected', note='겹친 수정 후보였으나 재판정에서 쓰지 않음' WHERE status='candidate'")
+    L = ["# 겹친 수정 후보", "", "같은 줄을 서로 다르게 고친 수정을 후보 A/B/C 로 묶고 정한 결과다(0.15.5). 후보 글자는 묶음 안에서만 쓰인다.",
+         "정하는 차례: 같은 글이면 하나로 → 서로 다른 줄만 고쳤으면 줄 단위로 합침 → sLLM 에 고르게(또는 합치게) 함 → 못 하면 앞 후보(먼저 받은 수정)를 남김.",
+         "고른 수정도 뒤의 검증(정적 검사, 컴파일 검사)을 거친다. 뺀 후보의 요청은 수동 검토 목록에 있다.", ""]
+    L += _table(["번호", "파일", "줄", "후보", "결정"], rows_md) + detail
+    write_text(ctx.p("out", "conflicts.md"), "\n".join(L) + "\n")
+    st.set_meta("conflicts", {"n": len(groups), "stat": stat, "asked": n_ask})
+    LOG6.info("겹친 수정 %d곳: %s (out/conflicts.md)" % (len(groups), ", ".join("%s %d" % kv for kv in stat.items() if kv[1])))
+    return []
+
+
+def _conflict_rejudge_safe(ctx):
+    """재판정이 오류로 멈추면 후보를 모두 빼고(먼저 받은 수정이 남는다) 경고만 남긴다"""
+    try:
+        return _conflict_rejudge(ctx)
+    except Exception as ex:
+        LOG6.warn("겹친 수정을 재판정하지 못함(%s: %s). 후보는 빼고 먼저 받은 수정을 남깁니다" % (type(ex).__name__, ex))
+        ctx.store.x("UPDATE edits SET status='rejected', note='겹친 수정 후보: 재판정 오류로 뺌' WHERE status='candidate'")
+        return []
+
+
+def _conflict_report_lines(ctx):
+    m = ctx.store.get_meta("conflicts", {}) or {}
+    if not m.get("n"):
+        return []
+    return ["", "- 같은 줄을 서로 다르게 고친 수정 %d곳(out/conflicts.md): %s. sLLM 재판정 호출 %d번"
+            % (m["n"], ", ".join("%s %d" % kv for kv in (m.get("stat") or {}).items() if kv[1]) or "-", m.get("asked") or 0)]
+
+
 def s6_llm(ctx):
     """sLLM 단계. 본체(_s6_core)를 영향도와 수정 뒤 검사의 준비와 마무리로 감싼다(0.11.0)."""
     _impact_reset(ctx)
@@ -15207,9 +15885,11 @@ def s6_llm(ctx):
     try:
         if not retry:
             _s6_core(ctx)
+            _conflict_rejudge_safe(ctx)   # (0.15.5) 같은 줄을 고친 수정 후보를 고르거나 합친다
             _s6_finalize(ctx)
         elif _retry_phase_b(ctx):                              # (0.14.0) 재처리: 기준 실행의 결과는 그대로 두고, 고른 주제의 곳만 코멘트를 붙여 다시 묻는다
             _s6_core(ctx, keep=True)
+            _conflict_rejudge_safe(ctx)
             _s6_finalize(ctx)
         try:                                                   # (0.12.2, 13) 수정이 새로 쓴 이름의 include
             n_inc = _auto_includes(ctx)
@@ -16642,32 +17322,58 @@ def _handle_response(ctx, t, ok, content, kind=""):
             return "변경없음", "sLLM 이 수정 불필요로 판단함. 사람이 확인해야 함"
         t["feedback"] = "- 출력 형식이 맞지 않는다. 수정 블록, NO_CHANGE, NEED_CONTEXT, HOLD 중 하나만 쓴다."
         return "재요청", "형식 오류"
-    edits, reasons = [], []
-    for bi, (search, replace) in enumerate(blocks, 1):
-        e, why = check_block(t, search, replace)
-        LOG6.trace("C23", "작업=%d 블록=%d/%d 결과=%s 사유=%s SEARCH앞=%s REPLACE앞=%s" % (
-            t["id"], bi, len(blocks), "받음" if e else ("버림(같은 글)" if not why else "기각"), _tv(why or "", 300),
-            _tv(search[:160], 180), _tv(replace[:160], 180)))
-        if why:
-            _TRACE.add("block", why)
-        if e:
-            edits.append(e)
-        elif why:
-            reasons.append(why)
-    if reasons:
-        t["feedback"] = "\n".join("- " + r for r in reasons)
-        return "재요청", "수정 블록 기각: " + "; ".join(reasons)
+    # (0.15.5) 블록 정리: 같은 블록은 하나로, 겹친 블록은 줄 단위로 합치고, 걸린 블록이 있어도 나머지는 받아 둔다(걸린 것만 다시 묻는다)
+    last = t["attempts"] > int(llm.get("retries", 2) or 0)
+    raw = [(s_.replace("\r\n", "\n"), r_.replace("\r\n", "\n")) for s_, r_ in blocks]
+    edits, reasons, bad_raw = _blocks_to_edits(t, raw)
+    held = t.pop("held_raw", None) or []
+    if held:                                                  # 앞 차례에 받아 둔 블록. 이번 답과 겹치면 이번 답을 쓴다
+        h_e, _hr, _hb = _blocks_to_edits(t, held, quiet=True)
+        for e in h_e:
+            if any(_span_hit(e, x) for x in edits):
+                LOG6.trace("C23", "작업=%d 받아둔블록 뺌(이번 답과 겹침) 위치=%d~%d" % (t["id"], e["start"], e["end"]))
+            else:
+                e["held"] = True
+                edits.append(e)
+    edits, n_dup = _dedupe_edits(edits)
+    edits, conflicts, n_merged = _merge_overlaps(t, edits)
+    if n_dup or n_merged:
+        LOG6.info("%s: 작업 %d 의 수정 블록 정리: 같은 블록 %d개를 하나로, 겹친 블록 %d묶음을 줄 단위로 합침" % (t["path"], t["id"], n_dup, n_merged))
+    t["_blk_reasons"] = list(reasons)
+    if reasons or conflicts:
+        others = bad_raw + [c["after"] for g in conflicts for c in g]
+        dep = _coupled_edits(t, edits, others)                # 걸린 블록과 새 이름을 함께 쓰는 블록은 한 묶음: 따로 받지 않는다
+        good = [e for e in edits if not any(e is x for x in dep)]
+        if not last:
+            t["held_raw"] = [rw for e in good for rw in e.get("raws") or []]
+            t["feedback"] = _block_feedback(t, reasons, conflicts, good)
+            if conflicts:
+                return "재요청", "수정 블록끼리 겹침(받아 둔 블록 %d개, 겹친 묶음 %d개)" % (len(good), len(conflicts))
+            return "재요청", "수정 블록 기각(받아 둔 블록 %d개): %s" % (len(good), "; ".join(reasons)[:300])
+        alts = []
+        if conflicts and not t.get("view_edits"):            # 마지막 차례: 겹친 묶음은 앞 블록을 남기고 나머지는 후보로(S6 끝의 재판정)
+            for g in conflicts:
+                good.append(g[0])
+                alts += g[1:]
+        elif conflicts:
+            reasons = reasons + ["재처리 작업의 블록이 서로 겹침"]
+        if not good:
+            t["feedback"] = _block_feedback(t, reasons, conflicts, [])
+            return "재요청", "수정 블록 기각: " + "; ".join(reasons)[:300]
+        t["_alts"] = [e for e in alts if not _alt_bad(ctx, t, e)]   # 후보도 받는 쪽 검사(명세, 크기, 실패 처리)를 거친다
+        if dep:
+            t["_blk_reasons"].append("걸린 블록과 새 이름을 함께 쓰는 블록 %d개도 받지 않음" % len(dep))
+        LOG6.info("%s: 작업 %d 마지막 차례: 받을 수 있는 블록 %d개만 받습니다(기각 %d개, 함께 뺀 블록 %d개, 겹친 수정 후보 %d개는 S6 끝에서 재판정)"
+                  % (t["path"], t["id"], len(good), len(reasons), len(dep), len(alts)))
+        edits = good
     if not edits:
         return "수동", "수정 블록에 실제 변경이 없음"
     edits.sort(key=lambda e: e["start"])
-    for a, b in zip(edits, edits[1:]):
-        if b["start"] < a["end"]:
-            t["feedback"] = "- 수정 블록끼리 범위가 겹친다."
-            return "재요청", "수정 블록끼리 겹침"
     dropped, kept, ovl = [], [], []
     for e in edits:                               # (0.10.3) 보안 함수의 크기 인자와 바꾼 꼴: 걸린 블록만 뺀다
         try:
-            why = _api_arg_check(t, [e], ctx.env) or (_sizeof_pointer_check(ctx, t, [e]) + _secure_convert_check(ctx, t, [e]))   # (0.15.3) 명세 먼저
+            why = _api_arg_check(t, [e], ctx.env) or (_sizeof_pointer_check(ctx, t, [e]) + _secure_convert_check(ctx, t, [e])) \
+                or _fail_check(t, e)                      # (0.15.3) 명세 먼저, (0.15.5) 요청 작업의 실패 처리
         except Exception as ex:                   # (0.14.3) 검사를 하지 못한 것은 '사유 없음'이 아니라 보류다
             LOG6.warn("%s: 보안 함수 검사를 하지 못함(%s: %s). 이 수정은 받지 않습니다" % (t["path"], type(ex).__name__, ex))
             why = ["보류(검사를 하지 못함): 보안 함수 검사에서 %s" % type(ex).__name__]
@@ -16719,7 +17425,8 @@ def _handle_response(ctx, t, ok, content, kind=""):
             msg = "; ".join(list(OrderedDict.fromkeys(w for _e, w in dropped if _is_hold_reason(w)))[:2])
             return "보류", "보류 %d곳(안전성 미입증): %s" % (len(held), msg)
     if dropped and not kept:
-        if not int(ctx.cfg["limits"].get("soft_retry", 0) or 0) and all(_soft_issue(ctx, i) for _l, i in t["plan"]["members"]):
+        if not int(ctx.cfg["limits"].get("soft_retry", 0) or 0) and all(_soft_issue(ctx, i) for _l, i in t["plan"]["members"]) \
+                and not t.get("is_ask"):                      # (0.15.5) 요청(ASK) 작업은 재요청 한도까지 다시 묻는다(설정으로 해결되는 줄이 아니다)
             msg = "; ".join(list(OrderedDict.fromkeys(w for _e, w in dropped))[:2])
             mem = [i for _l, i in t["plan"]["members"]]
             if all(i["source"] != "request" and (ctx.rule_by_id.get(i["rule_id"]) or {}).get("soft") for i in mem):
@@ -16778,6 +17485,12 @@ def _handle_response(ctx, t, ok, content, kind=""):
     spans = [(bisect.bisect_right(t["ls1"], e["start"]), bisect.bisect_right(t["ls1"], max(e["start"], e["end"] - 1)))
              for e in edits]
     missed = [i["id"] for line, i in t["plan"]["members"] if not any(a <= line <= b for a, b in spans)]
+    alts = t.pop("_alts", None) or []                          # (0.15.5) 겹친 수정 후보: 후보만 덮는 곳은 재판정을 기다린다
+    alt_ids = []
+    for e in alts:
+        a_, b_ = bisect.bisect_right(t["ls1"], e["start"]), bisect.bisect_right(t["ls1"], max(e["start"], e["end"] - 1))
+        alt_ids.append([i["id"] for line, i in t["plan"]["members"] if a_ <= line <= b_])
+    alt_cov = {x for v in alt_ids for x in v}
     if len(missed) == len(t["issue_ids"]):
         t["feedback"] = "- 수정 블록이 [수정 대상 줄]을 바꾸지 않았다. 대상 줄을 SEARCH 에 넣어 고친다."
         return "재요청", "수정 블록이 대상 줄을 건드리지 않음"
@@ -16807,7 +17520,15 @@ def _handle_response(ctx, t, ok, content, kind=""):
                 row = st.q("SELECT * FROM issues WHERE id=?", (iid,))
                 st.x("UPDATE issues SET status='manual', note=? WHERE id=?", (_hold_note(ctx, row[0], [msg]), iid))
         elif left:
-            _mark_unchanged(ctx, left, "sLLM 응답에 이 지점의 수정이 없음. 사람이 확인해야 함")
+            wait = [x for x in left if x in alt_cov]
+            for iid in wait:
+                st.x("UPDATE issues SET status='manual', note=? WHERE id=?", ("겹친 수정 후보로 남김(S6 끝에서 재판정. out/conflicts.md)", iid))
+            left = [x for x in left if x not in alt_cov]
+            br = t.get("_blk_reasons") or []
+            if left and br:                                   # (0.15.5) 블록이 기각되어 고치지 못한 곳
+                _mark_unchanged(ctx, left, ("수정 블록이 기각되어 이 지점은 고치지 못함(재요청 한도): " + "; ".join(br))[:500], failed=True)
+            elif left:
+                _mark_unchanged(ctx, left, "sLLM 응답에 이 지점의 수정이 없음. 사람이 확인해야 함")
     ids = ",".join(str(x) for x in t["issue_ids"] if x not in missed)
     _impact_commit(ctx, t, t.pop("_imp_q", None))           # (0.11.0) 받은 수정의 전파를 예약한다
     for k, e in enumerate(edits):
@@ -16840,7 +17561,15 @@ def _handle_response(ctx, t, ok, content, kind=""):
             _tv(bf[:200], 220), _tv(e["after"][:200], 220)))
         if repl:
             _retry_replace(ctx, cur.lastrowid, [b["id"] for b in repl])
-    return "수용", "수정 블록 %d개%s" % (len(edits), (", 고치지 않은 지점 %d곳은 수동 검토로" % len(missed)) if missed else "")
+    for k, e in enumerate(alts):                               # (0.15.5) 겹친 수정 후보: 병합에 쓰지 않는 상태로 적고 S6 끝에서 재판정한다
+        cur = st.x("INSERT INTO edits(path,base,start,end,before,after,origin,ref,issue_ids,review,status,note) "
+                   "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (t["path"], "post_rule", e["start"], e["end"], e["before"], e["after"], "llm", "task%d" % t["id"],
+                    ",".join(str(x) for x in alt_ids[k]), 1, "candidate", "겹친 수정 후보(같은 작업의 블록 %s): S6 끝에서 재판정" % e.get("bi", "?")))
+        LOG6.trace("C24", "후보수정=%d 작업=%d 파일=%s 위치=%d~%d 이슈=%s 앞=%s 뒤=%s" % (
+            cur.lastrowid, t["id"], t["path"], e["start"], e["end"], ",".join(str(x) for x in alt_ids[k]), _tv(e["before"][:200], 220), _tv(e["after"][:200], 220)))
+    return "수용", "수정 블록 %d개%s%s" % (len(edits), (", 고치지 않은 지점 %d곳은 수동 검토로" % len(missed)) if missed else "",
+                                     (", 겹친 수정 후보 %d개" % len(alts)) if alts else "")
 
 
 # ============================================================================
@@ -17896,9 +18625,78 @@ def _scrt_cause_lines(ctx):
     return L
 
 
+_OTHER_FIX = "다른 수정으로 처리된 것으로 보임(확인): "
+_FAIL_NOTES = ("sLLM 수정 실패", "수정 기각", "겹친 수정", "sLLM 응답에", "수정 블록이 기각", "sLLM 의 수정을 받지 않음")
+
+
+def _issue_final_recheck(ctx):
+    """(0.15.5) 최종 병합 결과로 이슈의 표시를 다시 본다. 규칙 수정만 반영한 본문과 최종 본문을 줄 단위로 비교해 sLLM 수정이 바꾼 줄만 본다
+    (규칙의 기계적 수정이 옆 줄을 바꾼 것은 세지 않는다). 어느 작업의 수정인지는 따지지 않는다.
+    가) 수동 검토인 요청 줄(ASK-) 또는 sLLM 이 실패한 규칙 줄의 근처(앞 1줄 ~ 뒤 2줄)를 sLLM 수정이 바꿨으면 '다른 수정으로 처리된 것으로 보임(확인)'(상태는 그대로)
+    나) 수정됨으로 센 요청 줄(ASK-)인데 그 근처가 바뀌지 않았으면 수동 검토로(블록 범위 안에 있었을 뿐 바뀌지 않은 줄)"""
+    st = ctx.store
+    n_a = n_b = 0
+    for f in st.q("SELECT path FROM files WHERE status IN ('변경됨','부분수정') ORDER BY path"):
+        rel = f["path"]
+        d, text, _bad = build_merged(ctx, rel)
+        _d, text1, _b1 = build_merged(ctx, rel, use_llm=False)
+        if text == text1:
+            continue
+        al, ml, bl = d.text.splitlines(True), text1.splitlines(True), text.splitlines(True)
+        lmap = {}                                              # 스냅샷 줄(0부터) -> 규칙 수정 반영 본문의 줄(0부터)
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, al, ml, autojunk=False).get_opcodes():
+            for i in range(i1, max(i2, i1 + 1)):
+                lmap[i] = j1 + (i - i1) if tag == "equal" else j1
+        ops = [(i1, i2, j1, j2) for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, ml, bl, autojunk=False).get_opcodes() if tag != "equal"]
+
+        def touched(l1, l2):
+            m1, m2 = lmap.get(l1 - 1, l1 - 1) + 1, lmap.get(l2 - 1, l2 - 1) + 1
+            for i1, i2, j1, j2 in ops:
+                if (i1 == i2 and m1 - 1 <= i1 <= m2 + 2) or (i1 != i2 and i1 + 1 <= m2 + 2 and i2 >= m1 - 1):
+                    return " ".join("".join(bl[j1:j2]).split())[:80] or "(줄을 지움)"
+            return None
+        for r in st.q("SELECT id, start, end, line, source, rule_id, status, note, llm FROM issues WHERE path=? AND tier!='T0' AND status IN ('manual','fixed')", (rel,)):
+            l1 = r["line"] or 0
+            if l1 <= 0:
+                continue
+            l2 = max(l1, d.line_of(max(r["start"], (r["end"] or r["start"]) - 1)))
+            note = r["note"] or ""
+            ask = r["source"] == "request" and str(r["rule_id"] or "").startswith("ASK-")
+            if r["status"] == "manual" and not note.startswith(_OTHER_FIX) and (
+                    ask and not note.startswith(("보류(", "찾은 곳(고치지 않음)", "한 요청이 다루는 줄의 상한"))
+                    or r["source"] == "rule" and r["llm"] and note.startswith(_FAIL_NOTES)):
+                hit = touched(l1, l2)
+                if hit:
+                    st.x("UPDATE issues SET note=? WHERE id=?", ((_OTHER_FIX + "최종 결과에서 이 줄 근처를 sLLM 수정이 바꿈(`%s`). 원래 사유: %s" % (hit, note))[:600], r["id"]))
+                    n_a += 1
+            elif r["status"] == "fixed" and ask and touched(l1, l2) is None:
+                st.x("UPDATE issues SET status='manual', note=? WHERE id=?",
+                     ("최종 결과 확인: 수정 블록이 이 줄을 덮었지만 최종 결과에서 이 줄과 바로 뒤 2줄이 바뀌지 않음(요청이 반영됐는지 확인)", r["id"]))
+                n_b += 1
+    if n_a or n_b:
+        LOG9.info("최종 결과 기준으로 다시 봄: 다른 수정으로 처리된 것으로 보이는 수동 검토 %d건(확인만), 블록 범위 안이었지만 바뀌지 않은 요청 줄 %d건(수동 검토로)" % (n_a, n_b))
+    return []
+
+
+def _lossy_report_lines(ctx):
+    """(0.15.5) 보고서 3절: 인코딩을 판별하지 못한 파일(바꿔 읽어 찾기·보고만 한 것, 읽지 않은 것)"""
+    st, L = ctx.store, []
+    lossy = st.q("SELECT path, note FROM files WHERE note LIKE '인코딩 판별 불가: 깨진 바이트%' ORDER BY path")
+    if lossy:
+        L += ["", "인코딩을 판별하지 못해 깨진 바이트를 바꿔 읽은 파일 %d개(탐지·요청 검색·보고만 하고 고치지 않음. 깨진 곳이 있는 줄):" % len(lossy), ""]
+        for r in lossy[:60]:
+            m = re.search(r"\(줄 ([^)]*)\)", r["note"] or "")
+            L.append("- %s: 줄 %s" % (r["path"], m.group(1) if m else "-"))
+    bad = st.one("SELECT COUNT(*) FROM files WHERE kind='source' AND status='제외'") or 0
+    if bad:
+        L += ["", "- 인코딩을 판별하지 못하고 NUL 이 많아 읽지 않은 소스 %d개(탐지와 요청 검색에서 빠짐. 목록은 manifest.csv, 요청이 있으면 ask_unsearched.md)" % bad]
+    return L
+
+
 def s9_report(ctx):
     st, env = ctx.store, ctx.env
     out = ctx.p("out")
+    _safe_lines(ctx, "최종 결과 기준 이슈 판정", _issue_final_recheck, ctx)   # (0.15.5) 보고서와 목록보다 먼저
     _safe_lines(ctx, "요청문 처리 추적 파일", _write_ask_trace, ctx, True)    # 요청문 -> 의도 -> 대상·수정 요청·미수정(최종 건수)
     _safe_lines(ctx, "집계 로그", _log_tallies, ctx)                           # 처리 단계별, 의도별 집계를 실행 로그에 적는다
     shutil.rmtree(os.path.join(out, "diff"), ignore_errors=True)
@@ -17935,8 +18733,10 @@ def s9_report(ctx):
     manual_all = st.q("SELECT * FROM issues WHERE status IN ('manual','open') AND tier!='T0' ORDER BY path, line")
     holds = [r for r in manual_all if (r["note"] or "").startswith(("보류(", "sLLM 수정 실패: 보류("))]
     manual = [r for r in manual_all if r not in holds]
-    L = ["# 수동 검토 목록", "", "자동으로 고치지 못했거나 사람이 확인해야 하는 항목이다. 총 %d건(아래 표 %d건, 보류 %d건)."
-         % (len(manual_all), len(manual), len(holds)), ""]
+    others = [r for r in manual if (r["note"] or "").startswith(_OTHER_FIX)]   # (0.15.5) 최종 결과에서 다른 수정이 고친 것으로 보이는 줄
+    manual = [r for r in manual if r not in others]
+    L = ["# 수동 검토 목록", "", "자동으로 고치지 못했거나 사람이 확인해야 하는 항목이다. 총 %d건(아래 표 %d건, 보류 %d건, 다른 수정으로 처리된 것으로 보이는 곳 %d건)."
+         % (len(manual_all), len(manual), len(holds), len(others)), ""]
     if manual:
         L += _table(["파일", "줄", "규칙/요청", "내용", "탐지된 코드", "사유"],
                     [(r["path"] or "-", r["line"], r["rule_id"], r["title"], (r["detail"] or "")[:100],
@@ -17946,6 +18746,11 @@ def s9_report(ctx):
               "바꾸려면 쓸 내용의 최대 길이와 NUL 이 배열에 들어간다는 근거(입력의 최대 길이, 값의 범위)가 필요하다. 근거가 있으면 사람이 고친다. "
               "'원래 코드가 넘침 의심'은 지금 코드에도 넘침이 있을 수 있는 줄이다. '검사를 하지 못함'은 도구의 검사가 실패한 줄이다(알려 주세요).", ""]
         L += _table(["파일", "줄", "규칙/요청", "탐지된 코드", "사유"], [(r["path"] or "-", r["line"], r["rule_id"], (r["detail"] or "")[:100], r["note"]) for r in holds])
+    if others:
+        L += ["", "## 다른 수정으로 처리된 것으로 보이는 곳(확인만, %d건)" % len(others), "",
+              "이 줄의 작업은 실패했거나 뺐지만, 최종 결과에서 이 줄 근처(앞 1줄 ~ 뒤 2줄)를 다른 수정이 바꿨다. 요청이 이뤄졌는지 확인만 한다. 겹친 수정은 out/conflicts.md 에 있다.", ""]
+        L += _table(["파일", "줄", "규칙/요청", "탐지된 코드", "바뀐 글과 원래 사유"],
+                    [(r["path"], r["line"], r["rule_id"], (r["detail"] or "")[:100], (r["note"] or "")[len(_OTHER_FIX):]) for r in others])
     setl = st.q("SELECT * FROM issues WHERE status='skipped' AND note LIKE '설정으로 해결:%' ORDER BY path, line")
     if setl:                                                   # (0.11.4) 수동 검토에서 뺀 '설정으로 해결' 줄
         L += ["", "## 설정으로 해결되는 줄(수동 검토에서 뺌, %d건)" % len(setl), "",
@@ -18055,10 +18860,12 @@ def s9_report(ctx):
         "- 보장 범위의 문장을 만들지 못했다(오류). 파일별 검증 수준은 3절과 manifest.csv 에 있다."]) + [
           "- 상세는 `preflight.md` 참조.", "", "## 3. 파일 처리 결과", ""]
     R += _table(["상태", "파일 수"], [(r["status"], r["n"]) for r in fstat])
+    R += _safe_lines(ctx, "인코딩 판별 불가 파일", _lossy_report_lines, ctx)
     R += ["", "## 4. 이슈(탐지 결과)", ""] + _table(["규칙/요청", "단계", "탐지", "수정됨", "설정 흡수", "수동 검토"], [
         (r["rule_id"], r["tier"], r["n"], r["fixed"] or 0, r["absorbed"] or 0, r["manual"] or 0) for r in rstat])
     R += ["", "단계별 상태:", ""] + _table(["단계", "상태", "건수"], [(r["tier"], r["status"], r["n"]) for r in istat])
     R += _safe_lines(ctx, "보고서의 처리 단계별 집계", _stage_report_lines, ctx)
+    R += _safe_lines(ctx, "겹친 수정 집계", _conflict_report_lines, ctx)
     ctx.store.x("UPDATE issues SET note='sLLM 이 처음에는 고치지 않았으나 다른 수정(영향 전파 등)으로 고쳐짐' WHERE status='fixed' AND note LIKE '요청 미충족%'")
     try:
         write_unchanged_list(ctx)                              # (0.14.5) 곳마다의 미수정 목록
@@ -18649,6 +19456,7 @@ def _retry_s5(ctx):
         if mine(r["ref"]):
             st.x("DELETE FROM edits WHERE id=?", (r["id"],))
     files = [r["path"] for r in st.q("SELECT path FROM files WHERE kind='source' AND status='대상' ORDER BY path")]
+    files_ask = [r["path"] for r in st.q("SELECT path FROM files WHERE kind='source' AND status IN ('대상','읽기전용') ORDER BY path")]   # (0.15.5) 고칠 수 없는 파일도 찾아 보고한다
     raws = list(req.get("asks_raw") or [])
     req["asks_raw"] = [a for a in raws if a["id"] in aids]
     try:
@@ -18663,7 +19471,7 @@ def _retry_s5(ctx):
                           % (ft.get("ask") or ", ".join(aids), ft.get("id"), ft["type"]))
                 _ask_unresolved(ctx, ft.get("id") or aids[0], "요청을 처리하지 못함", ft.get("text") or "",
                                 "재처리에서는 구조 분석(%s)을 하지 않음. 새로 실행해야 한다" % ft["type"])
-        contracts += _user_asks(ctx, files)                  # 이 요청의 의도만(req 의 asks 가 그것뿐)
+        contracts += _user_asks(ctx, files_ask)              # 이 요청의 의도만(req 의 asks 가 그것뿐)
     finally:
         req["asks_raw"] = raws
     asks = [a for a in base_asks if not mine(a.get("id"))] + list(req.get("asks") or [])
