@@ -182,9 +182,9 @@ check("pow(2, n) -> pow(2.0, n) 은 대상 VS2010 까지만(VS2012 부터는 C++
       on("R-T1-POW-INT", to_vs="2010")[0] and not on("R-T1-POW-INT")[0]
       and apply("R-T1-POW-INT", "double d = pow(2, n);", to_vs="2010") == "double d = pow(2.0, n);")
 check("MFC 시그니처: OnNcHitTest UINT -> LRESULT, OnTimer UINT -> UINT_PTR, OnActivateApp HTASK -> DWORD(1단계, 기본 범위에서 고침)",
-      apply("R-T1-MFC-NCHITTEST", "UINT CW::OnNcHitTest(CPoint p) { return 0; }") == "LRESULT CW::OnNcHitTest(CPoint p) { return 0; }"
-      and apply("R-T1-MFC-ONTIMER", "void CW::OnTimer(UINT nID) {}") == "void CW::OnTimer(UINT_PTR nID) {}"
-      and apply("R-T1-MFC-ACTIVATEAPP", "void OnActivateApp(BOOL b, HTASK t);") == "void OnActivateApp(BOOL b, DWORD t);"
+      apply("R-T1-MFC-NCHITTEST", "class CW : public CWnd {};\nUINT CW::OnNcHitTest(CPoint p) { return 0; }").endswith("LRESULT CW::OnNcHitTest(CPoint p) { return 0; }")
+      and apply("R-T1-MFC-ONTIMER", "class CW : public CWnd {};\nvoid CW::OnTimer(UINT nID) {}").endswith("void CW::OnTimer(UINT_PTR nID) {}")
+      and apply("R-T1-MFC-ACTIVATEAPP", "afx_msg void OnActivateApp(BOOL b, HTASK t);") == "afx_msg void OnActivateApp(BOOL b, DWORD t);"
       and on("R-T1-MFC-ONTIMER", scope="build")[0])
 cx = "struct It : public std::iterator<std::forward_iterator_tag, int> {\n    int* p;\n};\nvoid f() throw(A) { register int i = 0; " \
      "if (std::uncaught_exception()) g(std::not1(p)); typedef std::result_of<F(int)>::type R; }\n"

@@ -43,6 +43,11 @@ SRC = ("#include <functional>\n#include <windows.h>\nstatic x = 0;\nint y = miss
 V.write_bytes(os.path.join(pkg, "Src", "A.cpp"), SRC.replace("\n", "\r\n").encode("cp949"))
 V.write_bytes(os.path.join(pkg, "Src", "Bad.cpp"), b"#include \"nothere.h\"\r\nint z = 0;\r\n")
 V.write_bytes(os.path.join(pkg, "Lib", "old.lib"), b"!<arch>\n")
+VCP = ('<?xml version="1.0"?><VisualStudioProject ProjectType="Visual C++" Version="9.00" Name="P"><Configurations>'
+       '<Configuration Name="Release|Win32" CharacterSet="1"><Tool Name="VCCLCompilerTool" RuntimeLibrary="2"/>'
+       '<Tool Name="VCLinkerTool" AdditionalDependencies="..\\Lib\\old.lib new.lib"/></Configuration></Configurations>'
+       '<Files><File RelativePath="..\\Src\\A.cpp"/><File RelativePath="..\\Src\\Bad.cpp"/></Files></VisualStudioProject>')
+V.write_bytes(os.path.join(pkg, "Proj", "P.vcproj"), VCP.encode("cp949"))
 V.write_bytes(os.path.join(pkg, "Lib", "new.lib"), b"!<arch>\n")
 stat = {"cl": 0, "llm": 0, "prompts": []}
 lock = threading.Lock()
@@ -68,6 +73,8 @@ def fake_cl(tools, src_abs, cwd, flags, timeout, arch="x86"):
 def fake_dumpbin(tools, args, timeout=120):
     """모의 dumpbin: old.lib 는 옛 것, new.lib 는 VS2010 /MT"""
     old = "old.lib" in args[-1]
+    if args[0] == "/headers":
+        return "FILE HEADER VALUES\n             14C machine (x86)\n"
     return (DIR_OLD if old else DIR_NEW) if args[0] == "/directives" else (SYM_OLD if old else SYM_NEW)
 
 
@@ -148,7 +155,8 @@ try:
           and not any(r["rule_id"] == "R-T3-STD17-FUNC-M" for r in rows))
     ps, lc = rd("project_settings.md"), rd("lib_check.md")
     check(".lib 점검: 옛 .lib(툴셋 기록 없음, LIBC, wchar_t unsigned short, __iob_func, SAFESEH 없음)를 프로젝트 설정 점검에 올림",
-          all(k in ps for k in ("Lib/old.lib", "VS2008 이전에 만든 .lib", "단일 스레드 CRT(LIBC)", "wchar_t 를 unsigned short", "__iob_func", "SAFESEH")))
+          all(k in ps for k in ("Lib/old.lib", "툴셋 기록이 없는 C++ .lib", "단일 스레드 CRT(LIBC)", "wchar_t 를 unsigned short", "__iob_func", "SAFESEH")))
+    check(".lib 점검: 쓰는 구성(Release|Win32, /MD)과 견줘 /MT 로 만든 new.lib 의 런타임 불일치를 냄", "런타임 /MT 로 만든 .lib(쓰는 구성은 /MD)" in ps)
     check(".lib 점검: VS2010 으로 만든 .lib 는 VS2015 이상과 링크되지 않는다고 알림. 표(out/lib_check.md)",
           "VS2010 로 만든 .lib" in ps and "_MSC_VER 1600" in lc and "Lib/new.lib" in lc)
     check("대상 MSVC 판을 컴파일러의 판 줄에서 읽음(VS2022 의 14.44)", ctx.env.get("msvc") == 44)

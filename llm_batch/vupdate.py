@@ -140,7 +140,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.16.4"
+VERSION = "0.16.5"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -607,13 +607,22 @@ def parse_msvc(v, to_vs):
     return minor
 
 
+STD_MSVC_MIN = {   # (0.16.5) /std: 옵션이 처음 들어온 업데이트: 표준 -> (VS 연도, MSVC 끝 두 자리, 글)
+    "c++14": (2015, 0, "VS2015 업데이트 3"), "c++latest": (2015, 0, "VS2015 업데이트 3"),
+    "c++17": (2017, 11, "VS2017 15.3(MSVC 14.11)"), "c++20": (2019, 29, "VS2019 16.11(MSVC 14.29)"),
+    "c++23preview": (2022, 43, "VS2022 17.13(MSVC 14.43)"), "c++23": (2026, 52, "MSVC 14.52")}
+
+
 def check_msvc_std(env):
-    """(0.16.3) 대상 MSVC 판을 알 때 언어 표준을 다시 확인한다(c++23 은 14.52, c++23preview 는 VS2022 17.13 부터)"""
-    std = env.get("cpp_standard")
-    for st, key in (("c++23", "cxx23"), ("c++23preview", "cxx23preview")):
-        if std == st and msvc_before(env, key):
-            raise UserInputError("대상 MSVC %s 에는 언어 표준 %s 이(가) 없습니다(%s 부터). --to-cpp 를 낮추거나 컴파일러를 올리세요"
-                                 % (msvc_text(env), st, MSVC_POINTS[key][2]))
+    """(0.16.3) 대상 MSVC 판을 알 때 언어 표준을 다시 확인한다. (0.16.5) 모든 표준: 그 표준이 처음 들어온 VS 연도가 대상과 같으면
+    그 업데이트 앞의 판은 받지 않는다(c++17 은 14.11, c++20 은 14.29, c++23preview 는 14.43, c++23 은 14.52)"""
+    std, m = env.get("cpp_standard"), env.get("msvc")
+    if not std or m is None or std not in STD_MSVC_MIN:
+        return
+    vs, minor, label = STD_MSVC_MIN[std]
+    if env.get("to_vs") == vs and m < minor:
+        raise UserInputError("대상 MSVC %s 에는 언어 표준 %s 이(가) 없습니다(%s 부터). --to-cpp 를 낮추거나 컴파일러를 올리세요"
+                             % (msvc_text(env), std, label))
 
 
 def _std_supported(std, vs, side, opt):
@@ -2392,15 +2401,23 @@ RULES = [
      "title": "time_t 멤버가 있는 구조체를 통째로 파일·통신에 쓰고 읽음(구조체 크기·배치가 바뀜)",
      "guidance": "VS2005 부터 time_t 가 64비트라 구조체가 커진다. 예전 판이 쓴 파일, 다른 프로그램과 주고받는 자료와 맞지 않는다. "
                  "그 멤버를 고정 크기 형식(__int32, __int64)으로 바꾸거나 읽고 쓸 때 변환한다."},
-    {"id": "R-T1-MFC-NCHITTEST", "tier": "T1", "category": "MFC", "level": 1, "ext": "cpp", "when": {"since": 2005, "standing": True},
+    {"id": "R-T1-MFC-NCHITTEST", "tier": "T1", "category": "MFC", "level": 1, "ext": "cpp", "detector": "mfc_sig", "when": {"since": 2005, "standing": True},
      "title": "OnNcHitTest 의 반환형 UINT -> LRESULT(VS2005 의 MFC 시그니처 변경, C2440)",
      "pattern": r"\b(UINT)\s+(?:[A-Za-z_]\w*\s*::\s*)?OnNcHitTest\s*\(", "group": 1, "action": {"type": "replace", "text": "LRESULT"}},
-    {"id": "R-T1-MFC-ONTIMER", "tier": "T1", "category": "MFC", "level": 1, "ext": "cpp", "when": {"since": 2005, "standing": True},
+    {"id": "R-T1-MFC-ONTIMER", "tier": "T1", "category": "MFC", "level": 1, "ext": "cpp", "detector": "mfc_sig", "when": {"since": 2005, "standing": True},
      "title": "OnTimer 의 인자 UINT -> UINT_PTR(VS2005 의 MFC 시그니처 변경. x64 에서 C2440)",
      "pattern": r"\bOnTimer\s*\(\s*(UINT)\b(?!_PTR)(?=\s+[A-Za-z_]|\s*\))", "group": 1, "action": {"type": "replace", "text": "UINT_PTR"}},
-    {"id": "R-T1-MFC-ACTIVATEAPP", "tier": "T1", "category": "MFC", "level": 1, "ext": "cpp", "when": {"since": 2005, "standing": True},
+    {"id": "R-T1-MFC-ACTIVATEAPP", "tier": "T1", "category": "MFC", "level": 1, "ext": "cpp", "detector": "mfc_sig", "when": {"since": 2005, "standing": True},
      "title": "OnActivateApp 의 둘째 인자 HTASK -> DWORD(VS2005 의 MFC 시그니처 변경, C2440)",
      "pattern": r"\bOnActivateApp\s*\(\s*BOOL\s+\w*\s*,\s*(HTASK)\b", "group": 1, "action": {"type": "replace", "text": "DWORD"}},
+    {"id": "R-T3-MFC-SIG-CHECK", "tier": "T3", "category": "MFC", "llm": False, "level": 1, "ext": "cpp", "detector": "mfc_sig", "mode": "hold",
+     "when": {"since": 2005, "standing": True}, "risk": "높음",   # (0.16.5) 근거가 없어 자동으로 고치지 않은 곳
+     "pats": [(r"\b(UINT)\s+(?:[A-Za-z_]\w*\s*::\s*)?OnNcHitTest\s*\(", 1, None),
+              (r"\bOnTimer\s*\(\s*(UINT)\b(?!_PTR)(?=\s+[A-Za-z_]|\s*\))", 1, None),
+              (r"\bOnActivateApp\s*\(\s*BOOL\s+\w*\s*,\s*(HTASK)\b", 1, None)],
+     "title": "MFC 처리 함수와 이름·인자가 같지만 MFC 클래스인지 확인하지 못해 고치지 않음(OnNcHitTest, OnTimer, OnActivateApp)",
+     "guidance": "MFC 창 클래스(CWnd 계열)의 처리 함수면 OnNcHitTest 는 LRESULT, OnTimer 는 UINT_PTR, OnActivateApp 의 둘째 인자는 DWORD 로 "
+                 "선언과 정의를 함께 바꾼다. MFC 와 무관한 함수면 그대로 둔다."},
     {"id": "R-T3-MFC-ON-MESSAGE", "tier": "T3", "category": "MFC", "llm": False, "level": 1, "ext": "cpp", "detector": "mfc_on_message",
      "when": {"since": 2005, "standing": True}, "risk": "높음",
      "title": "ON_MESSAGE 계열에 이은 처리 함수가 LRESULT f(WPARAM, LPARAM) 꼴이 아님(C2440)",
@@ -2810,7 +2827,9 @@ def rule_state(rule, env):
     #          below_std: 대상 언어 표준이 이 값보다 낮을 때만(예: C++14 모드에서만 나는 경고)
     rem = w.get("removed")
     if rem is not None and int(rem) == 2026 and msvc_before(env, "removed2026"):
-        return False, "대상 MSVC %s 에는 아직 있음(MSVC 14.51 에서 제거)" % msvc_text(env)   # (0.16.3)
+        if "since" not in w and "min_std" not in w:           # (0.16.3) 제거만이 켜지는 길인 규칙
+            return False, "대상 MSVC %s 에는 아직 있음(MSVC 14.51 에서 제거)" % msvc_text(env)
+        rem = None                                             # (0.16.5) 제거 경로만 뺀다. C++17 전환 같은 다른 길은 그대로 본다
     rem_hit = rem is not None and env["from_vs"] < int(rem) <= env["to_vs"]
     if "min_cl" in w and msvc_before(env, w["min_cl"]):        # (0.16.3) 그 업데이트부터 생긴 것(대상 MSVC 판을 알 때만 본다)
         return False, "대상 MSVC %s 에는 아직 없는 문제(%s 부터)" % (msvc_text(env), MSVC_POINTS[w["min_cl"]][2])
@@ -2830,7 +2849,8 @@ def rule_state(rule, env):
             return False, "원본 VS %d 에서 이미 겪은 문제(VS %d 부터)" % (env["from_vs"], y)
     if "min_std" in w and not rem_hit and std_rank(env["cpp_standard"]) < std_rank(w["min_std"]):
         return False, "언어 표준 %s 이상에서만 해당(지금 %s)" % (w["min_std"], env["cpp_standard"] or "선택 없음")
-    if "min_std" in w and not rem_hit and env.get("from_std") and std_rank(env["from_std"]) >= std_rank(w["min_std"]):     # (0.15.0) --from-cpp
+    new_by_vs = "since" in w and env["from_vs"] < int(w["since"]) <= env["to_vs"]   # (0.16.5) 대상 VS(업데이트)에서 새로 생긴 문제
+    if "min_std" in w and not rem_hit and not new_by_vs and env.get("from_std") and std_rank(env["from_std"]) >= std_rank(w["min_std"]):     # (0.15.0) --from-cpp
         return False, "원본도 이미 언어 표준 %s 이상으로 빌드하던 코드(원본 %s)" % (w["min_std"], env["from_std"])
     if "below_std" in w and std_rank(env["cpp_standard"]) >= std_rank(w["below_std"]):
         return False, "언어 표준 %s 미만에서만 해당(지금 %s)" % (w["below_std"], env["cpp_standard"])
@@ -3032,10 +3052,14 @@ RULE_TESTS = {
                           {"code": "time_t t = time(NULL);", "hits": 0}],
     "R-T3-TIME-T-STRUCT-IO": [{"code": "struct Rec { int id; time_t at; };\nvoid f(FILE* fp, Rec* r) { fwrite(r, sizeof(Rec), 1, fp); }", "hits": 1},
                               {"code": "struct Rec { int id; };\nvoid f(FILE* fp, Rec* r) { fwrite(r, sizeof(Rec), 1, fp); }", "hits": 0}],
-    "R-T1-MFC-NCHITTEST": [{"code": "afx_msg UINT OnNcHitTest(CPoint pt);\nUINT CMyWnd::OnNcHitTest(CPoint pt) { return HTCLIENT; }", "hits": 2,
-                            "after": "afx_msg LRESULT OnNcHitTest(CPoint pt);\nLRESULT CMyWnd::OnNcHitTest(CPoint pt) { return HTCLIENT; }"}],
-    "R-T1-MFC-ONTIMER": [{"code": "afx_msg void OnTimer(UINT nIDEvent);\nvoid CW::OnTimer(UINT nIDEvent) { }\nOnTimer(1);", "hits": 2,
-                          "after": "afx_msg void OnTimer(UINT_PTR nIDEvent);\nvoid CW::OnTimer(UINT_PTR nIDEvent) { }\nOnTimer(1);"}],
+    "R-T1-MFC-NCHITTEST": [{"code": "class CMyWnd : public CWnd { afx_msg UINT OnNcHitTest(CPoint pt); };\nUINT CMyWnd::OnNcHitTest(CPoint pt) { return HTCLIENT; }", "hits": 2,
+                            "after": "class CMyWnd : public CWnd { afx_msg LRESULT OnNcHitTest(CPoint pt); };\nLRESULT CMyWnd::OnNcHitTest(CPoint pt) { return HTCLIENT; }"},
+                           {"code": "class Plain { UINT OnNcHitTest(int p); };\nUINT Plain::OnNcHitTest(int p) { return 0; }", "hits": 0}],   # (0.16.5) MFC 근거 없음
+    "R-T1-MFC-ONTIMER": [{"code": "class CW : public CDialogEx { afx_msg void OnTimer(UINT nIDEvent); };\nvoid CW::OnTimer(UINT nIDEvent) { }\nOnTimer(1);", "hits": 2,
+                          "after": "class CW : public CDialogEx { afx_msg void OnTimer(UINT_PTR nIDEvent); };\nvoid CW::OnTimer(UINT_PTR nIDEvent) { }\nOnTimer(1);"},
+                         {"code": "class Plain { void OnTimer(UINT id); };\nvoid Plain::OnTimer(UINT id) {}", "hits": 0}],
+    "R-T3-MFC-SIG-CHECK": [{"code": "#include \"stdafx.h\"\nclass Plain { void OnTimer(UINT id); };\nvoid Plain::OnTimer(UINT id) {}", "hits": 2},
+                           {"code": "class Plain { void OnTimer(UINT id); };\nvoid Plain::OnTimer(UINT id) {}", "hits": 0}],
     "R-T1-MFC-ACTIVATEAPP": [{"code": "afx_msg void OnActivateApp(BOOL bActive, HTASK hTask);", "hits": 1,
                               "after": "afx_msg void OnActivateApp(BOOL bActive, DWORD hTask);"}],
     "R-T3-MFC-ON-MESSAGE": [{"code": "class C { afx_msg void OnMy(); afx_msg LRESULT OnOk(WPARAM w, LPARAM l); };\n"
@@ -3058,7 +3082,11 @@ RULE_TESTS = {
     "R-T2-ITERATOR-BASE": [{"code": "struct It : public std::iterator<std::forward_iterator_tag, int> {\n    int* p;\n};", "hits": 1,
                             "after": "struct It {\n    typedef std::forward_iterator_tag iterator_category;\n    typedef int value_type;\n"
                                      "    typedef std::ptrdiff_t difference_type;\n    typedef int* pointer;\n    typedef int& reference;\n    int* p;\n};"},
-                           {"code": "class It : public std::iterator<std::input_iterator_tag, char>, public Base { };", "hits": 0}],
+                           {"code": "class It : public std::iterator<std::input_iterator_tag, char>, public Base { };", "hits": 0},
+                           {"code": "struct I : std::iterator<std::forward_iterator_tag, int> { using value_type = long; };", "hits": 1,   # (0.16.5) 이미 선언한 이름은 넣지 않음
+                            "after": "struct I {\n    typedef std::forward_iterator_tag iterator_category;\n    typedef std::ptrdiff_t difference_type;\n"
+                                     "    typedef int* pointer;\n    typedef int& reference; using value_type = long; };"},
+                           {"code": "struct J : std::iterator<std::forward_iterator_tag, int> { typedef std::iterator<std::forward_iterator_tag, int> base; };", "hits": 0}],
     "R-T3-TRIGRAPH": [
         {"code": "const char* s = \"What??!\";\nint a; // note ??/\nint b;", "hits": 2},
         {"code": "const char* s = \"What?!\"; // ok?? fine ??/ mid\nint c = x ? 1 : 2;", "hits": 0}],
@@ -3495,10 +3523,13 @@ def _pp_eval(toks, msc):
     return v
 
 
-def _msc_outcomes(toks, vs):
-    """그 VS 의 _MSC_VER 구간(VERSION_MAP 의 msc_ver ~ msc_max)에서 식이 가질 수 있는 결과의 집합(1 참, 0 거짓, None 다른 매크로에 달림)"""
+def _msc_outcomes(toks, vs, msvc=None):
+    """그 VS 의 _MSC_VER 구간(VERSION_MAP 의 msc_ver ~ msc_max)에서 식이 가질 수 있는 결과의 집합(1 참, 0 거짓, None 다른 매크로에 달림)
+    (0.16.5) msvc: 대상 MSVC 판(끝 두 자리)을 알면 그 한 점(1900 + msvc)만 본다"""
     m = VERSION_MAP[vs]
     lo, hi = m["msc_ver"], m.get("msc_max", m["msc_ver"])
+    if msvc is not None and lo <= 1900 + int(msvc) <= hi:
+        lo = hi = 1900 + int(msvc)
     pts = {lo, hi}
     for kind, val in toks:
         if kind == "n":
@@ -3543,7 +3574,7 @@ def _det_msc_ver_branch(rule, doc, env=None):
         head = "#%s %s" % (m.group(1), expr[:100])
         try:
             toks = _pp_tokens(expr)
-            a, b = _msc_outcomes(toks, f), _msc_outcomes(toks, t)
+            a, b = _msc_outcomes(toks, f), _msc_outcomes(toks, t, (env or {}).get("msvc"))   # (0.16.5) 대상 MSVC 판
         except (ValueError, IndexError, KeyError) as e:
             hits.append({"start": m.start(), "end": m.end(), "detail": "%s: 식을 계산하지 못함(%s). 원본과 대상에서 결과를 확인한다" % (head, e)})
             continue
@@ -3551,7 +3582,8 @@ def _det_msc_ver_branch(rule, doc, env=None):
             continue
         hits.append({"start": m.start(), "end": m.end(),
                      "detail": "%s: 원본 VS%d(_MSC_VER %s) %s -> 대상 VS%d(_MSC_VER %s) %s"
-                               % (head, f, _msc_range(f), _msc_txt(a), t, _msc_range(t), _msc_txt(b))})
+                               % (head, f, _msc_range(f), _msc_txt(a), t,
+                                  ("%d" % (1900 + int(env["msvc"]))) if (env or {}).get("msvc") is not None else _msc_range(t), _msc_txt(b))})
     return hits
 
 
@@ -4615,8 +4647,8 @@ def _det_crt_rest(rule, doc, env=None):
 def _det_scrt_w(rule, doc, env=None):
     """(0.16.1) R-T3-CRT-SECURE-W: 보안 CRT 경고가 남는 호출(수동 검토 목록). 2단계 규칙(R-T2-CRT-SECURE-LOCAL)이 켜져 있으면 그것이 바꾸는 호출은 뺀다"""
     hits = [{k: v for k, v in h.items() if k != "hold"} for h in _det_crt_rest(rule, doc, env)]   # 수동 검토 항목이라 보류 사유는 쓰지 않는다
-    local = next((r for r in RULES if r["id"] == "R-T2-CRT-SECURE-LOCAL"), None)   # 2단계 규칙
-    if not hits or local is None or not env or not rule_state(local, env)[0]:
+    local = _rule_if_active("R-T2-CRT-SECURE-LOCAL", env)    # 2단계 규칙(이번 실행에서 켜졌을 때. 0.16.5)
+    if not hits or local is None or not env:
         return hits                                            # 2단계가 꺼져 있으면 전부 남는다
     keep, _DET["stat"] = _DET.get("stat"), None                # 2단계 판정의 집계를 두 번 세지 않게 잠시 끈다
     try:
@@ -5020,14 +5052,20 @@ def _det_iterator_base(rule, doc, env=None):
         args = [a.strip() for a in _split_str(doc.text[o + 1:i])]
         if not 2 <= len(args) <= 5:
             continue
+        bc = _brace_close(doc.code, j)
+        body = doc.code[j + 1:bc] if bc > j else ""
+        if re.search(r"\biterator\s*<", body):
+            continue                                   # (0.16.5) 본문이 std::iterator 를 형식으로 쓴다(기반 형식 별칭 등): 바꾸지 않는다
+        have = {x for x in ("iterator_category", "value_type", "difference_type", "pointer", "reference")
+                if re.search(r"\btypedef\b[^;]*\b%s\s*;|\busing\s+%s\s*=" % (x, x), body)}
         cat, t = args[0], args[1]
         dist = args[2] if len(args) > 2 else "std::ptrdiff_t"
         ptr = args[3] if len(args) > 3 else "%s*" % t
         ref = args[4] if len(args) > 4 else "%s&" % t
         ind = "    "
         lines = ["public:"] if m.group(1) == "class" else []
-        lines += ["%stypedef %s iterator_category;" % (ind, cat), "%stypedef %s value_type;" % (ind, t),
-                  "%stypedef %s difference_type;" % (ind, dist), "%stypedef %s pointer;" % (ind, ptr), "%stypedef %s reference;" % (ind, ref)]
+        lines += ["%stypedef %s %s;" % (ind, v, n) for n, v in (("iterator_category", cat), ("value_type", t), ("difference_type", dist),
+                                                                ("pointer", ptr), ("reference", ref)) if n not in have]   # (0.16.5) 이미 선언한 이름은 그대로
         if m.group(1) == "class":
             lines.append("private:")
         nl = "\r\n" if "\r\n" in doc.text else "\n"
@@ -5046,6 +5084,16 @@ def _hits_overlap(h, spans):
     return any(h["start"] < b and a < h["end"] for a, b in spans)
 
 
+def _rule_if_active(rid, env):
+    """(0.16.5) 이번 실행에서 켜진 규칙이면 그 규칙(헤더 전처리가 고친 사본 포함), 아니면 None.
+    실행 중에는 실행의 규칙 목록(--disable-rule, 예외 파일 반영)을, 실행 밖(규칙 시험, rules 명령)에서는 환경 조건을 본다"""
+    ctx = _DET.get("ctx")
+    if ctx is not None and getattr(ctx, "rules", None) is not None:
+        return next((r for r in ctx.rules if r["id"] == rid), None)
+    r = next((x for x in RULES if x["id"] == rid), None)
+    return r if r is not None and env and rule_state(r, env)[0] else None
+
+
 def _minus_fixed(rule, doc, env, hits):
     """(0.16.2) 규칙의 'minus' 에 적은 고치는 규칙이 켜져 있으면, 그 규칙이 바꾸는 곳과 겹치는 탐지를 뺀다(수동 검토 목록에 고친 곳이 남지 않게)"""
     if not hits or not rule.get("minus") or not env:
@@ -5055,8 +5103,8 @@ def _minus_fixed(rule, doc, env, hits):
     _DET["stat"] = None
     try:
         for rid in rule["minus"]:
-            fr = next((r for r in RULES if r["id"] == rid), None)
-            if fr is None or not rule_state(fr, env)[0]:
+            fr = _rule_if_active(rid, env)
+            if fr is None:
                 continue
             spans += [(h["start"], h["end"]) for h in rule_hits(fr, doc, env) if "after" in h]
     finally:
@@ -5064,7 +5112,92 @@ def _minus_fixed(rule, doc, env, hits):
     return [h for h in hits if not _hits_overlap(h, spans)]
 
 
-_DETECTORS = {"pow_int": _det_pow_int, "abs_double": _det_abs_double, "time_t_struct_io": _det_time_t_struct_io,   # (0.16.2)
+# ---- (0.16.5) MFC 근거: MFC 기반 클래스를 (거쳐) 상속한 패키지의 클래스 ----
+_MFC_BASE_RE = re.compile(r"^(?:CWnd|CDialog\w*|CFrameWnd\w*|CMDI\w+|CView|C\w*View|CWinApp\w*|CWinThread|CPropertyPage\w*|CPropertySheet\w*|"
+                          r"CControlBar|CToolBar\w*|CStatusBar|CDialogBar|CButton|CEdit|CListBox|CComboBox\w*|CListCtrl|CTreeCtrl|CStatic|"
+                          r"CDockablePane|CMFC\w+|CCmdTarget|COleControl|CTabCtrl|CSliderCtrl|CProgressCtrl|CRichEditCtrl|CSplitterWnd\w*|"
+                          r"CPane|CBasePane|CMiniFrameWnd|CScrollBar|CSpinButtonCtrl|CHeaderCtrl|CDateTimeCtrl|CMonthCalCtrl|CIPAddressCtrl|"
+                          r"CToolTipCtrl|CReBar\w*|COleIPFrameWnd\w*|CHtmlView|CCtrlView|CAsyncSocket|CSocket|CDocument|COleDocument)$")
+
+
+def _class_spans(code):
+    """(0.16.5) 클래스 정의: [(이름, 기반 클래스 이름들, 본문 시작 '{', 본문 끝 '}')]"""
+    out = []
+    for m in re.finditer(r"\b(?:struct|class)\s+(?:__declspec\([^()]*\)\s*)?(?:AFX_\w+\s+|[A-Z_]+_API\s+)?([A-Za-z_]\w*)\s*(?::([^{;()]*))?\{", code):
+        o = m.end() - 1
+        c = _brace_close(code, o)
+        if c > o:
+            bases = [b.split("<")[0].strip().split("::")[-1] for b in re.sub(r"\b(?:public|protected|private|virtual)\b", " ", m.group(2) or "").split(",")]
+            out.append((m.group(1), [b for b in bases if b], o, c))
+    return out
+
+
+def _mfc_classes(doc):
+    """(0.16.5) 패키지에서 MFC 기반 클래스(CWnd 등)를 직접 또는 거쳐 상속했거나 메시지 맵(afx_msg, DECLARE_MESSAGE_MAP)을 가진 클래스 이름"""
+    def collect(docs):
+        edges, marked = {}, set()
+        for d in docs:
+            for n, bases, o, c in _class_spans(d.code):
+                edges.setdefault(n, set()).update(bases)
+                if re.search(r"\bafx_msg\b|\bDECLARE_MESSAGE_MAP\s*\(", d.code[o:c]):
+                    marked.add(n)                      # 메시지 맵을 가진 클래스(afx_msg, DECLARE_MESSAGE_MAP)
+        mfc = {n for n, bs in edges.items() if any(_MFC_BASE_RE.match(b) for b in bs)} | marked
+        grow = True
+        while grow:
+            grow = False
+            for n, bs in edges.items():
+                if n not in mfc and bs & mfc:
+                    mfc.add(n)
+                    grow = True
+        return mfc
+    return _pkg_cached(doc, "mfc_classes", collect)
+
+
+def _det_mfc_sig(rule, doc, env=None):
+    """(0.16.5) MFC 처리 함수의 시그니처 변경(OnNcHitTest, OnTimer, OnActivateApp). 규칙의 pattern·group·action 으로 찾되,
+    MFC 근거가 있는 곳만 고친다: 선언 줄에 afx_msg 가 있거나 MFC 클래스 본문 안, 또는 정의의 'Class::' 가 MFC 클래스.
+    mode == 'hold' 면 거꾸로 근거가 없는 곳 가운데 MFC 를 쓰는 파일(afx 헤더를 include)의 것만 수동 검토로 낸다"""
+    hold = rule.get("mode") == "hold"
+    pats = rule.get("pats") or [(rule["pattern"], rule.get("group", 0), rule.get("action"))]
+    mfc = _mfc_classes(doc)
+    spans = _class_spans(doc.code)
+    uses_afx = any(re.match(r"(?:afx|stdafx)", h) for h in _incl_seen(doc)) or "afx_msg" in doc.code
+    hits = []
+    for pat, grp, act in pats:
+        for m in _rx(pat).finditer(doc.code):
+            la, lb = doc.line_span(doc.line_of(m.start()))
+            line = doc.code[la:lb]
+            q = re.search(r"([A-Za-z_]\w*)\s*::\s*On\w+\s*\(", doc.code[la:m.end() + 40])
+            own = [n for n, _b, o, c in spans if o < m.start() < c]
+            if q:
+                ok = q.group(1) in mfc                 # 정의: Class:: 의 클래스
+            elif own:
+                ok = own[-1] in mfc                    # 클래스 본문 안의 선언: 그 클래스(선언과 정의가 같은 판정을 받는다)
+            else:
+                ok = "afx_msg" in line
+            if ok == hold:
+                continue
+            if hold and not uses_afx:
+                continue                               # MFC 를 쓰지 않는 파일의 같은 이름은 MFC 와 무관하다
+            s, e = m.span(grp)
+            h = {"start": s, "end": e, "detail": doc.text[la:lb].strip()[:120]}
+            if act and not hold:
+                h["after"] = _apply_action(act, doc.text[s:e])
+            hits.append(h)
+    return sorted(hits, key=lambda h: h["start"])
+
+
+def _lib_vs(msc):
+    """(0.16.5) _MSC_VER 네 자리 -> VS 제품 연도"""
+    v = int(msc)
+    for lo, hi, vs in ((1400, 1400, 2005), (1500, 1500, 2008), (1600, 1600, 2010), (1700, 1700, 2012), (1800, 1800, 2013),
+                       (1900, 1900, 2015), (1910, 1916, 2017), (1920, 1929, 2019), (1930, 1949, 2022), (1950, 1999, 2026)):
+        if lo <= v <= hi:
+            return vs
+    return None
+
+
+_DETECTORS = {"mfc_sig": _det_mfc_sig, "pow_int": _det_pow_int, "abs_double": _det_abs_double, "time_t_struct_io": _det_time_t_struct_io,   # (0.16.2)
               "mfc_on_message": _det_mfc_on_message, "opeq_nonconst": _det_opeq_nonconst, "cxx20_aggregate": _det_cxx20_aggregate,
               "ptr_trunc_var": _det_ptr_trunc_var, "printf_size": _det_printf_size, "dyn_except_remove": _det_dyn_except_remove,
               "result_of": _det_result_of, "iterator_base": _det_iterator_base,
@@ -5160,8 +5293,8 @@ KNOWN_CHANGES = [
     ("2012", "링크", "x86 에서 /SAFESEH 기본", "프로젝트 점검", "LNK2026", "(0.16.4) Windows 에서 dumpbin 으로 패키지의 .lib 를 읽어 project_settings.md 4절과 out/lib_check.md 에 적는다(@feat.00 의 SAFESEH 표시)"),
     ("2012", "언어", "초기화되지 않은 포인터 검사 강화", "오류표", "C4703", "(0.16.4) 컴파일러가 있고 --compat-llm 3 이면 원본 컴파일 오류를 sLLM 이 고친다(R-T3-BUILD-ERR). 경고라 --scope warn 이상"),
     ("2012", "프로젝트", "x86 의 부동소수 명령 집합 기본값이 /arch:SSE2", "프로젝트 점검", "", "명령 집합을 정하지 않은 x86 구성. 계산 결과가 끝자리에서 다를 수 있다"),
-    ("2012", "MFC", "MFC 클래스의 함수 시그니처 변경 다수", "규칙", "R-T1-MFC-NCHITTEST, R-T1-MFC-ONTIMER, R-T1-MFC-ACTIVATEAPP",
-     "(0.16.2) 잘 알려진 셋(OnNcHitTest, OnTimer, OnActivateApp)은 고친다. 그 밖의 재정의(C2511, C2555, C2664)는 컴파일해야 알 수 있다"),
+    ("2012", "MFC", "MFC 클래스의 함수 시그니처 변경 다수", "규칙", "R-T1-MFC-NCHITTEST, R-T1-MFC-ONTIMER, R-T1-MFC-ACTIVATEAPP, R-T3-MFC-SIG-CHECK",
+     "(0.16.2) 잘 알려진 셋(OnNcHitTest, OnTimer, OnActivateApp)은 MFC 클래스(CWnd 계열 상속, 메시지 맵)일 때만 고친다(0.16.5). 근거가 없으면 수동 검토. 그 밖의 재정의(C2511, C2555, C2664)는 컴파일해야 알 수 있다"),
     ("2013", "SDK", "Winsock 구 함수 사용 중단(C4996). SDK 의 35개와 A 판으로 바뀌는 일반 이름(0.16.1)", "설정",
      "R-T0-WINSOCK-DEPR, R-T3-WINSOCK-REST, R-T3-WINSOCK-DEPR-W, R-T3-WINSOCK-INET-W",
      "설정으로 경고를 끈다. --compat-llm 3 이면 <ws2tcpip.h> 를 include 한 파일의 inet_addr, inet_ntoa 를 sLLM 의 판단에 맡긴다"),
@@ -6139,21 +6272,21 @@ def pick_config(proj):
 
 
 # (0.16.3) 없어졌거나 사용 중단된 컴파일러·링커 옵션: (정규식, 이름, 언제, 고칠 것)
-_OLD_CL_OPTS = (
-    (r"/YX\w*", "/YX(자동 미리 컴파일된 헤더)", "VS2008 에서 없어짐(D9002)", "/Yc, /Yu 로 미리 컴파일된 헤더를 정하거나 뺀다"),
-    (r"/Op\b", "/Op(부동소수 일관성)", "VS2005 에서 없어짐", "/fp:precise 로 바꾼다"),
-    (r"/G[567B]\b", "/G5, /G6, /G7, /GB(CPU 최적화)", "VS2005 에서 없어짐", "뺀다(새 컴파일러는 알맞게 최적화한다)"),
-    (r"/GZ\b", "/GZ(스택 검사)", "사용 중단(D9035)", "/RTC1 로 바꾼다"),
-    (r"/Ge\b", "/Ge(스택 검사)", "사용 중단(D9035)", "/Gs 로 바꾸거나 뺀다"),
-    (r"/Og\b", "/Og(전역 최적화)", "사용 중단(D9035)", "/O2 로 바꾼다"),
-    (r"/QIfist\b", "/QIfist", "사용 중단(D9035)", "뺀다. 실수를 정수로 바꾸는 곳의 반올림을 확인한다"),
-    (r"/clr:oldSyntax\b", "/clr:oldSyntax(Managed C++)", "VS2010 에서 없어짐", "C++/CLI(/clr)로 코드를 옮겨야 한다"),
-    (r"/Gm\b(?!-)", "/Gm(최소 다시 빌드)", "VS2019 부터 사용 중단(D9035)", "뺀다"),
-    (r"/Wp64\b", "/Wp64(64비트 이식성 검사)", "VS2008 부터 사용 중단(D9035)", "뺀다. x64 로 빌드해 경고를 본다"),
+_OLD_CL_OPTS = (   # (0.16.5) (정규식, 이름, 언제, 고칠 것, 그 판): 대상 VS 가 그 판 이상일 때만 낸다
+    (r"/YX\w*", "/YX(자동 미리 컴파일된 헤더)", "VS2008 에서 없어짐(D9002)", "/Yc, /Yu 로 미리 컴파일된 헤더를 정하거나 뺀다", 2008),
+    (r"/Op\b", "/Op(부동소수 일관성)", "VS2005 에서 없어짐", "/fp:precise 로 바꾼다", 2005),
+    (r"/G[567B]\b", "/G5, /G6, /G7, /GB(CPU 최적화)", "VS2005 에서 없어짐", "뺀다(새 컴파일러는 알맞게 최적화한다)", 2005),
+    (r"/GZ\b", "/GZ(스택 검사)", "VS2005 부터 사용 중단(D9035)", "/RTC1 로 바꾼다", 2005),
+    (r"/Ge\b", "/Ge(스택 검사)", "VS2005 부터 사용 중단(D9035)", "/Gs 로 바꾸거나 뺀다", 2005),
+    (r"/Og\b", "/Og(전역 최적화)", "VS2005 부터 사용 중단(D9035)", "/O2 로 바꾼다", 2005),
+    (r"/QIfist\b", "/QIfist", "VS2005 부터 사용 중단(D9035)", "뺀다. 실수를 정수로 바꾸는 곳의 반올림을 확인한다", 2005),
+    (r"/clr:oldSyntax\b", "/clr:oldSyntax(Managed C++)", "VS2010 에서 없어짐", "C++/CLI(/clr)로 코드를 옮겨야 한다", 2010),
+    (r"/Gm\b(?!-)", "/Gm(최소 다시 빌드)", "VS2019 부터 사용 중단(D9035)", "뺀다", 2019),
+    (r"/Wp64\b", "/Wp64(64비트 이식성 검사)", "VS2008 부터 사용 중단(D9035)", "뺀다. x64 로 빌드해 경고를 본다", 2008),
 )
 _OLD_LINK_OPTS = (
-    (r"/OPT:NOWIN98\b", "/OPT:NOWIN98", "VS2008 에서 없어짐(LNK4224)", "뺀다"),
-    (r"/(?:MERGE:\.rdata=\.text)\b", "/MERGE:.rdata=.text", "VS2015 부터 실행 파일이 깨질 수 있음", "뺀다"),
+    (r"/OPT:NOWIN98\b", "/OPT:NOWIN98", "VS2008 에서 없어짐(LNK4224)", "뺀다", 2008),
+    (r"/(?:MERGE:\.rdata=\.text)\b", "/MERGE:.rdata=.text", "VS2015 부터 실행 파일이 깨질 수 있음", "뺀다", 2015),
 )
 _INPUT_MACRO_RE = re.compile(r"\$\((Input(?:Name|Path|Dir|FileName|Ext))\)")
 
@@ -6165,8 +6298,8 @@ def _project_checks_more(add, pf, proj, c, name, env):
     if str(cl.get("MinimalRebuild", "")).strip().lower() in ("true", "1") and (env is None or env["to_vs"] >= 2019):
         add(pf, name, "최소 다시 빌드(/Gm)", "VS2019 부터 사용 중단된 옵션이다(경고 D9035). 프로젝트 속성에서 끈다")
     for opts, table in ((c.get("cl_opts") or "", _OLD_CL_OPTS), (c.get("link_opts") or "", _OLD_LINK_OPTS)):
-        for rx, label, when, fix in table:
-            if re.search(r"(?<![\w])[/-]" + rx[1:], opts):
+        for rx, label, when, fix, vs in table:
+            if (env is None or env["to_vs"] >= vs) and re.search(r"(?<![\w])[/-]" + rx[1:], opts):
                 add(pf, name, "추가 옵션의 %s" % label, "%s. %s" % (when, fix))
     out = (c.get("link_out") or "").strip().strip('"')
     pname = proj.get("name") or os.path.splitext(os.path.basename(pf))[0]
@@ -6194,19 +6327,34 @@ _REDIST_RE = re.compile(r"^(?:vcredist[\w.-]*\.exe|msvc[rp](?:70|71|80|90|100|11
 _INSTALLER_EXTS = (".iss", ".nsi", ".nsh", ".wxs", ".wxi", ".vdproj", ".ism", ".bat", ".cmd", ".inf")
 
 
-def redist_checks(pkg_root, paths):
-    """(0.16.3) 패키지 안의 옛 Visual C++ 재배포 파일과 그것을 부르는 설치 스크립트. VS2015 부터 런타임은 범용 CRT(UCRT)와
-    vc_redist(2015~2022 공용)다. 옛 DLL 을 같이 배포하거나 vcredist 2008 을 설치하는 스크립트는 고쳐야 한다"""
+_RT_DLL_VS = {"70": 2002, "71": 2003, "80": 2005, "90": 2008, "100": 2010, "110": 2012, "120": 2013}
+
+
+def _target_rt_vs(to_vs):
+    """(0.16.5) 대상 VS 의 런타임 판(2015 이상은 하나: 2015)"""
+    return 2015 if to_vs >= 2015 else to_vs
+
+
+def redist_checks(pkg_root, paths, to_vs=None):
+    """(0.16.3) 패키지 안의 옛 Visual C++ 재배포 파일과 그것을 부르는 설치 스크립트.
+    (0.16.5) 대상 VS 의 런타임보다 옛 판의 DLL 만 낸다(대상이 VS2010 이면 msvcr100 은 맞는 런타임이다). 다른 구성 요소가 그 런타임을
+    요구할 수 있으므로 '없애라' 가 아니라 '이 프로그램이 쓰는 것이면 대상 판으로, 외부 구성 요소가 요구하면 함께 배포' 로 안내한다"""
+    tgt = _target_rt_vs(int(to_vs)) if to_vs else 2015
+    rt_name = "UCRT 와 vc_redist(2015 이후 공용)" if tgt >= 2015 else "VS%d 런타임(vcredist %d)" % (tgt, tgt)
+    note = ("이 프로그램(대상 VS 로 다시 빌드한 것)이 쓰는 런타임은 %s 다. 이 파일이 이 프로그램을 위한 것이면 대상 판으로 바꾼다. "
+            "다른 구성 요소(서드파티 DLL, 외부 프로그램)가 이 판의 런타임을 요구하면 함께 배포한다(확인 필요)" % rt_name)
     found = OrderedDict()
-    names = []
+    old_ver = lambda v: _RT_DLL_VS.get(v, 9999) < tgt
     for rel in paths:
         b = rel.replace("\\", "/").rsplit("/", 1)[-1]
-        if _REDIST_RE.match(b):
-            names.append(rel)
-    for rel in names:
-        found.setdefault(("(패키지)", "옛 재배포 파일(%s)" % rel), {"project": "(패키지)", "configs": ["-"], "item": "옛 재배포 파일(%s)" % rel,
-                         "note": "VS2015 부터 런타임은 UCRT 와 vc_redist(2015~2022 공용)다. 이 파일을 함께 배포하지 말고 대상 판의 vc_redist 를 설치한다"})
-    rx = re.compile(r"\b(?:vcredist[\w.-]*\.exe|msvc[rp](?:80|90|100|110|120)d?\.dll|mfc(?:80|90|100|110|120)u?d?\.dll|Microsoft\.VC[89]0\.\w+)", re.I)
+        m = re.match(r"^(?:msvc[rp]|mfc)(70|71|80|90|100|110|120)u?d?\.dll$", b, re.I) or re.match(r"^microsoft\.vc(80|90)\.\w+\.manifest$", b, re.I)
+        if m and old_ver(m.group(1)):
+            found[("(패키지)", rel)] = {"project": "(패키지)", "configs": ["-"], "item": "옛 재배포 파일(%s, VS%d 런타임)" % (rel, _RT_DLL_VS[m.group(1)]),
+                                        "note": note}
+        elif re.match(r"^vcredist[\w.-]*\.exe$", b, re.I) and tgt >= 2015:
+            found[("(패키지)", rel)] = {"project": "(패키지)", "configs": ["-"], "item": "옛 재배포 설치 파일(%s)" % rel,
+                                        "note": "vcredist 는 VS2013 까지의 이름이다(2015 부터 vc_redist). " + note}
+    rx = re.compile(r"\b(?:vcredist[\w.-]*\.exe|(?:msvc[rp]|mfc)(80|90|100|110|120)u?d?\.dll|Microsoft\.VC(80|90)\.\w+)", re.I)
     for rel in paths:
         if not rel.lower().endswith(_INSTALLER_EXTS):
             continue
@@ -6215,10 +6363,12 @@ def redist_checks(pkg_root, paths):
         except OSError:
             continue
         txt = _decode_text(data) or ""
-        hit = sorted({m.group(0) for m in rx.finditer(txt)})
+        hit = sorted({mm.group(0) for mm in rx.finditer(txt)
+                      if (mm.group(1) and old_ver(mm.group(1))) or (mm.group(2) and old_ver(mm.group(2)))
+                      or (not mm.group(1) and not mm.group(2) and tgt >= 2015)})
         if hit:
-            found.setdefault(("(패키지)", rel), {"project": "(패키지)", "configs": ["-"], "item": "설치 스크립트가 옛 런타임을 씀(%s)" % rel,
-                             "note": "%s. 대상 판의 vc_redist(x86/x64)로 바꾼다(VS2015~2022 는 하나)" % ", ".join(hit[:6])})
+            found[("(패키지)", rel)] = {"project": "(패키지)", "configs": ["-"], "item": "설치 스크립트가 옛 런타임을 씀(%s)" % rel,
+                                        "note": "%s. %s" % (", ".join(hit[:6]), note)}
     return list(found.values())
 
 
@@ -6254,7 +6404,7 @@ def lib_facts(directives, symbols):
     m = re.search(r"/FAILIFMISMATCH:\"?_MSC_VER=(\d{4})", d, re.I)
     if m:
         f["msc_ver"] = m.group(1)
-        f["msc_vs"] = _MSCVER_VS.get(m.group(1), 2017 if m.group(1) >= "1910" else None)
+        f["msc_vs"] = _lib_vs(m.group(1))                     # (0.16.5) 1910~1916 2017, 1920~1929 2019, 1930~1949 2022, 1950~ 2026
     m = re.search(r"/FAILIFMISMATCH:\"?RuntimeLibrary=(\w+)", d, re.I)
     if m and m.group(1) in _RT_MISMATCH:
         f["runtime"], f["runtime_src"] = _RT_MISMATCH[m.group(1)], "RuntimeLibrary"
@@ -6275,6 +6425,7 @@ def lib_facts(directives, symbols):
     elif n_g:
         f["wchar"] = "ushort"
     f["iob"] = any(re.fullmatch(r"(?:__imp_)?_{1,3}iob(?:_func)?", x) for x in undef)
+    f["cpp"] = any(x.startswith("?") for x in defined + undef)   # (0.16.5) C++ 이름(장식)이 있는가: 툴셋 기록이 없을 때 판단에 쓴다
     f["legacy_stdio"] = sorted({x for x in undef if re.fullmatch(r"(?:__imp_)?_(?:printf|sprintf|fprintf|vsprintf|vfprintf|_snprintf|_vsnprintf|"
                                                                    r"scanf|sscanf|fscanf|_snwprintf|swprintf|wprintf)", x)})
     feats = re.findall(r"^\s*\w+\s+([0-9A-Fa-f]{8})\s+ABS\s+notype\s+Static\s+\|\s+@feat\.00\s*$", sy, re.M)
@@ -6296,53 +6447,76 @@ def lib_checks(ctx, projects):
     lim = int((ctx.cfg.get("limits") or {}).get("lib_check", 60) or 0)
     if lim <= 0 or not ctx.tools or not (ctx.tools.get("cl_in_path") or ctx.tools.get("cl_modern")):
         return []
-    libs = [r["path"] for r in ctx.store.q("SELECT path FROM files ORDER BY path") if r["path"].lower().endswith(".lib")][:lim]
+    all_libs = [r["path"] for r in ctx.store.q("SELECT path FROM files ORDER BY path") if r["path"].lower().endswith(".lib")]
+    libs = all_libs[:lim]
     if not libs:
         return []
-    rts = {c.get("runtime") for pr in projects.values() for c in pr.get("configs") or [] if c.get("runtime")}
-    wch_off = any(str((c.get("cl") or {}).get("TreatWChar_tAsBuiltInType", "")).lower() in ("false", "0")
-                  for pr in projects.values() for c in pr.get("configs") or [])
-    x86 = ctx.env.get("platform") != "x64"
+    users = {}                                                 # (0.16.5) .lib 이름 -> 그것을 링크 입력에 적은 (프로젝트, 구성)
+    for pf, pr in projects.items():
+        for c in pr.get("configs") or []:
+            for lb in c.get("libs") or []:
+                users.setdefault(lb.replace("\\", "/").rsplit("/", 1)[-1].strip('"').lower(), []).append((pf, c))
     out, rows = [], []
 
-    def add(rel, item, note):
-        out.append({"project": "(라이브러리) " + rel, "configs": ["-"], "item": item, "note": note})
+    def add(rel, item, note, cfgs=("-",)):
+        out.append({"project": "(라이브러리) " + rel, "configs": list(cfgs), "item": item, "note": note})
 
     for rel in libs:
         ab = os.path.join(ctx.package, *rel.split("/"))
         di = _dumpbin_run(ctx.tools, ["/directives", ab])
         sy = _dumpbin_run(ctx.tools, ["/symbols", ab])
+        hd = _dumpbin_run(ctx.tools, ["/headers", ab])
         if di is None and sy is None:
-            rows.append((rel, "dumpbin 실패", "", "", "", ""))
+            rows.append((rel, "dumpbin 실패", "", "", "", "", "", "-"))
             continue
         f = lib_facts(di, sy)
-        rows.append((rel, "VS%s(_MSC_VER %s)" % (f["msc_vs"], f["msc_ver"]) if f["msc_vs"] else ("기록 없음(VS2008 이전 추정)" if di else "-"),
+        mach = re.findall(r"machine \((x86|x64|ARM64|ARM)\)", hd or "", re.I)
+        machine = mach[0].lower() if mach and len(set(m.lower() for m in mach)) == 1 else ("섞임" if mach else None)
+        cons = users.get(rel.rsplit("/", 1)[-1].lower(), [])
+        rows.append((rel, "VS%s(_MSC_VER %s)" % (f["msc_vs"], f["msc_ver"]) if f["msc_vs"] else ("기록 없음" if di else "-"),
                      _RT_NAME.get(f["runtime"], "-"), f["wchar"] or "-", "예" if f["iob"] or f["legacy_stdio"] else "아니오",
-                     {True: "예", False: "아니오", None: "-"}[f["safeseh"]]))
-        if f["msc_vs"] is None and di:
-            add(rel, "VS2008 이전에 만든 .lib(툴셋 기록 없음)", "새 툴셋과 C++ 이름·표준 라이브러리 배치가 달라 링크 오류가 난다. 소스가 있으면 대상 VS 로 다시 빌드하고, "
-                "없으면 C 인터페이스만 쓰는지 확인한다")
+                     {True: "예", False: "아니오", None: "-"}[f["safeseh"]], machine or "-",
+                     ", ".join("%s %s" % (pf, c.get("name", "")) for pf, c in cons[:3]) + (" …" if len(cons) > 3 else "") if cons else "찾지 못함(대조 안 함)"))
+        if f["msc_vs"] is None and di and f["cpp"]:
+            add(rel, "툴셋 기록이 없는 C++ .lib", "C++ 이름이 있는데 만든 툴셋(_MSC_VER) 기록이 없다. VS2008 이전에 만들었거나 기록을 넣지 않은 것이다. "
+                "C++ 클래스·표준 라이브러리 형식을 주고받으면 링크·실행 오류가 날 수 있으니 만든 판을 확인한다")
         elif f["msc_vs"] and f["msc_vs"] < 2015 <= ctx.env["to_vs"]:
             add(rel, "VS%d 로 만든 .lib(_MSC_VER %s)" % (f["msc_vs"], f["msc_ver"]), "VS2015 이상과는 링크되지 않는다(LNK2038 _MSC_VER 불일치, C++ 표준 라이브러리). "
                 "대상 VS 로 다시 빌드한다")
-        if f["runtime"] and rts and f["runtime"] not in rts:
-            add(rel, "런타임 %s 로 만든 .lib(프로젝트는 %s)" % (_RT_NAME[f["runtime"]], ", ".join(_RT_NAME.get(r, r) for r in sorted(rts))),
-                "LNK2038(RuntimeLibrary 불일치) 또는 LNK4098 이 난다. 같은 런타임으로 다시 빌드하거나 프로젝트의 런타임을 맞춘다")
         if f["runtime"] in ("4", "5"):
             add(rel, "단일 스레드 CRT(LIBC)로 만든 .lib", "LIBC.lib 는 VS2005 에서 없어졌다(LNK1104). 다시 빌드한다")
-        if f["wchar"] == "ushort" and not wch_off:
-            add(rel, "wchar_t 를 unsigned short 로 만든 .lib(/Zc:wchar_t-)", "프로젝트는 wchar_t 를 내장 형식으로 본다. wchar_t 를 받는 함수에서 LNK2019 가 난다. "
-                ".lib 를 /Zc:wchar_t 로 다시 빌드하거나, 그 .lib 를 쓰는 프로젝트만 /Zc:wchar_t- 로 둔다")
+        bad_rt = [(pf, c) for pf, c in cons if f["runtime"] in _RT_NAME and c.get("runtime") in _RT_NAME and c["runtime"] != f["runtime"]]
+        if bad_rt:
+            add(rel, "런타임 %s 로 만든 .lib(쓰는 구성은 %s)" % (_RT_NAME[f["runtime"]], ", ".join(sorted({_RT_NAME[c["runtime"]] for _p, c in bad_rt}))),
+                "LNK2038(RuntimeLibrary 불일치) 또는 LNK4098 이 난다. 같은 런타임으로 다시 빌드하거나 그 구성의 런타임을 맞춘다",
+                ["%s %s" % (pf, c.get("name", "")) for pf, c in bad_rt])
+        bad_w = [(pf, c) for pf, c in cons if f["wchar"] == "ushort"
+                 and str((c.get("cl") or {}).get("TreatWChar_tAsBuiltInType", "")).lower() not in ("false", "0")]
+        if bad_w:
+            add(rel, "wchar_t 를 unsigned short 로 만든 .lib(/Zc:wchar_t-)", "이 .lib 를 쓰는 구성은 wchar_t 를 내장 형식으로 본다. wchar_t 를 받는 함수에서 "
+                "LNK2019 가 난다. .lib 를 /Zc:wchar_t 로 다시 빌드하거나, 그 구성만 /Zc:wchar_t- 로 둔다", ["%s %s" % (pf, c.get("name", "")) for pf, c in bad_w])
+        plat = lambda c: "x64" if c.get("name", "").lower().endswith("|x64") else "x86"
+        bad_m = [(pf, c) for pf, c in cons if machine in ("x86", "x64") and plat(c) != machine]
+        if bad_m:
+            add(rel, "%s 용 .lib 를 다른 플랫폼 구성이 씀" % machine, "LNK1112(모듈 컴퓨터 형식 충돌)가 난다. 그 플랫폼용 .lib 를 쓴다",
+                ["%s %s" % (pf, c.get("name", "")) for pf, c in bad_m])
         if f["iob"]:
             add(rel, "옛 CRT 의 _iob/__iob_func 를 참조하는 .lib", "VS2015 의 범용 CRT 에는 없다(LNK2019). legacy_stdio_definitions.lib 로는 풀리지 않는다. 다시 빌드한다")
         elif f["legacy_stdio"]:
             add(rel, "옛 printf 계열 기호(%s)를 참조하는 .lib" % ", ".join(f["legacy_stdio"][:4]),
                 "VS2015 부터 이 함수들은 인라인이다(LNK2019). 링커 입력에 legacy_stdio_definitions.lib 를 더하거나 다시 빌드한다")
+        x86 = machine == "x86" or (machine is None and (any(plat(c) == "x86" for _p, c in cons) if cons else ctx.env.get("platform") != "x64"))
         if x86 and f["safeseh"] is False:
             add(rel, "SAFESEH 표시가 없는 .lib(x86)", "VS2012 부터 x86 링크의 기본이 /SAFESEH 라 LNK2026 이 난다. 다시 빌드하거나 링커 옵션에 /SAFESEH:NO 를 준다")
+    skipped = len(all_libs) - len(libs)
+    if skipped:
+        add("(나머지)", "검사하지 않은 .lib %d개(limits.lib_check = %d)" % (skipped, lim), "상한을 넘은 .lib 는 dumpbin 으로 보지 않았다. 상한을 올려 다시 돌리거나 직접 확인한다")
     if rows:
-        L = ["# 외부 .lib 점검(dumpbin, 0.16.4)", "", "- 패키지의 미리 빌드된 .lib 를 dumpbin /directives, /symbols 로 읽은 결과다. 확인할 것은 project_settings.md 4절", ""]
-        L += _table([".lib", "만든 툴셋", "런타임", "wchar_t", "옛 stdio 기호", "SAFESEH"], rows)
+        L = ["# 외부 .lib 점검(dumpbin, 0.16.5)", "",
+             "- 패키지의 미리 빌드된 .lib 를 dumpbin /directives, /symbols, /headers 로 읽은 결과다. 확인할 것은 project_settings.md 4절",
+             "- 런타임·wchar_t·플랫폼은 그 .lib 를 링크 입력(AdditionalDependencies)에 적은 프로젝트·구성하고만 견준다. 쓰는 곳을 찾지 못한 .lib 는 견주지 않았다",
+             "- 검사하지 않은 .lib: %d개" % skipped, ""]
+        L += _table([".lib", "만든 툴셋", "런타임", "wchar_t", "옛 stdio 기호", "SAFESEH", "machine", "쓰는 구성"], rows)
         write_text(ctx.p("out", "lib_check.md"), "\n".join(L) + "\n")
     return out
 
@@ -6800,27 +6974,38 @@ def scan_deprecations(ctx):
     found = parse_deprecations(t1 + "\n" + t2)
     builtin = {"secure": set((_SCRT_OLD + "|" + _SCRT_NEW).split("|")), "posix": set((_NONSTDC + "|" + _NONSTDC_NEW).split("|")),
                "obsolete": set(_CRT_OBSOLETE.split("|")), "winsock": set(_WINSOCK_DEP.split("|"))}
+    all_builtin = set().union(*builtin.values()) | set(_SCRT_TCHAR.split("|"))   # (0.16.5) conform, other 계열은 모든 내장 목록과 견준다
+    builtin["conform"] = builtin["other"] = all_builtin
     target = {"secure": "R-T0-CRT-SECURE", "posix": "R-T0-CRT-NONSTDC", "obsolete": "R-T0-CRT-OBSOLETE", "winsock": "R-T0-WINSOCK-DEPR"}
-    rows, added, stl_added, manual = [], {}, {}, []
+    rows, added, stl_added, manual, stl_manual = [], {}, {}, [], []
     for kind, names in found.items():
         if kind == "stl":
             for n, msg in names.items():
                 low = msg.lower()
                 rid = next((r for k, r in _DEPSCAN_STL_RULES if k in low), None)
-                if rid and re.match(r"^[A-Za-z_]\w*$", n) and not re.search(r"\b%s\b" % re.escape(n), (ctx.rule_by_id.get(rid) or {}).get("pattern", "")):
+                if not re.match(r"^[A-Za-z_]\w*$", n):
+                    continue
+                if rid and not re.search(r"\b%s\b" % re.escape(n), (ctx.rule_by_id.get(rid) or {}).get("pattern", "")):
                     stl_added.setdefault(rid, []).append(n)
-            extra = sorted(n for v in stl_added.values() for n in v)
+                elif rid is None:
+                    stl_manual.append(n)                       # (0.16.5) 매핑에 없는 STL 이름: 수동 검토 규칙에
+            extra = sorted(set(n for v in stl_added.values() for n in v) | set(stl_manual))
             rows.append((kind, len(names), "-", len(extra), ", ".join(extra[:30]) + (" …" if len(extra) > 30 else "")))
             continue
         extra = sorted(n for n in names if kind in builtin and n not in builtin[kind] and re.match(r"^[A-Za-z_]\w*$", n))
         rows.append((kind, len(names), len(builtin.get(kind, ())) or "-", len(extra), ", ".join(extra[:30]) + (" …" if len(extra) > 30 else "")))
         if extra and kind in target:
             added[target[kind]] = extra
-            manual += extra
+        manual += extra                                        # (0.16.5) 계열과 무관하게 수동 검토 규칙에
     pats = {rid: r"|(?<![\w.>:])(?:%s)\s*\(" % "|".join(v) for rid, v in added.items()}
     pats.update({rid: r"|\bstd\s*::\s*(?:%s)\b" % "|".join(sorted(set(v))) for rid, v in stl_added.items()})
+    dep_new = []
     if manual:
-        pats["R-T3-DEPSCAN-NEW"] = r"(?<![\w.>:])(?:%s)\s*\(" % "|".join(sorted(set(manual)))
+        dep_new.append(r"(?<![\w.>:])(?:%s)\s*\(" % "|".join(sorted(set(manual))))
+    if stl_manual:
+        dep_new.append(r"\bstd\s*::\s*(?:%s)\b" % "|".join(sorted(set(stl_manual))))
+    if dep_new:
+        pats["R-T3-DEPSCAN-NEW"] = "|".join(dep_new)
     for i, r in enumerate(ctx.rules):                          # 규칙 사전은 모든 실행이 함께 쓰므로 고친 사본으로 바꿔 넣는다
         tw = r.get("twin_of")
         key = r["id"] if r["id"] in pats else (tw if tw in pats and tw != "R-T3-DEPSCAN-NEW" else None)
@@ -7211,7 +7396,7 @@ def s1_inventory(ctx):
     st.set_meta("projects", projects)
     notes = project_checks(projects, ctx.env)
     try:                                                       # (0.16.3) 옛 재배포 파일과 설치 스크립트
-        notes += redist_checks(ctx.package, [r["path"] for r in st.q("SELECT path FROM files ORDER BY path")])
+        notes += redist_checks(ctx.package, [r["path"] for r in st.q("SELECT path FROM files ORDER BY path")], ctx.env["to_vs"])
     except Exception as e:
         LOG1.warn("재배포 파일 점검 중 오류(건너뜀): %s" % e)
     try:                                                       # (0.16.4) 미리 빌드된 .lib(dumpbin)
@@ -7273,6 +7458,11 @@ _BUILD_LLM_WARN = OrderedDict([   # (0.16.4) 경고(4단계). --scope warn 이�
 ])
 
 
+def _diag_msg_key(msg):
+    """(0.16.5) 진단 메시지를 견줄 꼴로(공백 정리)"""
+    return " ".join(str(msg or "").split())[:200]
+
+
 def build_error_scan(ctx):
     """(0.16.4) B안: 원본 번역 단위를 대상 설정으로 컴파일해(cl /Zs) 오류를 모은다(--compat-llm 3 이고 컴파일러가 있을 때, R-T3-BUILD-ERR 이 켜졌을 때).
     고칠 수 있는 코드(_BUILD_LLM_ERR, 범위가 warn 이상이면 _BUILD_LLM_WARN)만 ctx.build_errors 에 넣고, 모든 오류를 out/build_errors.md 에 적는다.
@@ -7285,7 +7475,8 @@ def build_error_scan(ctx):
     tus = [r["path"] for r in ctx.store.q("SELECT path FROM files WHERE kind='source' AND status='대상' ORDER BY path")
            if r["path"].lower().endswith(_TU_EXT)][:lim]
     tmo = ctx.cfg["limits"]["compile_timeout_sec"]
-    rows, seen, n_send = [], set(), 0
+    rows, seen, n_send, failed = [], set(), 0, []
+    ctx.build_err_counts = {}                                  # (0.16.5) (파일, 코드, 메시지) -> 원본의 건수(고친 뒤 다시 볼 때 견준다)
     pkg = os.path.normcase(os.path.abspath(ctx.package))
     for rel in tus:
         try:
@@ -7297,6 +7488,11 @@ def build_error_scan(ctx):
             ran, diags, raw = run_cl_syntax(ctx.tools, src, os.path.dirname(src), flags, tmo, plan["arch"])
         except Exception as e:
             rows.append((rel, "-", "-", "컴파일하지 못함: %s" % e, "-"))
+            failed.append(rel)
+            continue
+        if not ran:                                            # (0.16.5) 개발자 환경 없음 등: 진단이 비어도 '오류 없음' 이 아니다
+            rows.append((rel, "-", "-", "컴파일하지 못함: %s" % " ".join((raw or "").split())[:120], "-"))
+            failed.append(rel)
             continue
         write_text(ctx.p("logs", "compile", "build_errors", rel.replace("/", "__") + ".log"), raw or "")
         for dg in diags:
@@ -7308,6 +7504,9 @@ def build_error_scan(ctx):
             if key in seen:
                 continue
             seen.add(key)
+            if frel:
+                ck = (frel, code, _diag_msg_key(dg["msg"]))
+                ctx.build_err_counts[ck] = ctx.build_err_counts.get(ck, 0) + 1
             why = ""
             if frel is None:
                 why = "패키지 밖(SDK, 다른 라이브러리)의 파일"
@@ -7328,51 +7527,92 @@ def build_error_scan(ctx):
                 if nm and nm.group(1) not in line_txt:
                     why = "메시지의 이름이 그 줄에 없다(다른 곳의 원인)"
             if not why:
-                ctx.build_errors.setdefault(frel, []).append({"line": dg["line"], "code": code, "msg": dg["msg"][:200], "tu": rel})
+                ctx.build_errors.setdefault(frel, []).append({"line": dg["line"], "code": code, "msg": dg["msg"][:200], "tu": rel,
+                                                              "key": _diag_msg_key(dg["msg"])})
                 n_send += 1
             if kind != "warning" or not why.startswith("다루지 않는"):
                 rows.append((frel or fab, dg["line"], code, dg["msg"][:120], why or "sLLM 에 보냄(R-T3-BUILD-ERR)"))
-    L = ["# 원본 컴파일 오류(0.16.4)", "",
-         "- 원본 번역 단위 %d개를 대상 설정으로 컴파일(cl /Zs)한 결과다. sLLM 에 보낸 것은 R-T3-BUILD-ERR 로 고치고 다시 컴파일해 새 오류가 없는지 본다" % len(tus),
+    state = "실패(컴파일하지 못함)" if tus and len(failed) == len(tus) else ("일부 실패" if failed else "완료")
+    L = ["# 원본 컴파일 오류(0.16.5)", "",
+         "- 결과: **%s**. 원본 번역 단위 %d개 가운데 컴파일한 것 %d개, 하지 못한 것 %d개" % (state, len(tus), len(tus) - len(failed), len(failed)),
+         "- sLLM 에 보낸 것은 R-T3-BUILD-ERR 로 고치고 다시 컴파일해 새 오류가 없는지, 같은 오류가 남았는지 본다",
          "- 보내지 않은 것은 사유와 함께 적었다(빌드 안내와 오류표 참고)", ""]
-    L += _table(["파일", "줄", "코드", "메시지", "처리"], rows) if rows else ["오류 없음"]
+    n_err = sum(1 for r in rows if r[1] != "-")
+    L += _table(["파일", "줄", "코드", "메시지", "처리"], rows) if rows else ["오류 없음(모든 번역 단위를 컴파일했다)" if tus else "컴파일할 번역 단위 없음"]
     write_text(ctx.p("out", "build_errors.md"), "\n".join(L) + "\n")
-    ctx.store.set_meta("build_errors", {"tus": len(tus), "errors": len(rows), "send": n_send})
+    ctx.store.set_meta("build_errors", {"tus": len(tus), "failed": len(failed), "errors": n_err, "send": n_send, "state": state})
+    if failed:
+        LOG2.warn("원본 컴파일 오류 수집: 번역 단위 %d개를 컴파일하지 못함(%s)" % (len(failed), state))
     LOG2.info("원본 컴파일 오류: 번역 단위 %d개, 진단 %d건, sLLM 에 보낼 것 %d건(out/build_errors.md)" % (len(tus), len(rows), n_send))
     return ctx.build_errors
 
 
 def build_error_recheck(ctx):
-    """(0.16.4) R-T3-BUILD-ERR 로 고친 파일을 결과본(work/merged)으로 다시 컴파일해, 고친 줄 근처(±3줄)에 같은 코드의 오류가 남았는지 본다.
+    """(0.16.4) R-T3-BUILD-ERR 로 고친 것을 결과본(work/merged)으로 다시 컴파일해 같은 오류가 남았는지 본다.
+    (0.16.5) 헤더의 이슈는 그 오류가 나왔던 번역 단위를 결과본으로 컴파일해 본다(결과본에 번역 단위가 없으면 원본을 잠시 복사).
+    줄 번호가 아니라 같은 파일의 (코드, 메시지) 건수로 견준다: 고친 뒤 건수가 원본보다 줄지 않았으면 남은 것으로 본다(줄이 옮겨져도 잡는다).
     남았으면 그 이슈를 수동 검토로 돌리고(고친 글은 새 오류가 없으므로 그대로 둔다) out/build_errors.md 에 적는다"""
     if not getattr(ctx, "build_errors", None) or not ctx.env.get("cl_ok"):
         return []
     rows = ctx.store.q("SELECT id, path, line, detail FROM issues WHERE rule_id='R-T3-BUILD-ERR' AND status='fixed'")
-    by = OrderedDict()
+    if not rows:
+        return []
+    info = {(rel, e["line"], e["code"]): e for rel, es in ctx.build_errors.items() for e in es}
+    by_tu = OrderedDict()
     for r in rows:
-        by.setdefault(r["path"], []).append(r)
-    left = []
-    for rel, items in by.items():
-        if not rel.lower().endswith(_TU_EXT):
+        code = (r["detail"] or "").split(":", 1)[0].strip()
+        e = info.get((r["path"], r["line"], code))
+        if e is None:
             continue
-        src = ctx.p("work", "merged", *rel.split("/"))
-        if not os.path.isfile(src):
-            continue
-        plan = _compile_plan(ctx, rel)
-        pdir = plan["pdir"]
-        proj_dir = os.path.join(ctx.package, *pdir.split("/")) if pdir else ctx.package
-        flags = cl_flags_for(ctx.env, plan["cfg"], proj_dir, None, (os.path.dirname(os.path.join(ctx.package, *rel.split("/"))),),
-                             roots=(ctx.package, None), tu=_plan_tu(plan))
-        ran, diags, _raw = run_cl_syntax(ctx.tools, src, os.path.dirname(src), flags, ctx.cfg["limits"]["compile_timeout_sec"], plan["arch"])
+        by_tu.setdefault(e["tu"], []).append((r, e))
+    merged = ctx.p("work", "merged")
+    pkg = os.path.normcase(os.path.abspath(ctx.package))
+    mroot = os.path.normcase(os.path.abspath(merged))
+    now, done = {}, set()
+    for tu, items in by_tu.items():
+        src = os.path.join(merged, *tu.split("/"))
+        temp = not os.path.isfile(src)
+        if temp:                                               # 헤더만 고친 경우: 번역 단위는 원본을 결과본 자리에 잠시 둔다
+            os.makedirs(os.path.dirname(src), exist_ok=True)
+            shutil.copyfile(os.path.join(ctx.package, *tu.split("/")), src)
+        try:
+            plan = _compile_plan(ctx, tu)
+            pdir = plan["pdir"]
+            flags = cl_flags_for(ctx.env, plan["cfg"], os.path.join(merged, *pdir.split("/")) if pdir else merged,
+                                 os.path.join(ctx.package, *pdir.split("/")) if pdir else ctx.package,
+                                 (os.path.dirname(os.path.join(ctx.package, *tu.split("/"))),), roots=(merged, ctx.package), tu=_plan_tu(plan))
+            ran, diags, _raw = run_cl_syntax(ctx.tools, src, os.path.dirname(src), flags, ctx.cfg["limits"]["compile_timeout_sec"], plan["arch"])
+        finally:
+            if temp:
+                try:
+                    os.remove(src)
+                except OSError:
+                    pass
         if not ran:
             continue
-        for it in items:
-            code = (it["detail"] or "").split(":", 1)[0].strip()
-            if any(dg["code"] == code and abs(dg["line"] - it["line"]) <= 3 and os.path.basename(str(dg["file"])) == os.path.basename(src)
-                   for dg in diags):
+        done.add(tu)
+        for dg in diags:
+            f = dg["file"] if os.path.isabs(dg["file"]) else os.path.join(os.path.dirname(src), dg["file"])
+            fab = os.path.normcase(os.path.abspath(f))
+            rel = None
+            for root in (mroot, pkg):
+                if fab.startswith(root + os.sep):
+                    rel = norm_rel(os.path.relpath(fab, root))
+                    break
+            if rel:
+                k = (tu, rel, dg["code"], _diag_msg_key(dg["msg"]))
+                now[k] = now.get(k, 0) + 1
+    left = []
+    counts = getattr(ctx, "build_err_counts", {}) or {}
+    for tu, items in by_tu.items():
+        if tu not in done:
+            continue
+        for r, e in items:
+            orig = counts.get((r["path"], e["code"], e["key"]), 1)
+            if now.get((tu, r["path"], e["code"], e["key"]), 0) >= orig:
                 ctx.store.x("UPDATE issues SET status='manual', note=? WHERE id=?",
-                            ("고친 뒤에도 같은 오류(%s)가 남음. 고친 글은 새 오류가 없어 그대로 두었다. 확인 필요" % code, it["id"]))
-                left.append((rel, it["line"], code))
+                            ("고친 뒤에도 같은 오류(%s)가 남음. 고친 글은 새 오류가 없어 그대로 두었다. 확인 필요" % e["code"], r["id"]))
+                left.append((r["path"], r["line"], e["code"]))
     ctx.store.commit()
     if left:
         LOG8.warn("원본 컴파일 오류 가운데 고친 뒤에도 남은 것 %d건(수동 검토로)" % len(left))
@@ -7390,13 +7630,16 @@ def _det_build_error(rule, doc, env=None):
     if not errs:
         return []
     try:
-        taken = {r["line"] for r in ctx.store.q("SELECT line FROM issues WHERE path=?", (doc.rel,))}
+        others = [r for r in ctx.store.q("SELECT line, start, end, tier FROM issues WHERE path=?", (doc.rel,)) if r["tier"] != "T0"]
     except Exception:
-        taken = set()
+        others = []
     hits, used = [], set()
     for e in errs:
-        if e["line"] in taken or e["line"] in used:
+        if e["line"] in used:
             continue
+        nm = re.search(r"'([A-Za-z_]\w*)'", e["msg"])
+        if nm is not None and any(o["line"] == e["line"] and (re.search(r"\b%s\b" % re.escape(nm.group(1)), doc.text[o["start"]:o["end"]])) for o in others):
+            continue                                   # (0.16.5) 같은 원인을 다른 규칙이 맡는다(설정 안내와 줄만 같은 것은 보낸다)
         try:
             a, b = doc.line_span(e["line"])
         except Exception:

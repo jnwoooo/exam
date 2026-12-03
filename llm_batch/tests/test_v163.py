@@ -50,9 +50,11 @@ def state(rid, e):
 check("판 0.16.3 이상", V.VERSION >= "0.16.3")
 # ---------------------------------------------------------------- 1. 대상 MSVC 판
 e50, e51 = env(to_msvc="14.50"), env(to_msvc="14.51")
-check("--to-msvc 14.50: tr1·hash_map 등이 아직 있어 제거 규칙은 꺼지고 설정 안내가 켜짐(14.51 은 반대)",
-      not state("R-T3-HASH-MAP", e50)[0] and state("R-T0-HASH-MAP", e50)[0] and not state("R-T1-TR1-NAMESPACE", dict(e50, cpp_standard="c++14"))[0]
-      and state("R-T3-HASH-MAP", e51)[0] and not state("R-T0-HASH-MAP", e51)[0] and "14.51 에서 제거" in state("R-T3-HASH-MAP", e50)[1])
+check("--to-msvc 14.50: tr1·hash_map 등이 아직 있어 제거 경로는 꺼지고 설정 안내가 켜짐(14.51 은 반대). hash_map 의 코드 처리는 VS2022 와 같이 2단계(--scope all)",
+      not state("R-T3-HASH-MAP", e50)[0] and state("R-T3-HASH-MAP", dict(e50, scope="all"))[0] and state("R-T0-HASH-MAP", e50)[0]
+      and not state("R-T1-TR1-NAMESPACE", dict(e50, cpp_standard="c++14"))[0]
+      and state("R-T3-HASH-MAP", e51)[0] and not state("R-T0-HASH-MAP", e51)[0]
+      and "14.51 에서 제거" in state("R-T3-EXP-FILESYSTEM-REMOVED", e50)[1])
 check("--to-msvc 14.50: 제거 규칙의 단계도 1로 올리지 않음",
       V.rule_level(next(r for r in V.RULES if r["id"] == "R-T3-HASH-MAP"), e50) == 2)
 check("--to-msvc: c++23 은 14.52 부터, c++23preview 는 VS2022 의 14.43 부터(그 앞이면 입력 오류)",
@@ -121,7 +123,7 @@ os.makedirs(os.path.join(work, "R", "setup"))
 open(os.path.join(work, "R", "setup", "inst.iss"), "w").write('Source: "vcredist_x86.exe"; Filename: "msvcr90.dll"\n')
 rr = [x["item"] for x in V.redist_checks(os.path.join(work, "R"), ["setup/inst.iss", "bin/msvcr90.dll", "bin/mfc90u.dll", "bin/app.exe"])]
 check("옛 재배포 파일(msvcr90.dll, mfc90u.dll)과 그것을 부르는 설치 스크립트를 찾음",
-      "옛 재배포 파일(bin/msvcr90.dll)" in rr and "옛 재배포 파일(bin/mfc90u.dll)" in rr and any("inst.iss" in i for i in rr) and len(rr) == 3)
+      "옛 재배포 파일(bin/msvcr90.dll, VS2008 런타임)" in rr and "옛 재배포 파일(bin/mfc90u.dll, VS2008 런타임)" in rr and any("inst.iss" in i for i in rr) and len(rr) == 3)
 rows = {r[2]: r for r in V.coverage_rows(V.RULES)}
 check("커버리지 표: .vcxproj 변환, /Gm, 구 플랫폼, UCRT 배포가 '프로젝트 점검'으로 바뀜",
       rows["프로젝트 형식이 .vcxproj 로 바뀜"][3] == "프로젝트 점검" and rows["/Gm 등 옵션 사용 중단"][3] == "프로젝트 점검"

@@ -80,7 +80,7 @@ for rid, pos, neg in CASES:
         bad.append("%s(잡음 %d, 잘못 잡음 %d)" % (rid, n_pos, n_neg))
 print("새 규칙 %d개 시험. 어긋난 것: %s" % (len(CASES), ", ".join(bad) or "없음"))
 check("새 규칙 %d개: 잡아야 할 코드를 잡고 비슷한 다른 코드는 잡지 않음" % len(CASES), not bad and len(CASES) == 21)
-check("내장 규칙이 159개(0.16.1 의 135개 + 0.16.2 의 검토 반영 25개 - 설정 짝 2개 + 0.16.4 의 원본 컴파일 오류 1개)", len(V.RULES) == 159 and len({r["id"] for r in V.RULES}) == 159)
+check("내장 규칙이 160개(0.16.1 의 135개 + 0.16.2 의 검토 반영 25개 - 설정 짝 2개 + 0.16.4 의 원본 컴파일 오류 1개 + 0.16.5 의 MFC 근거 없음 1개)", len(V.RULES) == 160 and len({r["id"] for r in V.RULES}) == 160)
 
 # 자동 수정 결과
 h = hits("R-T2-AUTO-STORAGE", "auto int i;")[0]
