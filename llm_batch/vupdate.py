@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.16.11"
+VERSION = "0.16.12"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -2005,6 +2005,22 @@ def word_parts(name):
 # ============================================================================
 LOGRU = Log("M05.규칙")   # (0.16.10) 재처리의 LOGR 이 이 이름을 덮어 규칙 로그가 재처리(M10b)로 찍혔다
 
+# (0.16.12) 클래스 이름 뒤의 템플릿 인자(W<TAG>, W<TAG, X<Y>>. 세 겹까지, 괄호·중괄호·; 는 받지 않는다). 한정자(W<T>::)를 읽을 때 쓴다
+_TA = r"(?:\s*<(?:[^<>;{}()]|<(?:[^<>;{}()]|<[^<>;{}()]*>)*>)*>)?"
+_QUAL = r"(?:::\s*)?(?:[A-Za-z_]\w*" + _TA + r"\s*::\s*)*[A-Za-z_]\w*" + _TA   # (0.16.12) 한정자(마지막 '::' 앞까지)
+
+
+def _strip_targs(written):
+    """(0.16.12) 한정자 글에서 템플릿 인자와 공백을 뺀다(UI::W<T, X<Y>> -> UI::W)"""
+    t = written
+    for _ in range(4):
+        t2 = re.sub(r"<[^<>]*>", "", t)
+        if t2 == t:
+            break
+        t = t2
+    return re.sub(r"\s+", "", t)
+
+
 _NONSTDC = r"strdup|stricmp|strnicmp|strcmpi|memicmp|itoa|ltoa|ultoa|strlwr|strupr|getch|getche|kbhit|putch|wcsdup|wcsicmp|wcsnicmp"
 _STD17_REMOVED = r"auto_ptr|bind1st|bind2nd|ptr_fun|mem_fun|mem_fun_ref|random_shuffle|unary_function|binary_function"
 # (0.16.2) VS2013 에서 <math.h>, <stdlib.h> 에 들어온 C99 이름. 매크로 규칙(R-T2-C99-MATH-MACRO)과 함수 정의 규칙(R-T3-C99-MATH-FUNC)이 같이 쓴다
@@ -2438,7 +2454,7 @@ RULES = [
                  "그 멤버를 고정 크기 형식(__int32, __int64)으로 바꾸거나 읽고 쓸 때 변환한다."},
     {"id": "R-T1-MFC-NCHITTEST", "tier": "T1", "category": "MFC", "level": 1, "ext": "cpp", "detector": "mfc_sig", "when": {"since": 2005, "standing": True},
      "title": "OnNcHitTest 의 반환형 UINT -> LRESULT(VS2005 의 MFC 시그니처 변경, C2440)",
-     "pattern": r"\b(UINT)\s+(?:(?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)+)?OnNcHitTest\s*\(", "group": 1, "action": {"type": "replace", "text": "LRESULT"}},
+     "pattern": r"\b(UINT)\s+(?:(?:::\s*)?(?:[A-Za-z_]\w*" + _TA + r"\s*::\s*)+)?OnNcHitTest\s*\(", "group": 1, "action": {"type": "replace", "text": "LRESULT"}},
     {"id": "R-T1-MFC-ONTIMER", "tier": "T1", "category": "MFC", "level": 1, "ext": "cpp", "detector": "mfc_sig", "when": {"since": 2005, "standing": True},
      "title": "OnTimer 의 인자 UINT -> UINT_PTR(VS2005 의 MFC 시그니처 변경. x64 에서 C2440)",
      "pattern": r"\bOnTimer\s*\(\s*(UINT)\b(?!_PTR)(?=\s+[A-Za-z_]|\s*\))", "group": 1, "action": {"type": "replace", "text": "UINT_PTR"}},
@@ -2447,7 +2463,7 @@ RULES = [
      "pattern": r"\bOnActivateApp\s*\(\s*BOOL\s+\w*\s*,\s*(HTASK)\b", "group": 1, "action": {"type": "replace", "text": "DWORD"}},
     {"id": "R-T3-MFC-SIG-CHECK", "tier": "T3", "category": "MFC", "llm": False, "level": 1, "ext": "cpp", "detector": "mfc_sig", "mode": "hold",
      "when": {"since": 2005, "standing": True}, "risk": "높음",   # (0.16.5) 근거가 없어 자동으로 고치지 않은 곳
-     "pats": [(r"\b(UINT)\s+(?:(?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)+)?OnNcHitTest\s*\(", 1, None),
+     "pats": [(r"\b(UINT)\s+(?:(?:::\s*)?(?:[A-Za-z_]\w*" + _TA + r"\s*::\s*)+)?OnNcHitTest\s*\(", 1, None),
               (r"\bOnTimer\s*\(\s*(UINT)\b(?!_PTR)(?=\s+[A-Za-z_]|\s*\))", 1, None),
               (r"\bOnActivateApp\s*\(\s*BOOL\s+\w*\s*,\s*(HTASK)\b", 1, None)],
      "title": "MFC 처리 함수와 이름·인자가 같지만 MFC 클래스인지 확인하지 못해 고치지 않음(OnNcHitTest, OnTimer, OnActivateApp)",
@@ -5137,37 +5153,68 @@ _ITER_BASE_CLAUSE = re.compile(r"[:,]\s*(?:(?:public|protected|private|virtual)\
 def _iter_index(doc):
     """(0.16.10) 패키지 전체에서 std::iterator 상속에 기대는 곳(실행마다 한 번 모음).
     돌려주는 값: (클래스 밖 멤버 정의의 본문이 iterator 이름을 쓰거나 X::iterator 를 쓰는 클래스 X 의 짧은 이름 집합,
-                 std::iterator<…> 를 형식으로 쓰는(기반 목록이 아닌) 파일 집합)"""
+                 std::iterator<…> 를 형식으로 쓰는(기반 목록이 아닌) 파일 집합,
+                 (0.16.12) 클래스 밖 멤버 정의를 다 풀지 못한 클래스 {짧은 이름: 사유})
+    (0.16.12) 템플릿 클래스의 멤버 정의(It<T>::f, It<T, U>::operator*)도 그 클래스의 것으로 본다"""
     def collect(docs):
-        uses, std_rels = set(), set()
-        rx_def = re.compile(r"\b([A-Za-z_]\w*)\s*::\s*(?:operator\s*[^\s(]+|~?[A-Za-z_]\w*)\s*\(")
+        uses, std_rels, unsure = set(), set(), {}
+        rels = []
+        names = set()                                          # std::iterator 를 (유일하게) 상속한 패키지의 클래스 이름
         for d in docs:
+            rels.append(d.rel)
             code = d.code
-            if "iterator" not in code:
-                continue                                       # 두 검사 모두 iterator 글이 있어야 한다
-            uses.update(x.group(1) for x in re.finditer(r"\b([A-Za-z_]\w*)\s*::\s*iterator\b", code))
+            if "iterator" in code:
+                names.update(m.group(1) for m in re.finditer(r"\b(?:class|struct)\s+([A-Za-z_]\w*)\s*:\s*(?:public\s+)?std\s*::\s*iterator\s*<", code))
+                for x in re.finditer(r"\bstd\s*::\s*iterator\s*<", code):
+                    if not _ITER_BASE_CLAUSE.search(code[max(0, x.start() - 60):x.end()]):
+                        std_rels.add(d.rel)
+        if not names:
+            return uses, std_rels, unsure
+        alt = "|".join(sorted(re.escape(n) for n in names))
+        rx_def = re.compile(r"\b(%s)%s\s*::\s*(?:operator\s*[^\s(]+|~?[A-Za-z_]\w*)\s*\(" % (alt, _TA))
+        rx_use = re.compile(r"\b(%s)%s\s*::\s*iterator\b" % (alt, _TA))
+        ctx = _DET.get("ctx")
+        for rel in rels:                                       # 둘째 훑기: 그 클래스 이름이 든 파일만(멤버 정의가 iterator 글 없이 있을 수 있다)
+            try:
+                d = get_doc(ctx, rel) if ctx is not None else next(x for x in _pkg_docs(doc) if x.rel == rel)
+            except Exception:
+                continue
+            code = d.code
+            if not any(n in code for n in names):
+                continue
+            uses.update(x.group(1) for x in rx_use.finditer(code))
             for x in rx_def.finditer(code):
                 k = _paren_close(code, x.end() - 1)
-                # (0.16.9) noexcept(false), throw(), -> 반환형 등도 정의로. (0.16.11) 함수 try 블록의 catch 본문까지 본다
-                if k >= 0 and any(_iter_name_used(code[o + 1:c]) for o, c in _def_body_spans(code, k)):
+                if k < 0:
+                    continue
+                st_, spans = _def_scan(code, k)
+                if st_ == "none":
+                    continue
+                if st_ == "unsure":                            # (0.16.12) 중첩 noexcept, decltype 반환형, 매크로: 정의를 다 풀지 못함
+                    unsure.setdefault(x.group(1), "%s:%d 의 클래스 밖 멤버 정의를 다 풀지 못함(중첩 noexcept·decltype 반환형·매크로 등)"
+                                      % (d.rel, d.line_of(x.start())))
+                # (0.16.9) noexcept(false), throw(), -> 반환형. (0.16.11) 함수 try 블록의 catch 본문. (0.16.12) 생성자 초기화 목록
+                if any(_iter_name_used(code[o + 1:c]) for o, c in spans):
                     uses.add(x.group(1))
-            for x in re.finditer(r"\bstd\s*::\s*iterator\s*<", code):
-                if not _ITER_BASE_CLAUSE.search(code[max(0, x.start() - 60):x.end()]):
-                    std_rels.add(d.rel)
-        return uses, std_rels
+        return uses, std_rels, unsure
     return _pkg_cached(doc, "iter_uses", collect)
 
 
 def _iter_used_elsewhere(doc, cls, header):
-    """(0.16.8) std::iterator 를 상속한 클래스 cls 의 기반 형식에 이 클래스 본문 밖이 기대는가(패키지 전체를 본다)
-    - 클래스 밖의 멤버 함수 정의(cls::f(…) { … }, cls::operator++ 등)의 본문이 iterator 이름을 쓴다
+    """(0.16.8) std::iterator 를 상속한 클래스 cls 의 기반 형식에 이 클래스 본문 밖이 기대는가(패키지 전체를 본다). 돌려주는 값: 사유('' 면 아님)
+    - 클래스 밖의 멤버 함수 정의(cls::f(…) { … }, cls<T>::operator++ 등)의 본문·catch 본문·초기화 목록이 iterator 이름을 쓴다
     - 어디서든 cls::iterator(물려받은 이름)를 쓴다
     - 클래스가 헤더에 있고 다른 파일이 std::iterator<…> 를 형식으로 쓴다(그 헤더의 클래스를 기반 포인터로 바꿀 수 있다. 어느 클래스의 것인지 못 가린다)
+    - (0.16.12) 클래스 밖 멤버 정의를 다 풀지 못했다(중첩 noexcept, decltype 반환형 등): 자동으로 바꾸지 않고 사용자 확인으로 넘긴다
     (0.16.10) 패키지는 실행마다 한 번만 훑는다(_iter_index)"""
-    uses, std_rels = _iter_index(doc)
+    uses, std_rels, unsure = _iter_index(doc)
     if cls in uses:
-        return True
-    return bool(header and any(r != doc.rel for r in std_rels))
+        return "클래스 밖에서 물려받은 이름 iterator 를 씀"
+    if cls in unsure:
+        return unsure[cls]
+    if header and any(r != doc.rel for r in std_rels):
+        return "다른 파일이 std::iterator<…> 를 형식으로 씀"
+    return ""
 
 
 def _det_iterator_base(rule, doc, env=None):
@@ -5371,31 +5418,123 @@ def _mfc_resolve(doc, spans, pos, written, mfc, allq):
     return None
 
 
-_DEF_TRAILER_RE = re.compile(r"(?:\s*(?:const|volatile|override|final|&&|&|noexcept(?:\s*\((?:[^()]|\([^()]*\))*\))?|"
-                             r"throw\s*\((?:[^()]|\([^()]*\))*\)|->\s*[^{;=()]+?|__\w+))*\s*(?:try\s*)?\{")
+_DEF_SIMPLE_KW = {"const", "volatile", "override", "final", "mutable"}
+_RX_IDENT = re.compile(r"[A-Za-z_]\w*")
 
 
-def _def_body_open(code, k):
-    """(0.16.9) code[k] 가 인자 목록의 닫는 ')' 일 때, 함수 정의면 본문의 '{' 자리, 아니면 -1.
-    ')' 와 '{' 사이의 const, volatile, &, &&, noexcept, noexcept(…), throw(…), override, final, -> 반환형, __호출규약, try 를 건너뛴다"""
-    m = _DEF_TRAILER_RE.match(code, k + 1, min(len(code), k + 600))
-    return m.end() - 1 if m else -1
+def _def_scan(code, k, limit=800):
+    """(0.16.12) code[k] 가 인자 목록의 닫는 ')' 일 때, 그 뒤를 읽어 함수 정의인지 가린다.
+    돌려주는 값: (상태, 본문들). 상태: "def"(정의), "unsure"(정의로 보이나 뒤를 다 풀지 못함), "none"(정의 아님: 호출, 선언, = default 등).
+    본문들: [('{', '}')] 정의의 본문, 함수 try 블록이면 이어지는 catch 본문들, 생성자의 초기화 목록은 (':' 자리, '{' 자리).
+    ')' 와 '{' 사이의 const, volatile, override, final, &, &&, try, noexcept, noexcept(…), throw(…), -> 반환형, __호출규약 을 읽는다.
+    괄호 짝을 끝까지 따라가므로 noexcept(noexcept(probe())), -> decltype(0) 도 정의로 찾지만, 이렇게 겹친 괄호(중첩 noexcept·throw,
+    반환형의 decltype 등)나 모르는 이름(매크로)이 있으면 "unsure" 로 돌려준다: 자동 수정을 보류하고 사용자 확인으로 넘기는 데 쓴다"""
+    n = min(len(code), k + 1 + limit)
+    i, unsure, had_try, init = k + 1, False, False, None
 
-
-def _def_body_spans(code, k):
-    """(0.16.11) code[k] 가 인자 목록의 닫는 ')' 인 함수 정의의 본문들 [('{', '}')]. 정의가 아니면 [].
-    함수 try 블록(f() try { … } catch (…) { … } catch (…) { … })이면 뒤에 이어지는 catch 본문들도 넣는다"""
-    o = _def_body_open(code, k)
-    if o < 0:
-        return []
+    def skip_group(j):
+        """code[j] 가 '(' 일 때 짝 ')' 다음 자리와 안에 괄호가 또 있는지. 짝이 없으면 (-1, False)"""
+        d, q = 0, j
+        while q < n:
+            if code[q] == "(":
+                d += 1
+            elif code[q] == ")":
+                d -= 1
+                if d == 0:
+                    return q + 1, "(" in code[j + 1:q]
+            elif code[q] in "{};":
+                return -1, False
+            q += 1
+        return -1, False
+    while i < n:
+        ch = code[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "{":
+            break
+        if ch in ";=,)}]":
+            return "none", []
+        if code.startswith("->", i):                           # 뒤에 쓴 반환형: '{' 나 ';' 까지
+            j, d = i + 2, 0
+            while j < n:
+                c = code[j]
+                if c in "(<[":
+                    d += 1
+                    unsure = unsure or c == "("                # decltype(…), 함수 형식
+                elif c in ")>]":
+                    d -= 1
+                elif d <= 0 and c in "{;=":
+                    break
+                j += 1
+            i = j
+            continue
+        if ch == ":" and not code.startswith("::", i):        # 생성자의 초기화 목록: '{' 까지(멤버{…} 꼴의 중괄호 초기화는 건너뛴다)
+            j, d = i + 1, 0
+            while j < n:
+                c = code[j]
+                if c in "([":
+                    d += 1
+                elif c in ")]":
+                    d -= 1
+                elif c == ";" and d == 0:
+                    return "none", []
+                elif c == "{" and d == 0:
+                    prev = code[i + 1:j].rstrip()[-1:]
+                    if prev and (prev.isalnum() or prev in "_>"):
+                        cl = _brace_close(code, j)
+                        if cl < 0:
+                            return "none", []
+                        j = cl + 1
+                        continue
+                    break
+                j += 1
+            init = (i, j)
+            i = j
+            continue
+        if ch == "&":
+            i += 2 if code.startswith("&&", i) else 1
+            continue
+        m = _RX_IDENT.match(code, i)
+        if m:
+            w, i = m.group(0), m.end()
+            if w == "try":
+                had_try = True
+                continue
+            if w in _DEF_SIMPLE_KW:
+                continue
+            j = i
+            while j < n and code[j].isspace():
+                j += 1
+            if j < n and code[j] == "(":
+                e, nested = skip_group(j)
+                if e < 0:
+                    return "none", []
+                if w in ("noexcept", "throw"):
+                    unsure = unsure or nested                  # noexcept(noexcept(…)), throw(f(…)): 겹친 괄호
+                else:
+                    unsure = True                              # 매크로(…), __declspec(…) 등
+                i = e
+                continue
+            if w == "noexcept" or w.startswith("__"):
+                continue                                       # noexcept, __stdcall 같은 이름
+            unsure = True                                      # 모르는 이름(매크로일 수 있다)
+            continue
+        unsure = True                                          # 모르는 글자([[…]] 등)
+        i += 1
+    else:
+        return "none", []
+    o = i
     c = _brace_close(code, o)
     if c <= o:
-        return []
+        return "none", []
     spans = [(o, c)]
-    if re.search(r"\btry\s*$", code[k + 1:o]):
-        p = c + 1
+    if init is not None:
+        spans.append(init)
+    if had_try:                                                # 함수 try 블록: 이어지는 catch 본문들
+        p_ = c + 1
         while True:
-            m = re.compile(r"\s*catch\s*\(").match(code, p, min(len(code), p + 200))
+            m = re.compile(r"\s*catch\s*\(").match(code, p_, min(len(code), p_ + 200))
             if not m:
                 break
             pc = _paren_close(code, m.end() - 1)
@@ -5407,8 +5546,20 @@ def _def_body_spans(code, k):
             if c2 <= o2:
                 break
             spans.append((o2, c2))
-            p = c2 + 1
-    return spans
+            p_ = c2 + 1
+    return ("unsure" if unsure else "def"), spans
+
+
+def _def_body_open(code, k):
+    """(0.16.9) code[k] 가 인자 목록의 닫는 ')' 일 때, 함수 정의면 본문의 '{' 자리, 아니면 -1. (0.16.12) _def_scan 으로(정의로 보이면 unsure 도)"""
+    st, spans = _def_scan(code, k)
+    return spans[0][0] if st != "none" else -1
+
+
+def _def_body_spans(code, k):
+    """(0.16.11) 함수 정의의 본문들(catch 본문, 초기화 목록 포함). 정의가 아니면 []. (0.16.12) _def_scan 으로"""
+    st, spans = _def_scan(code, k)
+    return spans if st != "none" else []
 
 
 _MFC_SIG_NEW = {   # (0.16.8) MFC 처리 함수의 새 시그니처(이미 바꾼 선언·정의)
@@ -5437,7 +5588,7 @@ def _mfc_sites(doc, name, allq):
     클래스 본문의 선언(직접 멤버)과 클래스 밖의 정의('Class::name(…) {', noexcept 등 포함)를 모은다. 호출(Base::name(x);)은 뺀다"""
     def collect(docs):
         out = []
-        rx_def = re.compile(r"((?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)*[A-Za-z_]\w*)\s*::\s*(%s)\s*\(" % re.escape(name))
+        rx_def = re.compile(r"(%s)\s*::\s*(%s)\s*\(" % (_QUAL, re.escape(name)))   # (0.16.12) W<T>::, NS::W<A, B<C>>:: 도
         rx_decl = re.compile(r"\b%s\s*\(" % re.escape(name))
         for d in docs:
             code = d.code
@@ -5459,15 +5610,26 @@ def _mfc_sites(doc, name, allq):
                     t, off = snip(o + 1 + x.start())
                     out.append({"cls": "::".join(sc + [n_]), "short": n_, "snip": t, "off": off})
             for x in rx_def.finditer(code):
-                written = re.sub(r"\s+", "", x.group(1))
+                written = _strip_targs(x.group(1))            # (0.16.12) 템플릿 인자를 빼고 클래스로 푼다
                 k = _paren_close(code, x.end() - 1)
-                if k < 0 or _def_body_open(code, k) < 0:
-                    continue                                   # (0.16.9) noexcept 등이 붙은 정의도 정의로. 호출은 뺀다
+                st_, _sp = _def_scan(code, k) if k >= 0 else ("none", [])
+                if st_ == "none":
+                    continue                                   # (0.16.9) 호출(Base::name(x);)은 뺀다
                 res = _mfc_resolve_q(d, sp, x.start(), written, allq)
                 if res == "":
                     continue                                   # 패키지 밖 클래스(CWnd::OnTimer 등)
                 t, off = snip(x.start(2))
-                out.append({"cls": res, "short": written.split("::")[-1], "snip": t, "off": off})
+                hd = code[max(code.rfind(";", 0, x.start()), code.rfind("}", 0, x.start()), code.rfind("{", 0, x.start())) + 1:x.start()]
+                unsure = st_ == "unsure" or bool(re.search(r"\btemplate\s*<\s*>", hd))   # (0.16.12) 뒤를 다 풀지 못함, 명시적 특수화의 멤버
+                out.append({"cls": res, "short": written.split("::")[-1], "snip": t, "off": off, "unsure": unsure})
+            # 한정자를 읽지 못한 정의(W<(N>1)>::, W<sizeof(T)>:: 등): 어느 클래스의 것인지 모른다
+            got = {x.start(2) for x in rx_def.finditer(code)}
+            for x in re.finditer(r"::\s*(%s)\s*\(" % re.escape(name), code):
+                if x.start(1) in got:
+                    continue
+                k = _paren_close(code, x.end() - 1)
+                if k >= 0 and _def_scan(code, k)[0] != "none":
+                    out.append({"cls": None, "short": "*", "snip": "", "off": -1, "unsure": True})   # (0.16.12) 이 이름의 짝 확인은 모두 보류
         return out
     return _pkg_cached(doc, "mfc_sites_" + name, collect)
 
@@ -5485,6 +5647,9 @@ def _mfc_pair_ok(doc, pats, cls, name, allq):
     short = cls.split("::")[-1]
     ok = True
     for s_ in _mfc_sites(doc, name, allq):
+        if s_["short"] == "*":
+            ok = False                                         # (0.16.12) 한정자를 읽지 못한 정의가 있다: 어느 클래스의 것인지 몰라 보류
+            break
         if s_["short"] != short:
             continue
         if s_["cls"] is None:
@@ -5492,6 +5657,9 @@ def _mfc_pair_ok(doc, pats, cls, name, allq):
             break
         if s_["cls"] != cls:
             continue
+        if s_.get("unsure"):
+            ok = False                                         # (0.16.12) 정의를 다 풀지 못함(중첩 noexcept, decltype 반환형, 매크로, 명시적 특수화): 보류
+            break
         t, off = s_["snip"], s_["off"]
         hit = any(y.start() <= off < y.end() for pat, _g, _a in pats for y in _rx(pat).finditer(t))
         if not hit and name in _MFC_SIG_NEW:                   # 이미 새 꼴인 선언·정의(LRESULT, UINT_PTR, DWORD)도 짝이 맞는다
@@ -5524,11 +5692,11 @@ def _det_mfc_sig(rule, doc, env=None):
             nm = re.search(r"\bOn\w+\s*\(", doc.code[m.start():m.end()])
             name_at = m.start() + (nm.start() if nm else 0)   # (0.16.7) 이 일치의 함수 이름 자리
             st0 = max(doc.code.rfind(";", 0, name_at), doc.code.rfind("{", 0, name_at), doc.code.rfind("}", 0, name_at), name_at - 400) + 1
-            q = re.search(r"((?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)*[A-Za-z_]\w*)\s*::\s*$", doc.code[st0:name_at])   # (0.16.7) 이름 바로 앞의 Class:: 만. (0.16.9) 앞 줄에 있어도(줄을 나눈 정의)
+            q = re.search(r"(%s)\s*::\s*$" % _QUAL, doc.code[st0:name_at])   # (0.16.7) 이름 바로 앞의 Class:: 만. (0.16.9) 앞 줄에 있어도. (0.16.12) W<T>:: 도
             own = [(o, c) for n, _b, o, c in spans if o < m.start() < c]
             cls = None                                     # (0.16.8) 이 함수가 속한 클래스의 정규화된 이름(선언·정의 짝 확인에 쓴다)
             if q:
-                written = re.sub(r"\s+", "", q.group(1))
+                written = _strip_targs(q.group(1))            # (0.16.12) 템플릿 인자를 뺀다
                 ok = bool(_mfc_resolve(doc, sspans, m.start(), written, mfc, allq))   # 정의: Class:: 의 클래스(0.16.6 이름공간 포함)
                 cls = _mfc_resolve_q(doc, sspans, m.start(), written, allq) if ok else None
             elif own:
