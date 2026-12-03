@@ -140,7 +140,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.16.8"
+VERSION = "0.16.9"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -5105,16 +5105,9 @@ def _iter_used_elsewhere(doc, cls, header):
         if re.search(r"\b%s\s*::\s*iterator\b" % re.escape(cls), code):
             return True
         for x in defs.finditer(code):
-            k, dep = x.end() - 1, 0
-            while k < len(code):
-                dep += code[k] == "("
-                dep -= code[k] == ")"
-                if dep == 0:
-                    break
-                k += 1
-            mm = re.match(r"\s*(?:const\s*)?(?:noexcept\s*)?\{", code[k + 1:k + 80])
-            if mm:
-                o = k + 1 + mm.end() - 1
+            k = _paren_close(code, x.end() - 1)
+            o = _def_body_open(code, k) if k >= 0 else -1    # (0.16.9) noexcept(false), throw(), -> 반환형 등도 정의로 본다
+            if o >= 0:
                 c = _brace_close(code, o)
                 if c > o and _iter_name_used(code[o + 1:c]):
                     return True
@@ -5326,6 +5319,17 @@ def _mfc_resolve(doc, spans, pos, written, mfc, allq):
     return None
 
 
+_DEF_TRAILER_RE = re.compile(r"(?:\s*(?:const|volatile|override|final|&&|&|noexcept(?:\s*\((?:[^()]|\([^()]*\))*\))?|"
+                             r"throw\s*\((?:[^()]|\([^()]*\))*\)|->\s*[^{;=()]+?|__\w+))*\s*(?:try\s*)?\{")
+
+
+def _def_body_open(code, k):
+    """(0.16.9) code[k] 가 인자 목록의 닫는 ')' 일 때, 함수 정의면 본문의 '{' 자리, 아니면 -1.
+    ')' 와 '{' 사이의 const, volatile, &, &&, noexcept, noexcept(…), throw(…), override, final, -> 반환형, __호출규약, try 를 건너뛴다"""
+    m = _DEF_TRAILER_RE.match(code, k + 1, min(len(code), k + 600))
+    return m.end() - 1 if m else -1
+
+
 _MFC_SIG_NEW = {   # (0.16.8) MFC 처리 함수의 새 시그니처(이미 바꾼 선언·정의)
     "OnNcHitTest": r"\bLRESULT\s+(?:(?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)+)?OnNcHitTest\s*\(",
     "OnTimer": r"\bOnTimer\s*\(\s*UINT_PTR\b",
@@ -5368,15 +5372,9 @@ def _mfc_pair_ok(doc, pats, cls, name, allq):
             written = re.sub(r"\s+", "", x.group(1))
             if written.split("::")[-1] != short:
                 continue
-            k, dep = x.end() - 1, 0
-            while k < len(code):                           # 짝 ')' 뒤가 '{' 인 것만 정의(Base::OnTimer(n); 같은 호출은 뺀다)
-                dep += code[k] == "("
-                dep -= code[k] == ")"
-                if dep == 0:
-                    break
-                k += 1
-            if not re.match(r"\s*(?:const\s*)?\{", code[k + 1:k + 64]):
-                continue
+            k = _paren_close(code, x.end() - 1)            # 짝 ')' 뒤가 정의 본문 '{' 인 것만(Base::OnTimer(n); 같은 호출은 뺀다)
+            if k < 0 or _def_body_open(code, k) < 0:
+                continue                                   # (0.16.9) noexcept, noexcept(…), throw(), override 등이 붙은 정의도 정의로 본다
             res = _mfc_resolve_q(d, sp, x.start(), written, allq)
             if res is None:
                 return False                               # 같은 짧은 이름의 클래스가 여럿: 이 정의가 cls 의 것인지 모른다
@@ -5409,7 +5407,8 @@ def _det_mfc_sig(rule, doc, env=None):
             line = doc.code[la:lb]
             nm = re.search(r"\bOn\w+\s*\(", doc.code[m.start():m.end()])
             name_at = m.start() + (nm.start() if nm else 0)   # (0.16.7) 이 일치의 함수 이름 자리
-            q = re.search(r"((?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)*[A-Za-z_]\w*)\s*::\s*$", doc.code[la:name_at])   # (0.16.7) 이름 바로 앞의 Class:: 만(같은 줄 앞 함수의 것은 보지 않는다)
+            st0 = max(doc.code.rfind(";", 0, name_at), doc.code.rfind("{", 0, name_at), doc.code.rfind("}", 0, name_at), name_at - 400) + 1
+            q = re.search(r"((?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)*[A-Za-z_]\w*)\s*::\s*$", doc.code[st0:name_at])   # (0.16.7) 이름 바로 앞의 Class:: 만. (0.16.9) 앞 줄에 있어도(줄을 나눈 정의)
             own = [(o, c) for n, _b, o, c in spans if o < m.start() < c]
             cls = None                                     # (0.16.8) 이 함수가 속한 클래스의 정규화된 이름(선언·정의 짝 확인에 쓴다)
             if q:
@@ -7930,7 +7929,7 @@ def build_error_scan(ctx):
             drive = re.match(r"^[A-Za-z]:[\\/]", dg["file"]) is not None and not sys.platform.startswith("win")   # 다른 OS 의 절대 경로(시험)
             frel = None if drive else _pkg_rel(ctx, dg["file"], os.path.dirname(src), real)   # (0.16.6) 대소문자를 패키지의 이름으로
             fab = dg["file"]                                   # 패키지 밖 파일은 진단의 경로 그대로 적는다
-            key = (frel or fab, dg["line"], code)
+            key = (frel or fab, dg["line"], code, _diag_msg_key(dg["msg"]))   # (0.16.9) 같은 줄·같은 코드라도 메시지가 다르면 다른 진단
             if frel and key + (rel,) not in seen_tu:           # (0.16.7) 번역 단위마다 센다(같은 헤더 오류가 여러 번역 단위에서 난다)
                 seen_tu.add(key + (rel,))
                 tck = (frel, code, _diag_msg_key(dg["msg"]), rel)
@@ -8023,12 +8022,13 @@ def build_error_recheck(ctx):
     rows = ctx.store.q("SELECT id, path, line, detail, note FROM issues WHERE rule_id='R-T3-BUILD-ERR' AND status='fixed'")
     if not rows:
         return []
-    info = {(rel, e["line"], e["code"]): e for rel, es in ctx.build_errors.items() for e in es}
+    info = OrderedDict()                                       # (0.16.9) (파일, 줄) -> 그 줄의 원본 진단들(같은 줄·같은 코드라도 메시지가 다르면 따로)
+    for rel, es in ctx.build_errors.items():
+        for e in es:
+            info.setdefault((rel, e["line"]), []).append(e)
     by_tu = OrderedDict()
     for r in rows:
-        code = (r["detail"] or "").split(":", 1)[0].strip()
-        e = info.get((r["path"], r["line"], code))
-        if e is not None:
+        for e in info.get((r["path"], r["line"]), []):          # 이슈 하나가 그 줄의 진단을 모두 맡는다(검출이 한 줄을 한 번만 보낸다)
             for tu in (e.get("tus") or [e["tu"]]):             # (0.16.7) 헤더 오류는 그것이 난 번역 단위를 모두 다시 컴파일한다
                 by_tu.setdefault(tu, []).append((r, e))
     merged = ctx.p("work", "merged")
@@ -8037,6 +8037,9 @@ def build_error_recheck(ctx):
     tucounts = getattr(ctx, "build_err_tucounts", {}) or {}
     tulocs = getattr(ctx, "build_err_tulocs", {}) or {}
     lmap_cache = {}
+    loc_idx = {}                                               # (0.16.9) (파일, 코드, 번역 단위) -> 원본의 [(줄, 메시지)]
+    for (f_, c_, mk_, t_), lns in tulocs.items():
+        loc_idx.setdefault((f_, c_, t_), []).extend((ln, mk_) for ln in lns)
     left, notdone, marked, noted = [], [], set(), set()
     for tu, items in by_tu.items():
         src = os.path.join(merged, *tu.split("/"))
@@ -8072,6 +8075,40 @@ def build_error_recheck(ctx):
                             ((note0 + " / 재확인 못함(번역 단위 %s 를 다시 컴파일하지 못함: %s)" % (tu, short)).strip(" /"), r["id"]))
                 notdone.append((r["path"], r["line"], e["code"], "%s: %s" % (tu, short)))
             continue
+        if tulocs:                                             # (0.16.8) 건수가 아니라 자리로 가린다. (0.16.9) 코드로 묶고 메시지는 같은 자리의 동점을 가를 때만
+            now2 = {}
+            for dg in diags:
+                rel = _pkg_rel_merged(ctx, dg["file"], os.path.dirname(src), merged, real)
+                if rel:
+                    now2.setdefault((rel, dg["code"]), []).append(dg)
+            fc = OrderedDict()
+            for r, e in items:
+                g = fc.setdefault((r["path"], e["code"]), {"fixed": OrderedDict(), "own": set()})
+                lst = g["fixed"].setdefault(r["line"], [])
+                if all(x["id"] != r["id"] for x in lst):
+                    lst.append(r)
+                g["own"].add((e["line"], (e.get("tu_keys") or {}).get(tu, e["key"])))
+            where = "" if len(by_tu) == 1 else " 번역 단위 %s 에서" % tu
+            for (path, code), g in fc.items():
+                if path not in lmap_cache:
+                    lmap_cache[path] = _orig_to_merged_ranges(ctx, path, merged)
+                sure_lines, unexplained = _recheck_by_location(lmap_cache[path], loc_idx.get((path, code, tu), []), g["own"],
+                                                               set(g["fixed"]), now2.get((path, code), []))
+                for ln, rs in g["fixed"].items():
+                    if ln not in sure_lines and not unexplained:
+                        continue
+                    if ln in sure_lines:
+                        why2 = "고친 뒤에도%s 같은 오류(%s)가 이 자리에 남음(메시지가 바뀌었어도 같은 자리·같은 코드면 남은 것으로 본다)" % (where, code)
+                    else:
+                        why2 = ("%s 같은 오류(%s) %d건이 원본의 어느 자리에서 온 것인지 가리지 못함. 확인 필요" % (where.strip(), code, unexplained)).strip()
+                    for r in rs:
+                        if r["id"] in marked:
+                            continue
+                        marked.add(r["id"])
+                        ctx.store.x("UPDATE issues SET status='manual', note=? WHERE id=?",
+                                    (why2 + ". 고친 글은 새 오류가 없어 그대로 두었다", r["id"]))
+                        left.append((r["path"], r["line"], code))
+            continue
         now = {}
         for dg in diags:
             rel = _pkg_rel_merged(ctx, dg["file"], os.path.dirname(src), merged, real)
@@ -8083,28 +8120,6 @@ def build_error_recheck(ctx):
             groups.setdefault((r["path"], e["code"], tk), []).append((r, e))
         for key, its in groups.items():
             remain = now.get(key, [])
-            locs = tulocs.get(key + (tu,))
-            if locs is not None:                               # (0.16.8) 건수가 아니라 자리로 가린다
-                if key[0] not in lmap_cache:
-                    lmap_cache[key[0]] = _orig_to_merged_ranges(ctx, key[0], merged)
-                sure, unexplained = _recheck_by_location(lmap_cache[key[0]], locs, its, remain)
-                if not sure and not unexplained:
-                    continue
-                code0 = its[0][1]["code"]
-                where = "" if len(by_tu) == 1 else " 번역 단위 %s 에서" % tu
-                sure_ids = {r["id"] for r, _e in sure}
-                for r, e in its:
-                    if r["id"] in marked or not (r["id"] in sure_ids or unexplained):
-                        continue
-                    if r["id"] in sure_ids:
-                        why2 = "고친 뒤에도%s 같은 오류(%s)가 이 자리에 남음" % (where, code0)
-                    else:
-                        why2 = ("%s 같은 오류(%s) %d건이 원본의 어느 자리에서 온 것인지 가리지 못함. 확인 필요" % (where.strip(), code0, unexplained)).strip()
-                    marked.add(r["id"])
-                    ctx.store.x("UPDATE issues SET status='manual', note=? WHERE id=?",
-                                (why2 + ". 고친 글은 새 오류가 없어 그대로 두었다", r["id"]))
-                    left.append((r["path"], r["line"], e["code"]))
-                continue
             orig = tucounts.get(key + (tu,))                   # (0.16.7) 이 번역 단위에서의 원본 건수(0.16.7 의 기록: 자리 없음)
             if orig is None:
                 orig = counts.get(key, len(its))               # 0.16.6 의 기록(번역 단위별 건수 없음)
@@ -8170,33 +8185,39 @@ def _orig_to_merged_ranges(ctx, rel, merged):
     return out
 
 
-def _recheck_by_location(rng, locs, its, remain):
-    """(0.16.8) 고친 뒤 남은 진단(remain)을 원본의 자리(locs: 이 번역 단위의 같은 (파일, 코드, 메시지)의 원본 줄, 고치지 않은 것 포함)로 되짚는다.
-    남은 진단이 고친 이슈의 자리에서 왔으면 그 이슈는 남은 것이다(sure). 고치지 않은 자리에서 왔으면 그것으로 설명된다(한 자리에 하나씩).
-    어느 자리에서도 오지 않았으면 가리지 못한 것이다(unexplained 건수). 고치지 않은 오류가 다른 수정으로 없어져도 건수로 메우지 않는다.
-    돌려주는 값: ([(이슈, 항목)], 가리지 못한 건수)"""
-    fixed = {}
-    for r, e in its:
-        fixed.setdefault(e["line"], []).append((r, e))
+def _recheck_by_location(rng, originals, own, fixed_lines, remain):
+    """(0.16.8) 고친 뒤 남은 진단(remain: 이 번역 단위의 같은 (파일, 코드))을 원본 자리로 되짚는다.
+    originals: 그 (파일, 코드)의 원본 [(줄, 메시지)](고치지 않은 것 포함), own: 고친 이슈가 맡은 원본 [(줄, 메시지)], fixed_lines: 고친 이슈의 줄.
+    (0.16.9) 메시지로 묶지 않는다. 남은 진단 하나마다
+      1) 고치지 않은 원본 가운데 같은 메시지가 그 자리(원본 줄의 결과본 범위)에 있으면 그것으로 설명된다(한 자리에 하나씩)
+      2) 아니면 고친 이슈의 자리에서 왔으면 그 이슈가 남은 것이다(메시지가 바뀌었어도: 고친 글이 오류 문구만 바꾼 것)
+      3) 아니면 고치지 않은 원본이 그 자리에 있으면 그것의 문구가 바뀐 것으로 본다
+      4) 어디에서도 오지 않았으면 가리지 못한 것이다
+    고치지 않은 같은 오류가 다른 수정으로 없어져도 건수로 메우지 않는다. 돌려주는 값: (남은 고친 줄 집합, 가리지 못한 건수)"""
     avail = {}
-    for ln in locs:
-        if ln not in fixed:
-            avail[ln] = avail.get(ln, 0) + 1
-    sure, seen_ids, unexplained = [], set(), 0
+    for o in originals:
+        if o not in own:
+            avail[o] = avail.get(o, 0) + 1
+
+    def inr(ol, L):
+        if not rng:
+            return ol == L
+        r_ = rng.get(ol)
+        return r_ is not None and r_[0] <= L <= r_[1]
+    sure, unexplained = set(), 0
     for d in remain:
-        L = d["line"]
-        cand = [ol for ol in set(locs) | set(fixed) if rng.get(ol) is not None and rng[ol][0] <= L <= rng[ol][1]] if rng else \
-            [ol for ol in set(locs) | set(fixed) if ol == L]
-        fx = [x for ol in cand if ol in fixed for x in fixed[ol]]
-        if fx:
-            for r, e in fx:
-                if r["id"] not in seen_ids:
-                    seen_ids.add(r["id"])
-                    sure.append((r, e))
+        L, k = d["line"], _diag_msg_key(d.get("msg"))
+        c1 = [o for o in sorted(avail) if avail[o] > 0 and o[1] == k and inr(o[0], L)]
+        if c1:
+            avail[c1[0]] -= 1
             continue
-        un = [ol for ol in sorted(cand) if avail.get(ol, 0) > 0]
-        if un:
-            avail[un[0]] -= 1
+        fx = [ln for ln in fixed_lines if inr(ln, L)]
+        if fx:
+            sure.update(fx)
+            continue
+        c3 = [o for o in sorted(avail) if avail[o] > 0 and inr(o[0], L)]
+        if c3:
+            avail[c3[0]] -= 1
             continue
         unexplained += 1
     return sure, unexplained
@@ -8235,26 +8256,39 @@ def _det_build_error(rule, doc, env=None):
         others = [r for r in ctx.store.q("SELECT line, start, end, tier FROM issues WHERE path=?", (doc.rel,)) if r["tier"] != "T0"]
     except Exception:
         others = []
-    hits, used = [], set()
+    hits = []
+    by_line = OrderedDict()                                   # (0.16.9) 한 줄의 진단을 모두 한 이슈로(같은 줄·같은 코드의 다른 메시지, 다른 코드)
     for e in errs:
-        if e["line"] in used:
+        by_line.setdefault(e["line"], []).append(e)
+    for line_no, es in by_line.items():
+        keep = []
+        for e in es:
+            nm = re.search(r"'([A-Za-z_]\w*)'", e["msg"])
+            if nm is not None and any(o["line"] == e["line"] and (re.search(r"\b%s\b" % re.escape(nm.group(1)), doc.text[o["start"]:o["end"]])) for o in others):
+                continue                               # (0.16.5) 같은 원인을 다른 규칙이 맡는다(설정 안내와 줄만 같은 것은 보낸다)
+            keep.append(e)
+        if not keep:
             continue
-        nm = re.search(r"'([A-Za-z_]\w*)'", e["msg"])
-        if nm is not None and any(o["line"] == e["line"] and (re.search(r"\b%s\b" % re.escape(nm.group(1)), doc.text[o["start"]:o["end"]])) for o in others):
-            continue                                   # (0.16.5) 같은 원인을 다른 규칙이 맡는다(설정 안내와 줄만 같은 것은 보낸다)
         try:
-            a, b = doc.line_span(e["line"])
+            a, b = doc.line_span(line_no)
         except Exception:
             continue
         txt = doc.text[a:b]
         lead = len(txt) - len(txt.lstrip())
         if not txt.strip():
             continue
-        used.add(e["line"])
-        hint = _BUILD_LLM_ERR.get(e["code"]) or _BUILD_LLM_WARN.get(e["code"]) or ""
-        more = sorted({m_ for m_ in (e.get("tu_msgs") or {}).values() if m_ != e["msg"]})   # (0.16.8) 다른 번역 단위에서의 다른 메시지
-        msg = e["msg"] + ("" if not more else " (다른 번역 단위에서: %s)" % " / ".join(more)[:300])
-        hits.append({"start": a + lead, "end": b, "detail": "%s: %s | 고치는 방법: %s" % (e["code"], msg, hint)})
+        e0 = keep[0]
+        msgs = []
+        for e in keep:                                 # 첫 코드의 메시지들(번역 단위별 메시지 포함), 다른 코드는 [코드] 메시지
+            for m_ in [e["msg"]] + sorted((e.get("tu_msgs") or {}).values()):
+                t_ = m_ if e["code"] == e0["code"] else "[%s] %s" % (e["code"], m_)
+                if t_ not in msgs:
+                    msgs.append(t_)
+        hint = _BUILD_LLM_ERR.get(e0["code"]) or _BUILD_LLM_WARN.get(e0["code"]) or ""
+        more_hints = ["[%s] %s" % (c_, _BUILD_LLM_ERR.get(c_) or _BUILD_LLM_WARN.get(c_) or "")
+                      for c_ in OrderedDict.fromkeys(e["code"] for e in keep) if c_ != e0["code"]]
+        msg = msgs[0] + ("" if len(msgs) == 1 else " (같은 자리의 다른 진단: %s)" % " / ".join(msgs[1:])[:400])
+        hits.append({"start": a + lead, "end": b, "detail": "%s: %s | 고치는 방법: %s" % (e0["code"], msg, " / ".join([hint] + more_hints))})
     return hits
 
 
