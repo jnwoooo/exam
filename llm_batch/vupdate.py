@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.16.15"
+VERSION = "0.16.16"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -2769,6 +2769,7 @@ RULES = [
      "title": "[DB] ODBC 연결 문자열의 SNAC 드라이버 이름을 ODBC Driver 17 for SQL Server 로(SQL Server 2022 부터 SNAC 가 빠졌다)",
      "strings": r"(?i)(?<=Driver=)\s*\{?\s*(SQL Server Native Client \d+\.\d+|SQL Native Client)\s*\}?|(?<=Driver =)\s*\{?\s*(SQL Server Native Client \d+\.\d+|SQL Native Client)\s*\}?",
      "repl": "{ODBC Driver 17 for SQL Server}", "repl_cfg": "db_odbc_driver_braced",
+     "hold_reason": "실행 PC 에 %(repl)s 드라이버가 설치돼 있어야 바꿀 수 있음(설치를 확인하고 연결 문자열을 바꾼다)",   # (0.16.16)
      "setting": "실행 PC 에 ODBC Driver 17 for SQL Server 를 설치한다(설정 limits.db_odbc_driver 로 다른 드라이버를 고를 수 있다. 18 은 암호화가 기본이라 "
                 "Encrypt, TrustServerCertificate 를 정해야 한다)"},
     {"id": "R-T0-DB-ENCRYPT", "tier": "T0", "category": "DB", "collapse": True, "detector": "tech", "when": {"db_since": 2022, "db_standing": True},
@@ -3165,8 +3166,7 @@ RULE_TESTS = {
                  " char g[40];\n sprintf(g, \"%f\", x);\n sprintf(g, \"%s\", s);\n}", "hits": 0},
         {"code": "struct M { char seq[6]; };\nvoid f(M* m, char* p, int n) {\n char q[6];\n sprintf(m->seq, \"%06d\", n);\n strcpy(p, \"a\");\n"
                  " sprintf(q, \"%06d\", n);\n strncpy(q, p, 6);\n memcpy(p, q, 6);\n}", "hits": 0}],
-    "R-T2-DB-ODBC-SNAC": [{"code": 'const char* c = "Driver={SQL Server Native Client 10.0};Server=a;";', "hits": 1,
-                           "after": 'const char* c = "Driver={ODBC Driver 17 for SQL Server};Server=a;";'},
+    "R-T2-DB-ODBC-SNAC": [{"code": 'const char* c = "Driver={SQL Server Native Client 10.0};Server=a;";', "hits": 1},   # (0.16.16) 보류(드라이버 설치 확인)
                           {"code": 'const char* c = "Provider=SQLNCLI10;";', "hits": 0}],
     "R-T3-DB-OUTERJOIN": [{"code": 'q = "SELECT a FROM t1, t2 WHERE t1.k *= t2.k";', "hits": 1}, {"code": "x *= 2;", "hits": 0}],
     "R-T3-DB-RAISERROR": [{"code": "q = \"RAISERROR 50001 'bad'\";", "hits": 1}, {"code": "q = \"RAISERROR('bad', 16, 1)\";", "hits": 0}],
@@ -3441,6 +3441,47 @@ def _det_literal_ident(rule, doc, env=None):
     return hits
 
 
+_ALG_UNARY = {"find_if", "find_if_not", "remove_if", "remove_copy_if", "count_if", "copy_if", "partition", "stable_partition", "partition_copy",
+              "replace_if", "replace_copy_if", "all_of", "any_of", "none_of", "is_partitioned", "partition_point"}
+_ALG_BINARY = {"sort", "stable_sort", "partial_sort", "partial_sort_copy", "nth_element", "adjacent_find", "unique", "unique_copy", "equal",
+               "mismatch", "search", "search_n", "find_end", "find_first_of", "lower_bound", "upper_bound", "equal_range", "binary_search",
+               "max_element", "min_element", "minmax_element", "includes", "merge", "inplace_merge", "set_union", "set_intersection",
+               "set_difference", "set_symmetric_difference", "lexicographical_compare", "is_sorted", "is_sorted_until", "is_heap",
+               "is_heap_until", "push_heap", "pop_heap", "make_heap", "sort_heap", "next_permutation", "prev_permutation", "is_permutation"}
+
+
+def _not_fn_algorithm(code, a, c, which):
+    """(0.16.16) code[a:c+1] 의 std::not1(…)/not2(…) 가 표준 알고리즘(not1 은 단항 술어, not2 는 이항 술어를 받는 것) 호출의 인자 하나로 바로 쓰이는가.
+    돌려주는 값: 알고리즘 이름 또는 ''"""
+    b, d = a - 1, 0
+    while b >= 0:                                              # 감싼 호출의 '('
+        ch = code[b]
+        if ch in ")]}":
+            d += 1
+        elif ch in "([{":
+            if d == 0:
+                break
+            d -= 1
+        elif ch == ";" and d == 0:
+            return ""
+        b -= 1
+    if b < 0 or code[b] != "(":
+        return ""
+    if not (code[:a].rstrip().endswith(("(", ","))):
+        return ""                                              # 인자 하나 전체가 아니다(앞에 다른 식이 붙음)
+    j = c + 1
+    while j < len(code) and code[j].isspace():
+        j += 1
+    if j >= len(code) or code[j] not in ",)":
+        return ""
+    mm = re.search(r"(?:\bstd\s*::\s*)?\b([A-Za-z_]\w*)\s*$", code[max(0, b - 80):b])
+    if not mm:
+        return ""
+    name = mm.group(1)
+    ok = name in (_ALG_UNARY if which == "1" else _ALG_BINARY)
+    return name if ok else ""
+
+
 def _det_not_fn(rule, doc, env=None):
     """(0.16.15) C++17 사용 중단·C++20 제거: std::not1(p), std::not2(p).
     std::not_fn 으로 바꾸면 인자를 그대로 넘겨(perfect forwarding) const 성과 오버로드 선택이 달라질 수 있다(술어에 const int&, int& 오버로드가 있으면).
@@ -3462,6 +3503,11 @@ def _det_not_fn(rule, doc, env=None):
             continue
         if re.search(r"\b(?:ptr_fun|mem_fun|mem_fun_ref|bind1st|bind2nd)\b", arg):
             hits.append({"start": m.start(), "end": c + 1, "hold": "C++17 에서 없어진 함수 어댑터를 함께 씀(그 규칙이 맡는다)", "detail": det})
+            continue
+        alg = _not_fn_algorithm(doc.code, m.start(), c, m.group(1))   # (0.16.16) 표준 알고리즘의 인자로 바로 쓸 때만(결과 형식이 바뀌어도 상관없다)
+        if not alg:
+            hits.append({"start": m.start(), "end": c + 1, "detail": det,
+                         "hold": "표준 알고리즘의 인자로 바로 쓰지 않음(결과를 다른 어댑터에 넘기거나 변수에 받으면 람다로 바꿀 때 형식이 달라진다)"})
             continue
         if m.group(1) == "1":
             after = ("[vu_pred_ = (%s)](const typename std::decay_t<decltype(%s)>::argument_type& vu_a_) -> bool { return !vu_pred_(vu_a_); }"
@@ -3580,12 +3626,40 @@ def _det_make_pair_null(rule, doc, env=None):
 _SNPRINTF_RE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+(v?snprintf)[ \t]+_\1[ \t]*(?=\r?$)", re.M)
 
 
+def _pkg_snprintf_ret_used(doc):
+    """(0.16.16) 패키지에서 snprintf·vsnprintf 호출의 반환값을 쓰는 곳(없으면 ''). 단독 문장(snprintf(…);)이 아닌 호출을 쓰는 곳으로 본다"""
+    def collect(docs):
+        for d in docs:
+            st = d.struct
+            for m in re.finditer(r"(?<![\w.>:])(v?snprintf)\s*\(", st):
+                if re.search(r"#[ \t]*define[ \t]+$", st[max(0, m.start() - 30):m.start()]):
+                    continue
+                c = _paren_close(st, m.end() - 1)
+                j = c + 1
+                while 0 < j < len(st) and st[j].isspace():
+                    j += 1
+                if c < 0 or j >= len(st) or st[j] != ";" or not _is_plain_stmt(st, m.start()):
+                    return "%s:%d" % (d.rel, d.line_of(m.start()))
+        return ""
+    return _pkg_cached(doc, "snprintf_ret", collect)
+
+
 def _det_snprintf_macro(rule, doc, env=None):
+    """#define snprintf _snprintf 를 옛 컴파일러 전용으로 가둔다(VS2015 부터 표준 snprintf 가 있다).
+    (0.16.16) _snprintf 는 잘리면 -1 을 돌려주고 끝에 0 을 붙이지 않으며, 표준 snprintf 는 필요한 길이를 돌려주고 늘 0 을 붙인다.
+    패키지의 snprintf·vsnprintf 호출이 모두 반환값을 쓰지 않는 단독 문장일 때만 바꾸고, 반환값을 쓰는 곳이 있으면 보류(수동 검토)"""
     hits = []
+    used = None
     for m in _SNPRINTF_RE.finditer(doc.code):
         if _is_msc_guard(_prev_line(doc, m.start())):
             continue                                   # 이미 감싼 곳
         before = doc.text[m.start():m.end()]
+        if used is None:
+            used = _pkg_snprintf_ret_used(doc)
+        if used:
+            hits.append({"start": m.start(), "end": m.end(), "detail": before.strip(),
+                         "hold": "snprintf 의 반환값을 쓰는 곳(%s)이 있어 _snprintf(잘리면 -1) 와 표준 snprintf(필요한 길이)의 차이로 동작이 바뀔 수 있음" % used})
+            continue
         hits.append({"start": m.start(), "end": m.end(), "detail": before.strip(),
                      "after": "#if defined(_MSC_VER) && _MSC_VER < 1900\n" + before + "\n#endif"})
     return hits
@@ -3660,8 +3734,11 @@ def _det_guard_macro(rule, doc, env=None):
         if _is_msc_guard(_prev_line(doc, m.start())):
             continue                                   # 이미 감싼 곳
         before = doc.text[m.start():m.end()]
+        # (0.16.16) 가두면 새 컴파일러는 CRT 함수(round, isnan …)를 쓴다. 사용자 매크로와 CRT 함수의 결과가 같은지 확인할 수 없다
+        # (예: floor((x)+0.5) 는 -2.5 를 -2 로, CRT round 는 -3 으로): 바꾸지 않고 보류. 가둘 때의 꼴은 사유에 적는다
         hits.append({"start": m.start(), "end": m.end(), "detail": before.strip().split("\n")[0][:120],
-                     "after": "#if !defined(_MSC_VER) || _MSC_VER < %d\n%s\n#endif" % (int(rule["msc_ver"]), before)})
+                     "hold": "매크로를 가두면(#if !defined(_MSC_VER) || _MSC_VER < %d) 새 컴파일러는 CRT 함수를 써서 결과가 달라질 수 있음. "
+                             "매크로와 CRT 함수의 동작이 같은지 확인하고 가둘지 정한다" % int(rule["msc_ver"])})
     return hits
 
 
@@ -3693,6 +3770,10 @@ def _det_winver_old(rule, doc, env=None):
     hits = []
     for m in _WINVER_RE.finditer(doc.code):
         if int(m.group(2), 16) >= 0x0501:
+            continue
+        if not want:                                           # (0.16.16) 대상 OS 를 모르면 값을 추정해 넣지 않는다(구조체 크기·API 가 값에 따라 달라진다)
+            hits.append({"start": m.start(2), "end": m.end(2), "detail": "%s %s" % (m.group(1), m.group(2)),
+                         "hold": "대상 OS(--to-os)를 주지 않아 올릴 값을 정하지 못함(값에 따라 구조체 크기·쓸 수 있는 API 가 달라진다. %s 가 후보)" % new})
             continue
         hits.append({"start": m.start(2), "end": m.end(2), "after": new,
                      "detail": "%s %s -> %s (%s)" % (m.group(1), m.group(2), new, why)})
@@ -4354,7 +4435,10 @@ def _det_str_replace(rule, doc, env=None):
         for m in rx.finditer(doc.text, a, b):
             x, y = m.span(g)
             if x < y:
-                hits.append({"start": x, "end": y, "detail": " ".join(doc.text[a:b].split())[:120], "after": repl})
+                h = {"start": x, "end": y, "detail": " ".join(doc.text[a:b].split())[:120], "after": repl}
+                if rule.get("hold_reason"):                    # (0.16.16) 실행 환경에 달린 바꿈: 확인 전에는 보류
+                    h = {"start": x, "end": y, "detail": h["detail"], "hold": rule["hold_reason"] % {"repl": repl}}
+                hits.append(h)
     return hits
 
 
@@ -4936,6 +5020,54 @@ def _scrt_site_judge(d, blocks, big, m, name, parts, cl):
             "arg_end": parts[0][0] + len(d.code[parts[0][0]:parts[0][1]].rstrip())}
 
 
+_CRT_REDEF_HDRS = {"strsafe.h"}   # (0.16.16) CRT 함수 이름을 매크로로 바꾸는 것으로 알려진 헤더(STRSAFE_NO_DEPRECATE 가 없으면 strcpy 등을 다른 이름으로)
+
+
+def _pkg_crt_redefs(doc):
+    """(0.16.16) 패키지에서 C 이름을 다시 정한 곳: {이름: 사유}. 같은 이름의 함수 선언·정의(앞이 형식 이름·*·&), #define, #undef"""
+    def collect(docs):
+        out = {}
+        for d in docs:
+            st = d.struct
+            for m in re.finditer(r"(?m)^[ \t]*#[ \t]*(define|undef)[ \t]+([A-Za-z_]\w*)", d.code):
+                out.setdefault(m.group(2), "%s:%d 에서 #%s %s" % (d.rel, d.line_of(m.start()), m.group(1), m.group(2)))
+            for m in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", st):
+                before = st[max(0, m.start() - 60):m.start()].rstrip()
+                if before.endswith(("::", ".", "->")):
+                    continue
+                pw = re.search(r"(?<![\w])([A-Za-z_]\w*)$", before)
+                if (pw and pw.group(1) not in _KW_STOP and pw.group(1) not in ("return", "case")) or before.endswith(("*", "&")):
+                    out.setdefault(m.group(1), "%s:%d 에 같은 이름의 함수 %s 선언·정의" % (d.rel, d.line_of(m.start()), m.group(1)))
+        return out
+    return _pkg_cached(doc, "crt_redefs", collect)
+
+
+def _crt_target_unsure(doc, name):
+    """(0.16.16) 이 파일의 호출 name(…) 이 CRT 함수인지 확실하지 않은 사유('' 면 확실).
+    C 함수는 오버로드가 없고 CRT 의 이름은 extern "C" 라, 원래 코드가 빌드됐고 패키지에 같은 이름의 함수·매크로가 없으면 CRT 의 것이다.
+    남는 길은 패키지 밖 헤더의 매크로뿐이라 알려진 헤더(strsafe.h)만 본다. 확인: 패키지의 같은 이름 함수 선언·정의, #define, #undef, strsafe.h include"""
+    red = _pkg_crt_redefs(doc).get(name)
+    if red:
+        return "호출 대상이 CRT 의 %s 인지 확실하지 않음(%s)" % (name, red)
+    pk = _pkg_key(doc)                                         # 파일마다 한 번만 include 를 훑는다(같은 실행·같은 글이면 캐시)
+    ck = (pk, doc.rel, hash(doc.text)) if pk is not None else None
+    cache = _DET.setdefault("crt_hdr_cache", {})
+    if ck is None or ck not in cache:
+        if ck is not None and len(cache) > 20000:
+            cache.clear()                                      # 오래 쌓인 캐시는 비운다
+        val = {h.lower().rsplit("/", 1)[-1] for h in _incl_seen(doc)} & _CRT_REDEF_HDRS
+        if ck is None:
+            cache.clear()
+        else:
+            cache[ck] = val
+    else:
+        val = cache[ck]
+    hdr = val
+    if hdr:
+        return "호출 대상이 CRT 의 %s 인지 확실하지 않음(%s 가 이름을 매크로로 바꿀 수 있다)" % (name, ", ".join(sorted(hdr)))
+    return ""
+
+
 def _det_scrt_local(rule, doc, env=None):
     """지역 char 배열에 쓰는 strcpy / strcat / sprintf 호출을 찾아 보안 CRT 함수로 바꾸는 수정을 만든다.
     한 줄에 보안 CRT 경고 대상 호출이 여럿이면 모두 조건에 맞아야 그 줄을 바꾼다.
@@ -4950,7 +5082,13 @@ def _det_scrt_local(rule, doc, env=None):
     blocks, big, stat, hits = doc.get_blocks(), list(doc.inits or []), _DET["stat"], []
     for line, ms in by_line.items():
         key, found = "", []
+        tgt = ""
         for k, m in enumerate(ms):
+            nm_ = doc.code[m.start():m.end()].rstrip("( \t\r\n").strip()
+            tgt = _crt_target_unsure(doc, nm_)                 # (0.16.16) 호출 대상이 CRT 함수인지
+            if tgt:
+                key = "target"
+                break
             try:
                 key, info = _scrt_site(doc, blocks, big, m)
             except Exception:                                  # 판정하다 실패한 줄은 바꾸지 않는다(이 판정은 바꾸는 쪽을 좁히는 장치다)
@@ -4967,6 +5105,9 @@ def _det_scrt_local(rule, doc, env=None):
                 stat["why"][key] = stat["why"].get(key, 0) + 1
                 if len(stat["samples"].setdefault(key, [])) < 3:
                     stat["samples"][key].append("%s:%d  %s" % (doc.rel, line, doc.text[la:lb].strip()[:100]))
+        if key == "target":                                  # (0.16.16) 호출 대상이 불확실: 바꾸지 않고 보류(수동 검토)
+            hits.append({"start": ms[0].start(), "end": ms[0].end(), "hold": tgt, "detail": doc.text[la:lb].strip()[:120]})
+            continue
         if key:
             continue
         for m, info in found:
@@ -5001,7 +5142,7 @@ def _det_crt_rest(rule, doc, env=None):
                              "고칠지는 사람이 정한다" % name)
                 hits.append(h)
                 continue
-            hold = _crt_rest_hold(doc, m)
+            hold = _crt_target_unsure(doc, name) or _crt_rest_hold(doc, m)   # (0.16.16) 호출 대상이 불확실하면 sLLM 에도 보내지 않는다
             if hold:
                 h["hold"] = hold
             hits.append(h)
@@ -5016,7 +5157,7 @@ def _det_scrt_w(rule, doc, env=None):
         return hits                                            # 2단계가 꺼져 있으면 전부 남는다
     keep, _DET["stat"] = _DET.get("stat"), None                # 2단계 판정의 집계를 두 번 세지 않게 잠시 끈다
     try:
-        spans = [(h["start"], h["end"]) for h in _det_scrt_local(local, doc, env)]   # 2단계가 바꿀 범위(이름부터 첫 인자까지)
+        spans = [(h["start"], h["end"]) for h in _det_scrt_local(local, doc, env) if "after" in h]   # 2단계가 바꿀 범위(이름부터 첫 인자까지). 보류는 빼지 않는다
     finally:
         _DET["stat"] = keep                                    # 집계를 되돌린다
     return [h for h in hits if not any(a <= h["start"] < b for a, b in spans)]   # 바뀌는 호출의 여는 괄호는 그 범위 안에 있다
@@ -5435,8 +5576,18 @@ def _det_result_of(rule, doc, env=None):
         if po < 0 or _paren_close(ic, po) != len(ic.rstrip()) - 1 or "(" in ic[po + 1:]:
             continue                                   # 인자 목록이 괄호 하나로 끝나는 단순한 꼴만(함수 포인터 형식 등은 두지 않는다)
         args = [a.strip() for a in _split_str(mm.group(2)) if a.strip()]
+        det = " ".join(doc.text[m.start():i + 1].split())[:100]
+        # (0.16.16) result_of<F(A)> 는 함수 형식이라 인자의 맨 바깥 const·volatile 이 빠지고 배열·함수는 포인터가 된다. invoke_result<F, A> 는 그대로 넘긴다.
+        # 그런 인자(const A, A* const, A[3], A(int))가 있으면 고르는 오버로드가 달라질 수 있어 보류
+        bad = [a for a in args if "[" in a or "(" in a
+               or (re.match(r"(?:const|volatile)\b", a) and not re.search(r"[*&]\s*$", a))
+               or re.search(r"\b(?:const|volatile)\s*$", a)]
+        if bad:
+            hits.append({"start": m.start(), "end": i + 1, "hold": "인자 %s 는 함수 형식에서 바뀌는 꼴(맨 바깥 const·volatile, 배열, 함수)이라 invoke_result 와 결과가 다를 수 있음"
+                         % ", ".join(bad), "detail": det})
+            continue
         new = "std::invoke_result%s<%s>" % (m.group(1) or "", ", ".join([mm.group(1).strip()] + args))
-        hits.append({"start": m.start(), "end": i + 1, "after": new, "detail": " ".join(doc.text[m.start():i + 1].split())[:100]})
+        hits.append({"start": m.start(), "end": i + 1, "after": new, "detail": det})
     return hits
 
 
@@ -25211,10 +25362,10 @@ def _selftest_v040(work, check):
     np_ = os.path.join(out, "changed", "Src", "New.cpp")
     txt = read_bytes(np_).decode("cp949") if os.path.isfile(np_) else ""
     settings, report, manual = rd("project_settings.md"), rd("report.md"), rd("manual_review.md")
-    check("새 규칙: auto 저장 클래스 제거, WINVER 를 Windows 7 값으로, round 매크로 가드",
+    check("새 규칙: auto 저장 클래스 제거. (0.16.16) 대상 OS 를 모르는 WINVER, 동작이 다를 수 있는 round 매크로 가드는 바꾸지 않고 수동 검토",
           code in (EXIT_OK, EXIT_REVIEW) and "    int n = 0;" in txt and "auto int" not in txt
-          and "#define WINVER 0x0601" in txt
-          and "#if !defined(_MSC_VER) || _MSC_VER < 1800\r\n#define round(x) floor((x) + 0.5)\r\n#endif" in txt)
+          and "#define WINVER 0x0400" in txt and "_MSC_VER < 1800" not in txt
+          and "R-T2-WINVER-OLD" in manual and "R-T2-C99-MATH-MACRO" in manual)
     check("설정 흡수: 키워드 매크로는 코드를 그대로 두고 설정 항목으로 냄",
           "#define for if (0) {} else for" in txt and "_ALLOW_KEYWORD_MACROS" in settings)
     check("공통 요청이 모든 수정 요청과 보고서에 들어감",

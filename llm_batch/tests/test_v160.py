@@ -137,10 +137,10 @@ check("_MSC_VER 분기: VS2008 -> VS2022 의 '>= 1600' 은 거짓 -> 참, 도구
       len(h2) == 1 and "원본 VS2008(_MSC_VER 1500) 거짓 -> 대상 VS2022(_MSC_VER 1930~1944) 참" in h2[0]["detail"])
 
 # ---------------------------------------------------------------- 4. 그 밖의 탐지(규칙 시험 예 말고 경계)
-check("WINVER: 대상 OS 를 모를 때 VS2026 이면 Windows 10 값, VS2022 이하는 0.15 와 같은 Windows 7 값과 글",
-      hits("R-T2-WINVER-OLD", "#define WINVER 0x0400\n", env(to_vs="2026"))[0]["after"] == "0x0A00"
-      and hits("R-T2-WINVER-OLD", "#define WINVER 0x0400\n")[0]["after"] == "0x0601"
-      and "대상 OS 를 몰라 지금의 Visual Studio 가 지원하는 하한인 Windows 7 값으로 함" in hits("R-T2-WINVER-OLD", "#define WINVER 0x0400\n")[0]["detail"])
+check("WINVER: (0.16.16) 대상 OS 를 모르면 값을 추정해 넣지 않고 보류(후보: VS2026 은 Windows 10 값, VS2022 이하는 Windows 7 값)",
+      "after" not in hits("R-T2-WINVER-OLD", "#define WINVER 0x0400\n", env(to_vs="2026"))[0]
+      and "0x0A00" in hits("R-T2-WINVER-OLD", "#define WINVER 0x0400\n", env(to_vs="2026"))[0]["hold"]
+      and "0x0601" in hits("R-T2-WINVER-OLD", "#define WINVER 0x0400\n")[0]["hold"])
 check("3문자 조합: 문자 상수와 본문도 잡고, 주석 가운데의 것은 잡지 않음",
       len(hits("R-T3-TRIGRAPH", "char c = '??-'; // a ??( b\nint x ??( 1 ??);\n")) == 3)
 check("표준 헤더: .c 와 헤더 파일은 보지 않고, 같은 헤더는 파일에 한 곳만",

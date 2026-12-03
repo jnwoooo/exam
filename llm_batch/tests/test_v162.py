@@ -187,7 +187,7 @@ check("MFC 시그니처: OnNcHitTest UINT -> LRESULT, OnTimer UINT -> UINT_PTR, 
       and apply("R-T1-MFC-ACTIVATEAPP", "afx_msg void OnActivateApp(BOOL b, HTASK t);") == "afx_msg void OnActivateApp(BOOL b, DWORD t);"
       and on("R-T1-MFC-ONTIMER", scope="build")[0])
 cx = "struct It : public std::iterator<std::forward_iterator_tag, int> {\n    int* p;\n};\nvoid f() throw(A) { register int i = 0; " \
-     "if (std::uncaught_exception()) g(std::not1(p)); typedef std::result_of<F(int)>::type R; }\n"
+     "if (std::uncaught_exception()) std::find_if(b, e, std::not1(p)); typedef std::result_of<F(int)>::type R; }\n"
 fixed = cx
 for rid in ("R-T2-ITERATOR-BASE", "R-T1-DYN-EXCEPT-REMOVE", "R-T1-REGISTER-REMOVE", "R-T1-UNCAUGHT-EXC", "R-T1-NOT-FN", "R-T2-RESULT-OF"):
     fixed = apply(rid, fixed)

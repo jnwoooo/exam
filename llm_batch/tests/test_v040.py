@@ -86,13 +86,13 @@ check("내장 규칙이 160개(0.16.1 의 135개 + 0.16.2 의 검토 반영 25�
 h = hits("R-T2-AUTO-STORAGE", "auto int i;")[0]
 check("auto 저장 클래스: 'auto ' 만 지움", h["after"] == "" and "auto int i;"[h["start"]:h["end"]] == "auto ")
 h = hits("R-T2-C99-MATH-MACRO", "#define round(x) \\\n    floor((x) + 0.5)\nint a;\n")[0]
-check("C99 매크로: 이어지는 줄까지 가드로 감쌈",
-      h["after"] == "#if !defined(_MSC_VER) || _MSC_VER < 1800\n#define round(x) \\\n    floor((x) + 0.5)\n#endif")
+check("C99 매크로: 이어지는 줄까지 찾되(0.16.16) 동작이 다를 수 있어 감싸지 않고 보류(가둘 꼴은 사유에)",
+      "after" not in h and "_MSC_VER < 1800" in h["hold"] and h["detail"].startswith("#define round(x)"))
 h = hits("R-T1-SNPRINTF-MACRO", "#define vsnprintf _vsnprintf\n")
 check("vsnprintf 매크로도 구 컴파일러 전용으로 감쌈", len(h) == 1 and "_MSC_VER < 1900" in h[0]["after"])
 check(".c 파일에는 C++ 전용 규칙을 적용하지 않음", not hits("R-T0-REGISTER", "register int i;", name="a.c")
       and hits("R-T0-REGISTER", "register int i;", name="a.cpp"))
-check("WINVER: Windows 7 값(0x0601)으로 올림", hits("R-T2-WINVER-OLD", "#define WINVER 0x0400\n")[0]["after"] == "0x0601")
+check("WINVER: (0.16.16) 대상 OS 를 모르면 보류하고 후보 값(Windows 7, 0x0601)은 사유에", "after" not in hits("R-T2-WINVER-OLD", "#define WINVER 0x0400\n")[0] and "0x0601" in hits("R-T2-WINVER-OLD", "#define WINVER 0x0400\n")[0]["hold"])
 
 n_on = lambda **kw: sum(1 for r in V.RULES if V.rule_state(r, env(**kw))[0])
 print("켜지는 규칙 수: 2008->2022 %d개, 2015->2022 %d개, 2015->2022(c++17, 준수 모드) %d개, 2008->2022(x64) %d개"

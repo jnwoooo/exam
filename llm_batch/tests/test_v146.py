@@ -356,8 +356,9 @@ m.close()
 c, rows, rep_ = changed(r, "Src/Db.cpp") or "", issues_of(r), r["report"]
 sent = "\n".join(u for u in m.prompts if "[요청 원문]" not in u)
 print("DB 바뀐 줄:", [x for x in c.split("\n") if "ODBC Driver" in x or "OUTER JOIN" in x or "2628" in x])
-check("A T2: ODBC 연결 문자열의 SNAC 이름을 ODBC Driver 17 for SQL Server 로(SQL Server 2022 부터 SNAC 없음)",
-      'Driver={ODBC Driver 17 for SQL Server};Server=db1' in c and "Native Client" not in c)
+check("A T2: ODBC 연결 문자열의 SNAC 이름은 (0.16.16) 드라이버 설치를 확인해야 해 바꾸지 않고 수동 검토(바꿀 이름은 사유에)",
+      'Driver={ODBC Driver 17 for SQL Server};Server=db1' not in c
+      and any(x[1] == "R-T2-DB-ODBC-SNAC" and x[2] == "manual" for x in rows))
 check("A T3(--compat-llm 3): 비 ANSI 외부 조인 줄을 지침과 함께 sLLM 에 보내 LEFT OUTER JOIN 으로 받음",
       "비 ANSI 외부 조인 *= 는 LEFT OUTER JOIN" in sent and "FROM ta a LEFT OUTER JOIN tb b ON a.k = b.k" in c)
 check("A T3: 잘림 오류 8152 비교에 2628 을 더함(SQL Server 2019, 호환성 수준 150)", "(nErr == 8152 || nErr == 2628)" in c)
@@ -371,9 +372,9 @@ m = Mock(db_ans)
 r2 = run("db2", pkg, m, compat_llm=2, from_db="2008", to_db="2025")
 m.close()
 rows2 = issues_of(r2)
-check("A --compat-llm 2: sLLM 을 부르지 않고 외부 조인·8152 는 수동 짝 규칙으로 목록에 올림, SNAC 이름은 바꿈",
+check("A --compat-llm 2: sLLM 을 부르지 않고 외부 조인·8152 는 수동 짝 규칙으로 목록에 올림, SNAC 이름은 수동 검토(0.16.16)",
       len([u for u in m.prompts if "[요청 원문]" not in u]) == 0 and any(x[1] == "R-T3-DB-OUTERJOIN-M" and x[2] == "manual" for x in rows2)
-      and any(x[1] == "R-T3-DB-TRUNC2628-M" for x in rows2) and "ODBC Driver 17" in (changed(r2, "Src/Db.cpp") or ""))
+      and any(x[1] == "R-T3-DB-TRUNC2628-M" for x in rows2) and any(x[1] == "R-T2-DB-ODBC-SNAC" and x[2] == "manual" for x in rows2))
 env = {"from_vs": 2008, "to_vs": 2022, "compat": 3}
 st = lambda rid, f, t, lv=3: V.rule_state(next(x for x in V.RULES if x["id"] == rid), dict(env, db={"from": f, "to": t}, compat=lv))
 check("A 판 구간: 2019 -> 2022 는 2012 의 변경(외부 조인)과 2019 의 변경(8152)을 이미 겪은 것으로 끔, SNAC(2022)는 켬",

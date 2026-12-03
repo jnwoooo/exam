@@ -652,7 +652,9 @@ check("OS·DB 옵션: 낮은 WINVER 를 대상 OS 의 값으로 올리고, 분�
       "#define WINVER 0x0A00" in src and "DB: Oracle 11g -> Oracle 19c" in report and "OS: Windows 11" in report
       and len(m.prompts) >= 2 and all("DB: Oracle 11g -> Oracle 19c" in p and "OS: Windows 11" in p for p in m.prompts))
 code, text = cli(*BASE, "--package", pkg, "--no-llm", "--out", os.path.join(work, "o2"))
-check("OS·DB 옵션: 대상 OS 를 주지 않으면 WINVER 는 Windows 7 값으로", "#define WINVER 0x0601" in out_of(os.path.join(work, "o2"), "changed", "Src", "Ver.cpp"))
+check("OS·DB 옵션: (0.16.16) 대상 OS 를 주지 않으면 WINVER 는 값을 추정해 넣지 않고 수동 검토",
+      "#define WINVER 0x0601" not in (out_of(os.path.join(work, "o2"), "changed", "Src", "Ver.cpp") or "")
+      and "R-T2-WINVER-OLD" in (out_of(os.path.join(work, "o2"), "manual_review.md") or ""))
 
 n_ok = sum(1 for _n, ok in checks if ok)
 for name, ok in checks:
