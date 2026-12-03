@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.16.12"
+VERSION = "0.16.13"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -2006,19 +2006,120 @@ def word_parts(name):
 LOGRU = Log("M05.규칙")   # (0.16.10) 재처리의 LOGR 이 이 이름을 덮어 규칙 로그가 재처리(M10b)로 찍혔다
 
 # (0.16.12) 클래스 이름 뒤의 템플릿 인자(W<TAG>, W<TAG, X<Y>>. 세 겹까지, 괄호·중괄호·; 는 받지 않는다). 한정자(W<T>::)를 읽을 때 쓴다
-_TA = r"(?:\s*<(?:[^<>;{}()]|<(?:[^<>;{}()]|<[^<>;{}()]*>)*>)*>)?"
+_TA_ATOM = r"(?:[^<>;{}()]|\((?:[^();{}]|\([^();{}]*\))*\))"   # (0.16.13) 괄호가 든 인자(sizeof(int), (3>1))도 한 덩이로
+_TA = r"(?:\s*<(?:%s|<(?:%s|<%s*>)*>)*>)?" % (_TA_ATOM, _TA_ATOM, _TA_ATOM)
 _QUAL = r"(?:::\s*)?(?:[A-Za-z_]\w*" + _TA + r"\s*::\s*)*[A-Za-z_]\w*" + _TA   # (0.16.12) 한정자(마지막 '::' 앞까지)
 
 
 def _strip_targs(written):
     """(0.16.12) 한정자 글에서 템플릿 인자와 공백을 뺀다(UI::W<T, X<Y>> -> UI::W)"""
-    t = written
+    t = re.sub(r"\([^()]*\)", "", re.sub(r"\([^()]*\)", "", written))   # (0.16.13) 괄호가 든 인자부터 지운다
     for _ in range(4):
         t2 = re.sub(r"<[^<>]*>", "", t)
         if t2 == t:
             break
         t = t2
     return re.sub(r"\s+", "", t)
+
+
+def _skip_targs(code, i, limit=400):
+    """(0.16.13) code[i] 가 '<' 일 때 짝 '>' 다음 자리(괄호·꺾쇠가 겹쳐도). ';', '{', '}' 를 만나거나 짝이 없으면 -1"""
+    da, dp, j, n = 0, 0, i, min(len(code), i + limit)
+    while j < n:
+        c = code[j]
+        if c == "(":
+            dp += 1
+        elif c == ")":
+            dp -= 1
+            if dp < 0:
+                return -1
+        elif dp == 0 and c == "<":
+            da += 1
+        elif dp == 0 and c == ">":
+            da -= 1
+            if da == 0:
+                return j + 1
+        elif c in ";{}":
+            return -1
+        j += 1
+    return -1
+
+
+def _param_close(code, o, limit=4000):
+    """(0.16.13) code[o] 가 인자 목록의 '(' 일 때 짝 ')' 자리. _paren_close 와 달리 인자 안의 중괄호({} 기본 인자, Foo f = Foo{1})를 짝으로 건너뛴다.
+    짝을 찾지 못하면 -1(해석 실패: 부르는 쪽이 자동 변경을 보류한다)"""
+    if o < 0 or o >= len(code) or code[o] != "(":
+        return -1
+    dp, db, n = 0, 0, min(len(code), o + limit)
+    for i in range(o, n):
+        c = code[i]
+        if c == "(":
+            dp += 1
+        elif c == ")":
+            dp -= 1
+            if dp == 0 and db == 0:
+                return i
+            if dp < 0:
+                return -1
+        elif c == "{":
+            db += 1
+        elif c == "}":
+            db -= 1
+            if db < 0:
+                return -1
+        elif c == ";" and db == 0:
+            return -1
+    return -1
+
+
+def _targ_kind(code, stmt_start, qual_at, qual_raw):
+    """(0.16.13) 클래스 밖 정의의 한정자(qual_raw, 예: CW<T>, CW<int>)가 주 템플릿의 멤버인가 특수화의 것인가.
+    돌려주는 값: "plain"(템플릿 인자 없음), "primary"(앞의 template<…> 의 매개변수를 그대로 인자로 씀: template<class T> … CW<T>::),
+    "spec"(그 밖: 전체 특수화 CW<int>::, template<> …, 부분 특수화 CW<T*>:: 등. 주 템플릿과 구분할 수 없어 보류한다)"""
+    if "<" not in qual_raw:
+        return "plain"
+    head = code[stmt_start:qual_at]
+    params = []
+    m = re.search(r"\btemplate\s*<", head)
+    if m:
+        e = _skip_targs(head, m.end() - 1)
+        inner = head[m.end():e - 1] if e > 0 else ""
+        for part in _split_str(inner) if inner.strip() else []:
+            ids = re.findall(r"[A-Za-z_]\w*", part.split("=")[0])
+            if ids:
+                params.append(ids[-1])
+    if not params:
+        return "spec"
+    i = 0
+    while True:
+        lt = qual_raw.find("<", i)
+        if lt < 0:
+            return "primary"
+        e = _skip_targs(qual_raw, lt)
+        if e < 0:
+            return "spec"
+        args = [" ".join(a.split()) for a in _split_str(qual_raw[lt + 1:e - 1])]
+        if args != params[:len(args)] or len(args) != len(params):
+            return "spec"
+        i = e
+
+
+def _spec_spans(code):
+    """(0.16.13) 클래스 특수화(전체·부분)의 본문 [('{', '}')]: class CW<int> { … }, struct It<T*> : … { … }.
+    _class_spans 는 이름 뒤에 템플릿 인자가 오는 머리를 클래스로 보지 않는다(주 템플릿과 섞이지 않게)"""
+    out = []
+    for m in re.finditer(r"\b(?:struct|class)\s+(?:__declspec\([^()]*\)\s*)?([A-Za-z_]\w*)\s*<", code):
+        e = _skip_targs(code, m.end() - 1)
+        if e < 0:
+            continue
+        mm = re.compile(r"\s*(?::[^{;()]*)?\{").match(code, e)
+        if not mm:
+            continue
+        o = mm.end() - 1
+        c = _brace_close(code, o)
+        if c > o:
+            out.append((m.group(1), o, c))
+    return out
 
 
 _NONSTDC = r"strdup|stricmp|strnicmp|strcmpi|memicmp|itoa|ltoa|ultoa|strlwr|strupr|getch|getche|kbhit|putch|wcsdup|wcsicmp|wcsnicmp"
@@ -5171,8 +5272,8 @@ def _iter_index(doc):
         if not names:
             return uses, std_rels, unsure
         alt = "|".join(sorted(re.escape(n) for n in names))
-        rx_def = re.compile(r"\b(%s)%s\s*::\s*(?:operator\s*[^\s(]+|~?[A-Za-z_]\w*)\s*\(" % (alt, _TA))
-        rx_use = re.compile(r"\b(%s)%s\s*::\s*iterator\b" % (alt, _TA))
+        rx_name = re.compile(r"\b(%s)\b" % alt)
+        rx_mem = re.compile(r"\s*::\s*(?:(iterator)\b(?!\s*\()|(operator\s*[^\s(]+|~?[A-Za-z_]\w*)\s*\()")
         ctx = _DET.get("ctx")
         for rel in rels:                                       # 둘째 훑기: 그 클래스 이름이 든 파일만(멤버 정의가 iterator 글 없이 있을 수 있다)
             try:
@@ -5182,20 +5283,36 @@ def _iter_index(doc):
             code = d.code
             if not any(n in code for n in names):
                 continue
-            uses.update(x.group(1) for x in rx_use.finditer(code))
-            for x in rx_def.finditer(code):
-                k = _paren_close(code, x.end() - 1)
+            for x in rx_name.finditer(code):
+                cls, j = x.group(1), x.end()
+                while j < len(code) and code[j] in " \t\r\n":
+                    j += 1
+                if j < len(code) and code[j] == "<":           # (0.16.13) 템플릿 인자(I<sizeof(int)>, I<(3>1), X<Y>>)는 짝을 따라 건너뛴다
+                    e = _skip_targs(code, j)
+                    if e < 0:
+                        if re.match(r"[^;{}]{0,200}::", code[j:j + 220]):
+                            unsure.setdefault(cls, "%s:%d 의 한정자 %s<…>:: 를 풀지 못함" % (d.rel, d.line_of(x.start()), cls))
+                        continue
+                    j = e
+                mm = rx_mem.match(code, j)
+                if not mm:
+                    continue
+                if mm.group(1):
+                    uses.add(cls)                              # cls::iterator(물려받은 이름)
+                    continue
+                k = _param_close(code, mm.end() - 1)           # (0.16.13) {} 기본 인자도
                 if k < 0:
+                    unsure.setdefault(cls, "%s:%d 의 클래스 밖 멤버 정의 %s::%s 의 인자 목록을 풀지 못함" % (d.rel, d.line_of(x.start()), cls, mm.group(2)))
                     continue
                 st_, spans = _def_scan(code, k)
                 if st_ == "none":
                     continue
                 if st_ == "unsure":                            # (0.16.12) 중첩 noexcept, decltype 반환형, 매크로: 정의를 다 풀지 못함
-                    unsure.setdefault(x.group(1), "%s:%d 의 클래스 밖 멤버 정의를 다 풀지 못함(중첩 noexcept·decltype 반환형·매크로 등)"
+                    unsure.setdefault(cls, "%s:%d 의 클래스 밖 멤버 정의를 다 풀지 못함(중첩 noexcept·decltype 반환형·매크로 등)"
                                       % (d.rel, d.line_of(x.start())))
                 # (0.16.9) noexcept(false), throw(), -> 반환형. (0.16.11) 함수 try 블록의 catch 본문. (0.16.12) 생성자 초기화 목록
                 if any(_iter_name_used(code[o + 1:c]) for o, c in spans):
-                    uses.add(x.group(1))
+                    uses.add(cls)
         return uses, std_rels, unsure
     return _pkg_cached(doc, "iter_uses", collect)
 
@@ -5598,9 +5715,12 @@ def _mfc_sites(doc, name, allq):
 
             def snip(pos):
                 st = max(code.rfind(";", 0, pos), code.rfind("{", 0, pos), code.rfind("}", 0, pos), pos - 400) + 1
-                k = _paren_close(code, code.find("(", pos))
+                k = _param_close(code, code.find("(", pos))   # (0.16.13) {} 기본 인자도
                 en = k + 1 if k > 0 else pos + 200
                 return code[st:en], pos - st
+            for sn, so, sc_ in _spec_spans(code):            # (0.16.13) 특수화 본문의 선언: 주 템플릿과 짝을 가릴 수 없다(그 이름은 보류)
+                for x in rx_decl.finditer(_top_level(code[so + 1:sc_])):
+                    out.append({"cls": None, "short": sn, "snip": "", "off": -1, "unsure": True, "why": "특수화 %s<…> 의 선언" % sn})
             for n_, _b, o, c in _class_spans(code):
                 sc = _scope_at(sp, o - 1)
                 if sc and sc[-1] == n_:
@@ -5611,24 +5731,28 @@ def _mfc_sites(doc, name, allq):
                     out.append({"cls": "::".join(sc + [n_]), "short": n_, "snip": t, "off": off})
             for x in rx_def.finditer(code):
                 written = _strip_targs(x.group(1))            # (0.16.12) 템플릿 인자를 빼고 클래스로 푼다
-                k = _paren_close(code, x.end() - 1)
-                st_, _sp = _def_scan(code, k) if k >= 0 else ("none", [])
+                k = _param_close(code, x.end() - 1)            # (0.16.13) {} 기본 인자도
+                if k < 0:
+                    st_ = "unsure"                             # (0.16.13) 인자 목록을 풀지 못함: 정의일 수 있다
+                else:
+                    st_ = _def_scan(code, k)[0]
                 if st_ == "none":
                     continue                                   # (0.16.9) 호출(Base::name(x);)은 뺀다
                 res = _mfc_resolve_q(d, sp, x.start(), written, allq)
                 if res == "":
                     continue                                   # 패키지 밖 클래스(CWnd::OnTimer 등)
                 t, off = snip(x.start(2))
-                hd = code[max(code.rfind(";", 0, x.start()), code.rfind("}", 0, x.start()), code.rfind("{", 0, x.start())) + 1:x.start()]
-                unsure = st_ == "unsure" or bool(re.search(r"\btemplate\s*<\s*>", hd))   # (0.16.12) 뒤를 다 풀지 못함, 명시적 특수화의 멤버
+                hs = max(code.rfind(";", 0, x.start()), code.rfind("}", 0, x.start()), code.rfind("{", 0, x.start())) + 1
+                kind = _targ_kind(code, hs, x.start(1), x.group(1))   # (0.16.13) 주 템플릿 / 특수화
+                unsure = st_ == "unsure" or kind == "spec"     # (0.16.12, 0.16.13) 뒤를 다 풀지 못함, 특수화의 멤버(주 템플릿과 구분 못 함)
                 out.append({"cls": res, "short": written.split("::")[-1], "snip": t, "off": off, "unsure": unsure})
-            # 한정자를 읽지 못한 정의(W<(N>1)>::, W<sizeof(T)>:: 등): 어느 클래스의 것인지 모른다
+            # 한정자를 읽지 못한 정의: 어느 클래스의 것인지 모른다
             got = {x.start(2) for x in rx_def.finditer(code)}
             for x in re.finditer(r"::\s*(%s)\s*\(" % re.escape(name), code):
                 if x.start(1) in got:
                     continue
-                k = _paren_close(code, x.end() - 1)
-                if k >= 0 and _def_scan(code, k)[0] != "none":
+                k = _param_close(code, x.end() - 1)
+                if k < 0 or _def_scan(code, k)[0] != "none":
                     out.append({"cls": None, "short": "*", "snip": "", "off": -1, "unsure": True})   # (0.16.12) 이 이름의 짝 확인은 모두 보류
         return out
     return _pkg_cached(doc, "mfc_sites_" + name, collect)
@@ -5683,6 +5807,7 @@ def _det_mfc_sig(rule, doc, env=None):
     mfc, allq = _mfc_classes(doc)
     spans = _class_spans(doc.code)
     sspans = _scope_spans(doc.code)
+    specs = _spec_spans(doc.code)                          # (0.16.13) 클래스 특수화의 본문
     uses_afx = any(re.match(r"(?:afx|stdafx)", h) for h in _incl_seen(doc)) or "afx_msg" in doc.code
     hits = []
     for pat, grp, act in pats:
@@ -5695,10 +5820,15 @@ def _det_mfc_sig(rule, doc, env=None):
             q = re.search(r"(%s)\s*::\s*$" % _QUAL, doc.code[st0:name_at])   # (0.16.7) 이름 바로 앞의 Class:: 만. (0.16.9) 앞 줄에 있어도. (0.16.12) W<T>:: 도
             own = [(o, c) for n, _b, o, c in spans if o < m.start() < c]
             cls = None                                     # (0.16.8) 이 함수가 속한 클래스의 정규화된 이름(선언·정의 짝 확인에 쓴다)
-            if q:
+            in_spec = any(so < m.start() < sc_ for _sn, so, sc_ in specs)
+            if in_spec:
+                ok = False                                 # (0.16.13) 특수화 본문의 선언: 주 템플릿과 구분하지 못해 보류
+            elif q:
                 written = _strip_targs(q.group(1))            # (0.16.12) 템플릿 인자를 뺀다
                 ok = bool(_mfc_resolve(doc, sspans, m.start(), written, mfc, allq))   # 정의: Class:: 의 클래스(0.16.6 이름공간 포함)
                 cls = _mfc_resolve_q(doc, sspans, m.start(), written, allq) if ok else None
+                if ok and _targ_kind(doc.code, st0, st0 + q.start(1), q.group(1)) == "spec":
+                    ok, cls = False, None                  # (0.16.13) 특수화(CW<int>::, template<> …)의 멤버: 주 템플릿의 MFC 근거를 쓰지 않는다
             elif own:
                 o_, c_ = own[-1]
                 cls = "::".join(_scope_at(sspans, o_ + 1))
