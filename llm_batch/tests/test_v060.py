@@ -42,7 +42,7 @@ def write(pkg, rel, lines):
 
 # ------------------------------------------------------------------ DB·HMI 기본 규칙
 pkg3 = os.path.join(work, "DBHMI")
-write(pkg3, "Src/Db.pc", ['#include "sqlca.h"', "void Load(void)", "{", "    EXEC SQL COMMIT;", "    char* p = strdup(\"x\");", "}"])
+write(pkg3, "Src/Db.pc", ['#include "sqlca.h"', "#include <string.h>", "void Load(void)", "{", "    EXEC SQL COMMIT;", "    char* p = strdup(\"x\");", "}"])
 write(pkg3, "Src/Dao.cpp", ["#include <afxdao.h>", '#import "c:\\Program Files\\Common Files\\System\\ado\\msado15.dll" no_namespace rename("EOF", "adoEOF")',
                             "CDaoDatabase g_db;", 'const char* g_cs = "Provider=SQLOLEDB;Data Source=srv";', "// CDaoRecordset 는 주석이라 잡지 않는다"])
 write(pkg3, "Src/Hmi.cpp", ['#include "opcda.h"', '#import "mscomm32.ocx"', "#include <gl\\glaux.h>", "void Help(CWnd* w) { ::WinHelp(w->m_hWnd, \"app.hlp\", HELP_CONTENTS, 0); }",

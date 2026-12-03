@@ -49,8 +49,8 @@ e3 = env(from_vs="2015", to_vs="2022", to_cpp="c++17", scope="warn")
 hold = lambda src: len(V.rule_hits(R["R-T3-MFC-SIG-CHECK"], V.make_doc("t.cpp", src.encode()), e1))
 
 # 1. {} 기본 인자가 있는 정의
-m1 = "typedef UINT TimerId;\nclass W : public CWnd { afx_msg void OnTimer(UINT n, Opt o); };\nvoid W::OnTimer(TimerId n, Opt o = {}) {}\n"
-m1b = "class W : public CWnd { afx_msg void OnTimer(UINT n, Opt o); };\nvoid W::OnTimer(UINT n, Opt o = Opt{1}) {}\n"
+m1 = "typedef UINT TimerId;\nclass W : public CWnd { afx_msg void OnTimer(UINT n); };\nvoid W::OnTimer(TimerId n = TimerId{}) {}\n"   # (0.16.15) 처리 함수는 인자 1개
+m1b = "class W : public CWnd { afx_msg void OnTimer(UINT n); };\nvoid W::OnTimer(UINT n = UINT{1}) {}\n"
 check("1: MFC 정의 'void W::OnTimer(TimerId n, Opt o = {}) {' 를 정의로 찾아 짝이 어긋나니 선언도 보류(수동 검토). 꼴이 맞으면({} 기본 인자 있어도) 둘 다 고침",
       apply("R-T1-MFC-ONTIMER", m1, e1) == m1 and hold(m1) >= 1 and apply("R-T1-MFC-ONTIMER", m1b, e1).count("UINT_PTR") == 2)
 h = "struct HIt : std::iterator<std::forward_iterator_tag, int> { int get(Opt o) const; };"

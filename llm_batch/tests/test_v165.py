@@ -86,7 +86,7 @@ it6 = apply("R-T2-ITERATOR-BASE", "struct I : std::iterator<std::forward_iterato
 check("6: 이미 using value_type 이 있으면 typedef int value_type 을 넣지 않음(나머지 넷만)",
       "typedef int value_type" not in it6 and "using value_type = long" in it6 and "typedef std::forward_iterator_tag iterator_category" in it6)
 check("6: 본문이 std::iterator 를 형식으로 쓰면 바꾸지 않음",
-      hits("R-T2-ITERATOR-BASE", "struct J : std::iterator<std::forward_iterator_tag, int> { typedef std::iterator<std::forward_iterator_tag, int> base; };", e6) == [])
+      all("after" not in h for h in V.rule_hits(R["R-T2-ITERATOR-BASE"], V.make_doc("t.cpp", b"struct J : std::iterator<std::forward_iterator_tag, int> { typedef std::iterator<std::forward_iterator_tag, int> base; };"), e6)))   # (0.16.15) 보류(수동 검토)로 낸다
 
 
 # 7. 끈 자동 수정 규칙

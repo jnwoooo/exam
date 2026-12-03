@@ -193,7 +193,7 @@ for rid in ("R-T2-ITERATOR-BASE", "R-T1-DYN-EXCEPT-REMOVE", "R-T1-REGISTER-REMOV
     fixed = apply(rid, fixed)
 check("C++17: std::iterator 상속, throw(A), register, uncaught_exception, not1, result_of 를 규칙이 바꿈",
       "typedef int value_type;" in fixed and "std::iterator" not in fixed and "throw(A)" not in fixed and "register" not in fixed
-      and "(std::uncaught_exceptions() > 0)" in fixed and "std::not_fn(p)" in fixed and "std::invoke_result<F, int>::type" in fixed)
+      and "(std::uncaught_exceptions() > 0)" in fixed and "[vu_pred_ = (p)]" in fixed and "std::invoke_result<F, int>::type" in fixed)
 check("C++17 변환은 4단계(--scope warn 이상)이고, 고친 곳은 C++20 제거·C++17 사용 중단 수동 목록에서 빠짐",
       not on("R-T1-REGISTER-REMOVE", to_cpp="c++17", scope="build")[0] and on("R-T1-REGISTER-REMOVE", to_cpp="c++17", scope="warn")[0]
       and hits("R-T3-STD20-REMOVED", "bool b = std::uncaught_exception(); auto n = std::not1(p);", to_cpp="c++20") == []
