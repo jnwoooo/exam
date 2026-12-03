@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.16.10"
+VERSION = "0.16.11"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -5148,11 +5148,9 @@ def _iter_index(doc):
             uses.update(x.group(1) for x in re.finditer(r"\b([A-Za-z_]\w*)\s*::\s*iterator\b", code))
             for x in rx_def.finditer(code):
                 k = _paren_close(code, x.end() - 1)
-                o = _def_body_open(code, k) if k >= 0 else -1  # (0.16.9) noexcept(false), throw(), -> 반환형 등도 정의로
-                if o >= 0:
-                    c = _brace_close(code, o)
-                    if c > o and _iter_name_used(code[o + 1:c]):
-                        uses.add(x.group(1))
+                # (0.16.9) noexcept(false), throw(), -> 반환형 등도 정의로. (0.16.11) 함수 try 블록의 catch 본문까지 본다
+                if k >= 0 and any(_iter_name_used(code[o + 1:c]) for o, c in _def_body_spans(code, k)):
+                    uses.add(x.group(1))
             for x in re.finditer(r"\bstd\s*::\s*iterator\s*<", code):
                 if not _ITER_BASE_CLAUSE.search(code[max(0, x.start() - 60):x.end()]):
                     std_rels.add(d.rel)
@@ -5382,6 +5380,35 @@ def _def_body_open(code, k):
     ')' 와 '{' 사이의 const, volatile, &, &&, noexcept, noexcept(…), throw(…), override, final, -> 반환형, __호출규약, try 를 건너뛴다"""
     m = _DEF_TRAILER_RE.match(code, k + 1, min(len(code), k + 600))
     return m.end() - 1 if m else -1
+
+
+def _def_body_spans(code, k):
+    """(0.16.11) code[k] 가 인자 목록의 닫는 ')' 인 함수 정의의 본문들 [('{', '}')]. 정의가 아니면 [].
+    함수 try 블록(f() try { … } catch (…) { … } catch (…) { … })이면 뒤에 이어지는 catch 본문들도 넣는다"""
+    o = _def_body_open(code, k)
+    if o < 0:
+        return []
+    c = _brace_close(code, o)
+    if c <= o:
+        return []
+    spans = [(o, c)]
+    if re.search(r"\btry\s*$", code[k + 1:o]):
+        p = c + 1
+        while True:
+            m = re.compile(r"\s*catch\s*\(").match(code, p, min(len(code), p + 200))
+            if not m:
+                break
+            pc = _paren_close(code, m.end() - 1)
+            m2 = re.compile(r"\s*\{").match(code, pc + 1, min(len(code), pc + 64)) if pc > 0 else None
+            if not m2:
+                break
+            o2 = m2.end() - 1
+            c2 = _brace_close(code, o2)
+            if c2 <= o2:
+                break
+            spans.append((o2, c2))
+            p = c2 + 1
+    return spans
 
 
 _MFC_SIG_NEW = {   # (0.16.8) MFC 처리 함수의 새 시그니처(이미 바꾼 선언·정의)
@@ -6818,7 +6845,7 @@ def _lib_users(projects, all_libs, sln_of=None):
                 """글 하나 -> 같은 차례의 패키지 기준 경로 후보들. 풀지 못한 매크로면 None, 패키지 밖(절대 경로)이면 []"""
                 t = t.replace("\\", "/").strip().strip('"')
                 for k in _LIB_MACROS:
-                    t = re.sub(r"\$\(%s\)/?" % k, (vals[k] + "/") if vals[k] else "", t, flags=re.I)
+                    t = re.sub(r"\$\(%s\)" % k, lambda _m, v=vals[k]: v, t, flags=re.I)   # (0.16.11) 값 그대로(lib\$(Platform)$(Configuration) 는 lib/x64Release). 빈 값의 '//' 는 normpath 가 접는다
                 bases = [pdir]
                 mm = re.match(r"\$\((ProjectDir|SolutionDir)\)/?", t, re.I)
                 if mm:
@@ -8249,39 +8276,56 @@ def build_error_recheck(ctx):
 
 
 def _orig_to_merged_ranges(ctx, rel, merged):
-    """(0.16.8) 원본(패키지)의 줄 번호 -> 결과본(work/merged)에서 그 줄이 있을 수 있는 줄 범위(처음, 끝. 1부터). 지운 줄은 None.
-    결과본에 그 파일이 없으면(고치지 않음) 같은 줄. 바꾼 구간의 줄은 그 구간 전체로 본다(줄 수가 달라도)"""
+    """(0.16.8) 원본(패키지)의 줄 번호 -> 결과본(work/merged)에서 그 줄이 된 줄들의 집합(1부터). 지운 줄은 빈 집합.
+    결과본에 그 파일이 없으면(고치지 않음) 같은 줄.
+    (0.16.11) 바꾼 구간을 통째로 잇지 않는다(이웃한 두 줄을 서로 다른 수정이 바꾸면 한 구간으로 묶여 남은 오류를 다른 줄의 것으로 볼 수 있다).
+    줄 수가 같은 구간은 차례대로 하나씩 잇고, 다르면 결과본의 줄마다 가장 닮은 원본 줄에 잇는다. 닮은 정도로 가리지 못한 줄은 구간의 원본 줄 모두에 잇는다"""
     try:
         a = (_decode_text(read_bytes(os.path.join(ctx.package, *rel.split("/")))) or "").replace("\r\n", "\n").split("\n")
     except Exception:
         return {}
     f = os.path.join(merged, *rel.split("/"))
     if not os.path.isfile(f):
-        return {i: (i, i) for i in range(1, len(a) + 1)}
+        return {i: {i} for i in range(1, len(a) + 1)}
     try:
         b = (_decode_text(read_bytes(f)) or "").replace("\r\n", "\n").split("\n")
     except Exception:
         return {}
+    return _line_map_sets(a, b)
+
+
+def _line_map_sets(a, b):
+    """(0.16.11) 줄 목록 a(원본) -> b(결과본)의 대응. 돌려주는 값: {원본 줄(1부터): 결과본 줄 집합}"""
     out = {}
+    sim = lambda x, y: difflib.SequenceMatcher(None, " ".join(x.split()), " ".join(y.split()), autojunk=False).ratio()
     for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
-        for k in range(i1, i2):
-            if op == "equal":
-                out[k + 1] = (j1 + (k - i1) + 1, j1 + (k - i1) + 1)
-            elif op == "replace":
-                out[k + 1] = (j1 + 1, j2)
-            else:
-                out[k + 1] = None                              # 지운 줄
+        if op == "equal" or (op == "replace" and i2 - i1 == j2 - j1 and all(sim(a[i1 + k], b[j1 + k]) >= 0.5 for k in range(i2 - i1))):
+            for k in range(i2 - i1):
+                out[i1 + k + 1] = {j1 + k + 1}                 # 같은 줄, 또는 줄 수가 같고 차례대로 닮은 구간: 하나씩
+        elif op == "delete":
+            for k in range(i1, i2):
+                out[k + 1] = set()
+        elif op == "replace":
+            for k in range(i1, i2):
+                out[k + 1] = set()
+            for j in range(j1, j2):
+                sc = sorted(((sim(a[i], b[j]), i) for i in range(i1, i2)), reverse=True)
+                if sc and sc[0][0] >= 0.5 and (len(sc) == 1 or sc[0][0] - sc[1][0] >= 0.1):
+                    out[sc[0][1] + 1].add(j + 1)
+                else:
+                    for i in range(i1, i2):
+                        out[i + 1].add(j + 1)               # 가리지 못함: 구간의 원본 줄 모두
     return out
 
 
 def _recheck_by_location(rng, originals, own, fixed_lines, remain):
     """(0.16.8) 고친 뒤 남은 진단(remain: 이 번역 단위의 같은 (파일, 코드))을 원본 자리로 되짚는다.
     originals: 그 (파일, 코드)의 원본 [(줄, 메시지)](고치지 않은 것 포함), own: 고친 이슈가 맡은 원본 [(줄, 메시지)], fixed_lines: 고친 이슈의 줄.
-    (0.16.9) 메시지로 묶지 않는다. 남은 진단 하나마다
-      1) 고치지 않은 원본 가운데 같은 메시지가 그 자리(원본 줄의 결과본 범위)에 있으면 그것으로 설명된다(한 자리에 하나씩)
-      2) 아니면 고친 이슈의 자리에서 왔으면 그 이슈가 남은 것이다(메시지가 바뀌었어도: 고친 글이 오류 문구만 바꾼 것)
-      3) 아니면 고치지 않은 원본이 그 자리에 있으면 그것의 문구가 바뀐 것으로 본다
-      4) 어디에서도 오지 않았으면 가리지 못한 것이다
+    rng: {원본 줄: 결과본 줄 집합}(0.16.11. 앞 판의 (처음, 끝) 범위도 받는다).
+    남은 진단 하나마다 그것이 올 수 있는 원본 줄(후보)을 구한다.
+      후보가 한 줄이면: 1) 고치지 않은 같은 메시지의 원본 2) 고친 이슈의 자리(메시지가 바뀌었어도 남은 것) 3) 고치지 않은 원본의 문구가 바뀐 것
+      (0.16.11) 후보가 여러 줄이고 그 가운데 고친 이슈의 줄이 있으면 그 이슈들은 남은 것으로 본다(어느 줄의 오류인지 가리지 못하니 고쳐졌다고 하지 않는다)
+      후보가 없으면 가리지 못한 것이다
     고치지 않은 같은 오류가 다른 수정으로 없어져도 건수로 메우지 않는다. 돌려주는 값: (남은 고친 줄 집합, 가리지 못한 건수)"""
     avail = {}
     for o in originals:
@@ -8292,19 +8336,28 @@ def _recheck_by_location(rng, originals, own, fixed_lines, remain):
         if not rng:
             return ol == L
         r_ = rng.get(ol)
-        return r_ is not None and r_[0] <= L <= r_[1]
+        if r_ is None:
+            return False
+        if isinstance(r_, tuple):
+            return r_[0] <= L <= r_[1]
+        return L in r_
+    lines_all = {o[0] for o in originals} | set(fixed_lines)
     sure, unexplained = set(), 0
     for d in remain:
         L, k = d["line"], _diag_msg_key(d.get("msg"))
-        c1 = [o for o in sorted(avail) if avail[o] > 0 and o[1] == k and inr(o[0], L)]
+        cand = {ol for ol in lines_all if inr(ol, L)}
+        fx = [ln for ln in fixed_lines if ln in cand]
+        if len(cand) > 1 and fx:
+            sure.update(fx)                                    # (0.16.11) 여러 원본 줄로 이어지는 자리: 고친 이슈를 고쳐졌다고 하지 않는다
+            continue
+        c1 = [o for o in sorted(avail) if avail[o] > 0 and o[1] == k and o[0] in cand]
         if c1:
             avail[c1[0]] -= 1
             continue
-        fx = [ln for ln in fixed_lines if inr(ln, L)]
         if fx:
             sure.update(fx)
             continue
-        c3 = [o for o in sorted(avail) if avail[o] > 0 and inr(o[0], L)]
+        c3 = [o for o in sorted(avail) if avail[o] > 0 and o[0] in cand]
         if c3:
             avail[c3[0]] -= 1
             continue
