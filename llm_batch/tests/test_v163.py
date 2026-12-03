@@ -47,7 +47,7 @@ def state(rid, e):
     return V.rule_state(next(r for r in V.RULES if r["id"] == rid), dict(e, compat=3))
 
 
-check("판 0.16.3 이상", V.VERSION >= "0.16.3")
+check("판 0.16.3 이상", tuple(int(x) for x in V.VERSION.split(".")) >= (0, 16, 3))
 # ---------------------------------------------------------------- 1. 대상 MSVC 판
 e50, e51 = env(to_msvc="14.50"), env(to_msvc="14.51")
 check("--to-msvc 14.50: tr1·hash_map 등이 아직 있어 제거 경로는 꺼지고 설정 안내가 켜짐(14.51 은 반대). hash_map 의 코드 처리는 VS2022 와 같이 2단계(--scope all)",

@@ -116,6 +116,7 @@ import fnmatch
 import getpass
 import glob
 import hashlib
+import itertools
 import json
 import os
 import posixpath
@@ -140,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.16.9"
+VERSION = "0.16.10"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -1062,7 +1063,7 @@ def collect_opts(args, saved=None):
 #       실행 폴더의 state.db 한 파일에 둔다. 중단 후 재개와 보고서의 근거가 된다.
 # 주의: DB는 주 스레드에서만 쓴다. 병렬 작업은 결과를 돌려주기만 한다.
 # ============================================================================
-LOGS = Log("M03.저장소")
+LOGST = Log("M03.저장소")   # (0.16.10) 아래 구조분석의 LOGS 와 이름이 겹쳐 덮였다
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
@@ -1089,6 +1090,16 @@ CREATE TABLE IF NOT EXISTS llm_calls(id INTEGER PRIMARY KEY, task_id INTEGER, at
 CREATE TABLE IF NOT EXISTS llm_cache(key TEXT PRIMARY KEY, response TEXT);
 CREATE TABLE IF NOT EXISTS verifications(id INTEGER PRIMARY KEY, path TEXT, level TEXT,
     result TEXT, detail TEXT);
+CREATE INDEX IF NOT EXISTS ix_issues_path2 ON issues(path, status);
+CREATE INDEX IF NOT EXISTS ix_issues_rule ON issues(rule_id, status);
+CREATE INDEX IF NOT EXISTS ix_issues_status ON issues(status);
+CREATE INDEX IF NOT EXISTS ix_edits_path ON edits(path, base);
+CREATE INDEX IF NOT EXISTS ix_functions_name ON functions(name);
+CREATE INDEX IF NOT EXISTS ix_functions_path ON functions(path);
+CREATE INDEX IF NOT EXISTS ix_includes_path ON includes(path);
+CREATE INDEX IF NOT EXISTS ix_includes_header ON includes(header);
+CREATE INDEX IF NOT EXISTS ix_tasks_path ON tasks(path);
+CREATE INDEX IF NOT EXISTS ix_verif_path ON verifications(path);
 """
 
 
@@ -1992,7 +2003,7 @@ def word_parts(name):
 # 규칙은 다시 실행해도 같은 결과여야 한다(이미 고친 곳을 또 잡지 않는다).
 # 수정: 규칙 추가는 RULES 에 항목을 더한다. 정규식은 code(주석/문자열 가린 본문)에 적용된다.
 # ============================================================================
-LOGR = Log("M05.규칙")
+LOGRU = Log("M05.규칙")   # (0.16.10) 재처리의 LOGR 이 이 이름을 덮어 규칙 로그가 재처리(M10b)로 찍혔다
 
 _NONSTDC = r"strdup|stricmp|strnicmp|strcmpi|memicmp|itoa|ltoa|ultoa|strlwr|strupr|getch|getche|kbhit|putch|wcsdup|wcsicmp|wcsnicmp"
 _STD17_REMOVED = r"auto_ptr|bind1st|bind2nd|ptr_fun|mem_fun|mem_fun_ref|random_shuffle|unary_function|binary_function"
@@ -3005,7 +3016,7 @@ def load_rules(extra_path):
             if r["id"] in ids:
                 rules = [x for x in rules if x["id"] != r["id"]]
             rules.append(r)
-        LOGR.info("외부 규칙 %d건 읽음: %s" % (len(extra), cand))
+        LOGRU.info("외부 규칙 %d건 읽음: %s" % (len(extra), cand))
     elif extra_path:
         raise UserInputError("규칙 파일이 없습니다: %s" % extra_path)
     return rules
@@ -4782,21 +4793,50 @@ def _det_abs_double(rule, doc, env=None):
     return hits
 
 
+_PKG_TOK = itertools.count(1)                                  # (0.16.10) 실행 맥락마다 붙이는 번호(패키지 캐시의 열쇠)
+
+
 def _pkg_docs(doc):
-    """(0.16.2) 패키지의 소스 문서들(검사 단계 밖에서는 이 파일만)"""
+    """(0.16.2) 패키지의 소스 문서들(검사 단계 밖에서는 이 파일만).
+    (0.16.10) 한 번에 하나씩 읽어 돌려준다(전부를 메모리에 두지 않는다). 읽지 못한 파일은 건너뛴다"""
     ctx = _DET.get("ctx")
     if ctx is not None:
         try:
-            return [get_doc(ctx, r["path"]) for r in ctx.store.q("SELECT path FROM files WHERE kind='source'")]
+            paths = [r["path"] for r in ctx.store.q("SELECT path FROM files WHERE kind='source'")]
         except Exception:
-            pass
+            paths = None
+        if paths is not None:
+            def gen():
+                for p_ in paths:
+                    try:
+                        yield get_doc(ctx, p_)
+                    except Exception:
+                        continue
+            return gen()
     return [doc]
 
 
-def _pkg_cached(doc, tag, fn):
-    """(0.16.2) 패키지 전체에서 한 번만 모으는 값(실행마다 캐시)"""
+def _pkg_key(doc):
+    """(0.16.10) 패키지 캐시의 열쇠. 실행 맥락마다 새 번호를 붙인다(id(ctx) 는 앞 실행의 맥락이 사라진 뒤 같은 값이 다시 나올 수 있다).
+    검사 단계 밖(맥락 없음)이면 None: 캐시하지 않는다"""
     ctx = _DET.get("ctx")
-    key = id(ctx) if ctx is not None else ("doc", doc.rel, len(doc.text))
+    if ctx is None:
+        return None
+    tok = getattr(ctx, "_pkg_tok", None)
+    if tok is None:
+        tok = next(_PKG_TOK)
+        try:
+            ctx._pkg_tok = tok
+        except Exception:
+            return None
+    return tok
+
+
+def _pkg_cached(doc, tag, fn):
+    """(0.16.2) 패키지 전체에서 한 번만 모으는 값(실행마다 캐시). (0.16.10) 맥락이 없으면 캐시하지 않는다"""
+    key = _pkg_key(doc)
+    if key is None:
+        return fn(_pkg_docs(doc))
     cache = _DET.setdefault("pkg_cache_" + tag, {})
     if key not in cache:
         cache.clear()
@@ -5094,28 +5134,42 @@ def _iter_name_used(text):
 _ITER_BASE_CLAUSE = re.compile(r"[:,]\s*(?:(?:public|protected|private|virtual)\s+)*std\s*::\s*iterator\s*<\Z")   # (0.16.8) 기반 목록의 std::iterator< (끝에 붙은 것만)
 
 
+def _iter_index(doc):
+    """(0.16.10) 패키지 전체에서 std::iterator 상속에 기대는 곳(실행마다 한 번 모음).
+    돌려주는 값: (클래스 밖 멤버 정의의 본문이 iterator 이름을 쓰거나 X::iterator 를 쓰는 클래스 X 의 짧은 이름 집합,
+                 std::iterator<…> 를 형식으로 쓰는(기반 목록이 아닌) 파일 집합)"""
+    def collect(docs):
+        uses, std_rels = set(), set()
+        rx_def = re.compile(r"\b([A-Za-z_]\w*)\s*::\s*(?:operator\s*[^\s(]+|~?[A-Za-z_]\w*)\s*\(")
+        for d in docs:
+            code = d.code
+            if "iterator" not in code:
+                continue                                       # 두 검사 모두 iterator 글이 있어야 한다
+            uses.update(x.group(1) for x in re.finditer(r"\b([A-Za-z_]\w*)\s*::\s*iterator\b", code))
+            for x in rx_def.finditer(code):
+                k = _paren_close(code, x.end() - 1)
+                o = _def_body_open(code, k) if k >= 0 else -1  # (0.16.9) noexcept(false), throw(), -> 반환형 등도 정의로
+                if o >= 0:
+                    c = _brace_close(code, o)
+                    if c > o and _iter_name_used(code[o + 1:c]):
+                        uses.add(x.group(1))
+            for x in re.finditer(r"\bstd\s*::\s*iterator\s*<", code):
+                if not _ITER_BASE_CLAUSE.search(code[max(0, x.start() - 60):x.end()]):
+                    std_rels.add(d.rel)
+        return uses, std_rels
+    return _pkg_cached(doc, "iter_uses", collect)
+
+
 def _iter_used_elsewhere(doc, cls, header):
     """(0.16.8) std::iterator 를 상속한 클래스 cls 의 기반 형식에 이 클래스 본문 밖이 기대는가(패키지 전체를 본다)
     - 클래스 밖의 멤버 함수 정의(cls::f(…) { … }, cls::operator++ 등)의 본문이 iterator 이름을 쓴다
     - 어디서든 cls::iterator(물려받은 이름)를 쓴다
-    - 클래스가 헤더에 있고 다른 파일이 std::iterator<…> 를 형식으로 쓴다(그 헤더의 클래스를 기반 포인터로 바꿀 수 있다. 어느 클래스의 것인지 못 가린다)"""
-    defs = re.compile(r"\b%s\s*::\s*(?:operator\s*[^\s(]+|~?[A-Za-z_]\w*)\s*\(" % re.escape(cls))
-    for d in _pkg_docs(doc):
-        code = d.code
-        if re.search(r"\b%s\s*::\s*iterator\b" % re.escape(cls), code):
-            return True
-        for x in defs.finditer(code):
-            k = _paren_close(code, x.end() - 1)
-            o = _def_body_open(code, k) if k >= 0 else -1    # (0.16.9) noexcept(false), throw(), -> 반환형 등도 정의로 본다
-            if o >= 0:
-                c = _brace_close(code, o)
-                if c > o and _iter_name_used(code[o + 1:c]):
-                    return True
-        if header and d.rel != doc.rel:
-            for x in re.finditer(r"\bstd\s*::\s*iterator\s*<", code):
-                if not _ITER_BASE_CLAUSE.search(code[max(0, x.start() - 60):x.end()]):
-                    return True
-    return False
+    - 클래스가 헤더에 있고 다른 파일이 std::iterator<…> 를 형식으로 쓴다(그 헤더의 클래스를 기반 포인터로 바꿀 수 있다. 어느 클래스의 것인지 못 가린다)
+    (0.16.10) 패키지는 실행마다 한 번만 훑는다(_iter_index)"""
+    uses, std_rels = _iter_index(doc)
+    if cls in uses:
+        return True
+    return bool(header and any(r != doc.rel for r in std_rels))
 
 
 def _det_iterator_base(rule, doc, env=None):
@@ -5350,44 +5404,79 @@ def _mfc_resolve_q(doc, spans, pos, written, allq):
     return None if hits else ""
 
 
+def _mfc_sites(doc, name, allq):
+    """(0.16.10) 패키지 전체의 처리 함수 name 의 선언·정의 자리(실행마다 한 번 모음).
+    돌려주는 값: [{"cls": 정규화된 클래스 이름(정의의 클래스를 못 풀면 None), "short": 짧은 이름, "snip": 문장 글, "off": 이름의 자리}]
+    클래스 본문의 선언(직접 멤버)과 클래스 밖의 정의('Class::name(…) {', noexcept 등 포함)를 모은다. 호출(Base::name(x);)은 뺀다"""
+    def collect(docs):
+        out = []
+        rx_def = re.compile(r"((?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)*[A-Za-z_]\w*)\s*::\s*(%s)\s*\(" % re.escape(name))
+        rx_decl = re.compile(r"\b%s\s*\(" % re.escape(name))
+        for d in docs:
+            code = d.code
+            if name not in code:
+                continue
+            sp = _scope_spans(code)
+
+            def snip(pos):
+                st = max(code.rfind(";", 0, pos), code.rfind("{", 0, pos), code.rfind("}", 0, pos), pos - 400) + 1
+                k = _paren_close(code, code.find("(", pos))
+                en = k + 1 if k > 0 else pos + 200
+                return code[st:en], pos - st
+            for n_, _b, o, c in _class_spans(code):
+                sc = _scope_at(sp, o - 1)
+                if sc and sc[-1] == n_:
+                    sc = sc[:-1]
+                body = _top_level(code[o + 1:c])
+                for x in rx_decl.finditer(body):
+                    t, off = snip(o + 1 + x.start())
+                    out.append({"cls": "::".join(sc + [n_]), "short": n_, "snip": t, "off": off})
+            for x in rx_def.finditer(code):
+                written = re.sub(r"\s+", "", x.group(1))
+                k = _paren_close(code, x.end() - 1)
+                if k < 0 or _def_body_open(code, k) < 0:
+                    continue                                   # (0.16.9) noexcept 등이 붙은 정의도 정의로. 호출은 뺀다
+                res = _mfc_resolve_q(d, sp, x.start(), written, allq)
+                if res == "":
+                    continue                                   # 패키지 밖 클래스(CWnd::OnTimer 등)
+                t, off = snip(x.start(2))
+                out.append({"cls": res, "short": written.split("::")[-1], "snip": t, "off": off})
+        return out
+    return _pkg_cached(doc, "mfc_sites_" + name, collect)
+
+
 def _mfc_pair_ok(doc, pats, cls, name, allq):
     """(0.16.8) 클래스 cls 의 처리 함수 name 의 선언(클래스 본문)과 정의(Class::name)를 패키지에서 모두 찾아, 모두 규칙의 꼴(pats)에 걸리고
     정의의 'Class::' 를 cls 로 풀 수 있을 때만 True. 하나라도 꼴이 다르거나(반환형을 typedef 로 쓴 정의 등) 어느 클래스인지 못 풀면
-    선언만 바뀌고 정의는 그대로 남는다(반환형·인자가 어긋남). 그때는 고치지 않고 수동 검토(R-T3-MFC-SIG-CHECK)로 넘긴다"""
+    선언만 바뀌고 정의는 그대로 남는다(반환형·인자가 어긋남). 그때는 고치지 않고 수동 검토(R-T3-MFC-SIG-CHECK)로 넘긴다.
+    (0.16.10) 자리는 실행마다 한 번 모으고(_mfc_sites) 결과도 기억한다(자리마다 패키지 전체를 다시 읽던 것이 병목이었다)"""
+    key = _pkg_key(doc)
+    memo = _DET.setdefault("mfc_pair_memo", {})
+    mk = (key, cls, name, tuple(p[0] for p in pats))
+    if key is not None and mk in memo:
+        return memo[mk]
     short = cls.split("::")[-1]
-    for d in _pkg_docs(doc):
-        code = d.code
-        if name not in code:
+    ok = True
+    for s_ in _mfc_sites(doc, name, allq):
+        if s_["short"] != short:
             continue
-        sp = _scope_spans(code)
-        sites = []
-        for n_, _b, o, c in _class_spans(code):
-            sc = _scope_at(sp, o - 1)
-            if sc and sc[-1] == n_:
-                sc = sc[:-1]
-            if "::".join(sc + [n_]) == cls:
-                body = _top_level(code[o + 1:c])
-                sites += [o + 1 + x.start() for x in re.finditer(r"\b%s\s*\(" % re.escape(name), body)]
-        for x in re.finditer(r"((?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)*[A-Za-z_]\w*)\s*::\s*(%s)\s*\(" % re.escape(name), code):
-            written = re.sub(r"\s+", "", x.group(1))
-            if written.split("::")[-1] != short:
-                continue
-            k = _paren_close(code, x.end() - 1)            # 짝 ')' 뒤가 정의 본문 '{' 인 것만(Base::OnTimer(n); 같은 호출은 뺀다)
-            if k < 0 or _def_body_open(code, k) < 0:
-                continue                                   # (0.16.9) noexcept, noexcept(…), throw(), override 등이 붙은 정의도 정의로 본다
-            res = _mfc_resolve_q(d, sp, x.start(), written, allq)
-            if res is None:
-                return False                               # 같은 짧은 이름의 클래스가 여럿: 이 정의가 cls 의 것인지 모른다
-            if res == cls:
-                sites.append(x.start(2))
-        if not sites:
+        if s_["cls"] is None:
+            ok = False                                         # 같은 짧은 이름의 클래스가 여럿: 이 정의가 cls 의 것인지 모른다
+            break
+        if s_["cls"] != cls:
             continue
-        spans_hit = [(y.start(), y.end()) for pat, _g, _a in pats for y in _rx(pat).finditer(code)]
-        if name in _MFC_SIG_NEW:                           # 이미 새 꼴인 선언·정의(LRESULT, UINT_PTR, DWORD)도 짝이 맞는다
-            spans_hit += [(y.start(), y.end()) for y in re.finditer(_MFC_SIG_NEW[name], code)]
-        if any(not any(a <= p < b for a, b in spans_hit) for p in sites):
-            return False                                   # 규칙의 꼴에 걸리지 않는 선언·정의가 있다(그것은 바뀌지 않는다)
-    return True
+        t, off = s_["snip"], s_["off"]
+        hit = any(y.start() <= off < y.end() for pat, _g, _a in pats for y in _rx(pat).finditer(t))
+        if not hit and name in _MFC_SIG_NEW:                   # 이미 새 꼴인 선언·정의(LRESULT, UINT_PTR, DWORD)도 짝이 맞는다
+            hit = any(y.start() <= off < y.end() for y in re.finditer(_MFC_SIG_NEW[name], t))
+        if not hit:
+            ok = False                                         # 규칙의 꼴에 걸리지 않는 선언·정의가 있다(그것은 바뀌지 않는다)
+            break
+    if key is not None:
+        if len(memo) > 20000:
+            memo.clear()
+        memo[mk] = ok
+    return ok
 
 
 def _det_mfc_sig(rule, doc, env=None):
@@ -15245,6 +15334,32 @@ def _scrt_raw_hit(s, lo, hi, names, mode):
     return ""
 
 
+def _files_mentioning(ctx, word, rels):
+    """(0.16.10) rels 가운데 글자 word 가 든 파일(스냅샷의 바이트에서 찾는다. 분석하지 않으므로 빠르다).
+    UTF-16 파일과 읽지 못한 파일은 늘 넣는다(바이트로 찾을 수 없다). 실행마다 이름별로 기억한다"""
+    cache = ctx.__dict__.setdefault("_mention_cache", {})
+    key = (word, len(rels))
+    if key in cache:
+        return cache[key]
+    try:
+        wb = word.encode("ascii")
+    except UnicodeEncodeError:
+        return list(rels)
+    out = []
+    for rel in rels:
+        try:
+            data = read_bytes(ctx.snap(rel))
+        except OSError:
+            out.append(rel)
+            continue
+        if data[:2] in (b"\xff\xfe", b"\xfe\xff") or b"\x00" in data[:400] or wb in data:
+            out.append(rel)
+    if len(cache) > 5000:
+        cache.clear()
+    cache[key] = out
+    return out
+
+
 def _scrt_src_files(ctx):
     return [r["path"] for r in ctx.store.q("SELECT path FROM files WHERE kind='source' AND status IN ('대상','읽기전용','범위제외') ORDER BY path")]
 
@@ -15597,7 +15712,7 @@ def _scrt_param(ctx, rel, s1, blocks, big, pos, p, track, mode, R, fail, flo, fh
         if re.search(r"\b%s\b" % re.escape(short), _read_any(ctx, r["path"]) or ""):
             return fail("함수 %s 가 .def(%s)에 있다(패키지 밖에서 부른다)" % (short, r["path"]))
     sizes, ncall = [], 0
-    for crel in _scrt_src_files(ctx):
+    for crel in _files_mentioning(ctx, short, _scrt_src_files(ctx)):   # (0.16.10) 이름이 든 파일만 분석한다(모든 파일을 다시 읽던 병목)
         cd = get_doc(ctx, crel)
         if not cd.ok or short not in cd.text:
             continue

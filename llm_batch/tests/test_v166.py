@@ -36,7 +36,7 @@ def apply(rid, code, e):
     return "".join(out) + d.text[last:]
 
 
-check("판 0.16.6 이상", V.VERSION >= "0.16.6")
+check("판 0.16.6 이상", tuple(int(x) for x in V.VERSION.split(".")) >= (0, 16, 6))
 
 
 # 1. Windows 경로의 대소문자

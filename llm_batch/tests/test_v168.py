@@ -43,7 +43,7 @@ def apply(rid, code, e, rel="t.cpp", others=()):
     return "".join(out) + d.text[last:]
 
 
-check("판 0.16.8 이상", V.VERSION >= "0.16.8")
+check("판 0.16.8 이상", tuple(int(x) for x in V.VERSION.split(".")) >= (0, 16, 8))
 
 # ---------------------------------------------------------------- 1. 이름공간 안의 OnNcHitTest
 e1 = env(from_vs="2008", to_vs="2022")

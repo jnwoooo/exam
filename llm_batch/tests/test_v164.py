@@ -18,7 +18,7 @@ def check(name, cond):
     checks.append((name, bool(cond)))
 
 
-check("판 0.16.4 이상", V.VERSION >= "0.16.4")
+check("판 0.16.4 이상", tuple(int(x) for x in V.VERSION.split(".")) >= (0, 16, 4))
 # ---------------------------------------------------------------- 1. dumpbin 출력 읽기
 DIR_OLD = 'Linker Directives\n-----------------\n/DEFAULTLIB:"LIBC"\n/DEFAULTLIB:"OLDNAMES"\n'
 DIR_NEW = ('Linker Directives\n-----------------\n/FAILIFMISMATCH:"_MSC_VER=1600"\n/FAILIFMISMATCH:"_ITERATOR_DEBUG_LEVEL=0"\n'

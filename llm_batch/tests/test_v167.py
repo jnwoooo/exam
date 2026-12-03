@@ -45,7 +45,7 @@ def apply(rid, code, e):
     return "".join(out) + d.text[last:]
 
 
-check("판 0.16.7 이상", V.VERSION >= "0.16.7")
+check("판 0.16.7 이상", tuple(int(x) for x in V.VERSION.split(".")) >= (0, 16, 7))
 
 # ---------------------------------------------------------------- 1. 재처리의 규칙 선택 순서
 class _Stop(Exception):

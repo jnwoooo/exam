@@ -69,7 +69,7 @@ def apply(rid, code, **kw):
 
 
 # ---------------------------------------------------------------- 1. 판과 기본값
-check("판 0.16.2 이상", V.VERSION >= "0.16.2")
+check("판 0.16.2 이상", tuple(int(x) for x in V.VERSION.split(".")) >= (0, 16, 2))
 check("--compat-llm 기본 3(환경값과 실행 옵션)", env()["compat"] == 3 and V.compat_level_of(None, 3) == 3
       and "3(기본" in V._COMPAT_HELP or "기본 3" in V._COMPAT_HELP)
 try:

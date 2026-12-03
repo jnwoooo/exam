@@ -51,7 +51,7 @@ def apply(rid, code, e):
     return "".join(out) + d.text[last:]
 
 
-check("판 0.16.5 이상", V.VERSION >= "0.16.5")
+check("판 0.16.5 이상", tuple(int(x) for x in V.VERSION.split(".")) >= (0, 16, 5))
 # 1. 제거 조건이 표준 전환 조건까지 막지 않음
 e1 = env(from_vs="2022", to_vs="2026", from_cpp="c++14", to_cpp="c++17", to_msvc="14.50")
 check("1: VS2022/C++14 -> VS2026/MSVC 14.50/C++17 에서 tr1 치환(R-T1-TR1-NAMESPACE)이 C++17 전환으로 켜짐",

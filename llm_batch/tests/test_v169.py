@@ -43,7 +43,7 @@ def apply(rid, code, e, rel="t.cpp", others=()):
     return "".join(out) + d.text[last:]
 
 
-check("판 0.16.9 이상", V.VERSION >= "0.16.9")
+check("판 0.16.9 이상", tuple(int(x) for x in V.VERSION.split(".")) >= (0, 16, 9))
 e1 = env(from_vs="2008", to_vs="2022")
 
 # ---------------------------------------------------------------- 1. 한정자와 함수 이름이 다른 줄
