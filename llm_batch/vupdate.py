@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.16.16"
+VERSION = "0.16.17"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -4159,6 +4159,7 @@ def _pkg_declared(doc, names, tag="posix", universe=None):
                 docs = [doc]
         found = set()
         allnames = set(universe) if universe is not None else set(_NONSTDC_HDR)
+        rx_all = _rx(r"(?<![\w$])(%s)(?![\w$])" % "|".join(sorted(allnames, key=len, reverse=True))) if allnames and tag != "std" else None   # (0.16.17) 헤더 찾기(std)는 바꾸는 판정이 아니라 빼지 않는다
         for d in docs:
             st = d.struct
             for m in _DECL_NAME_RE.finditer(st):
@@ -4170,6 +4171,9 @@ def _pkg_declared(doc, names, tag="posix", universe=None):
                 if (pw and pw.group(1) not in _KW_STOP and pw.group(1) not in ("return", "case")) or before.endswith(("*", "&")) \
                         or re.search(r"\bdefine[ \t]+$", d.code[max(0, m.start() - 20):m.start()]):
                     found.add(n)
+            for m in (rx_all.finditer(st) if rx_all is not None else ()):   # (0.16.17) 지역 변수·람다(auto getch = […]), 매개변수, 멤버, 다른 이름공간의 같은 이름
+                if m.group(1) not in found and _name_decl_use(st, m.start(), m.end()):
+                    found.add(m.group(1))
             for m in re.finditer(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)", d.code, re.M):   # 같은 이름의 매크로
                 if m.group(1) in allnames:
                     found.add(m.group(1))
@@ -5023,32 +5027,81 @@ def _scrt_site_judge(d, blocks, big, m, name, parts, cl):
 _CRT_REDEF_HDRS = {"strsafe.h"}   # (0.16.16) CRT 함수 이름을 매크로로 바꾸는 것으로 알려진 헤더(STRSAFE_NO_DEPRECATE 가 없으면 strcpy 등을 다른 이름으로)
 
 
+_CRT_NAME_UNIVERSE = set((_SCRT_OLD + "|" + _SCRT_NEW + "|" + _SCRT_TCHAR + "|itoa|ltoa|ultoa|strlwr|strupr").split("|"))   # (0.16.17) 호출 대상을 확인하는 CRT 이름
+
+
+def _name_decl_use(st, s, e):
+    """(0.16.17) st[s:e] 의 이름이 그 이름을 새로 정하는(가리는) 자리인지. 돌려주는 값: '' (호출·값으로 쓰는 곳) / 'decl' / 'assign' / 'qual'.
+    decl: 앞이 형식 이름·*·&·> 이고 뒤가 ( ; , ) [ ] { = : (함수·변수·매개변수·멤버 선언, 함수 포인터 선언자 (*name) 포함).
+    assign: 뒤가 = (== 아님. auto name = [](…){…}; 지역 람다, 초기화 캡처 [name = …], 변수에 대입).
+    qual: std 가 아닌 이름으로 한정(ns::name, using ns::name;). 멤버 접근(.name, ->name), ::name, std::name 은 '' """
+    before = st[max(0, s - 80):s].rstrip()
+    j = e
+    while j < len(st) and st[j] in " \t\r\n":
+        j += 1
+    nxt = st[j:j + 2]
+    if before.endswith((".", "->")):
+        return ""
+    if before.endswith("::"):
+        q = re.search(r"([A-Za-z_]\w*)\s*::$", before)
+        return "" if (not q or q.group(1) == "std") else "qual"
+    if nxt.startswith("=") and not nxt.startswith("=="):
+        return "assign"
+    pw = re.search(r"(?<![\w])([A-Za-z_]\w*)$", before)
+    typeish = bool(pw and pw.group(1) not in _KW_STOP and pw.group(1) not in ("return", "case"))
+    if not typeish and before.endswith(("*", "&")) and not before.endswith("&&"):
+        k = len(before)
+        while k > 0 and before[k - 1] in "*& \t\r\n":
+            k -= 1
+        typeish = k > 0 and (before[k - 1].isalnum() or before[k - 1] in "_>") or (before[k - 1:k] == "(" and nxt[:1] == ")")
+    elif not typeish and before.endswith(">") and not before.endswith(("->", ">>")):
+        typeish = True                                         # std::function<…> name
+    if typeish and (nxt[:1] in "(;,)[]{:" or nxt == ""):
+        return "decl"
+    return ""
+
+
 def _pkg_crt_redefs(doc):
-    """(0.16.16) 패키지에서 C 이름을 다시 정한 곳: {이름: 사유}. 같은 이름의 함수 선언·정의(앞이 형식 이름·*·&), #define, #undef"""
+    """(0.16.16) 패키지에서 C 이름을 다시 정한 곳: {이름: [(파일, 사유)]}. 같은 이름의 함수 선언·정의(앞이 형식 이름·*·&), #define, #undef.
+    (0.16.17) 지역 변수·람다(auto strcpy = […]), 매개변수, 멤버, 함수 포인터, 다른 이름공간의 같은 이름(ns::strcpy, using ns::strcpy)도"""
+    rx = _rx(r"(?<![\w$])(%s)(?![\w$])" % "|".join(sorted(_CRT_NAME_UNIVERSE, key=len, reverse=True)))
+
     def collect(docs):
         out = {}
+        what = {"decl": "같은 이름의 선언(함수·변수·매개변수·멤버)", "assign": "같은 이름의 변수·함수 객체(람다)", "qual": "다른 이름공간·클래스의 같은 이름"}
         for d in docs:
             st = d.struct
             for m in re.finditer(r"(?m)^[ \t]*#[ \t]*(define|undef)[ \t]+([A-Za-z_]\w*)", d.code):
-                out.setdefault(m.group(2), "%s:%d 에서 #%s %s" % (d.rel, d.line_of(m.start()), m.group(1), m.group(2)))
-            for m in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", st):
-                before = st[max(0, m.start() - 60):m.start()].rstrip()
-                if before.endswith(("::", ".", "->")):
-                    continue
-                pw = re.search(r"(?<![\w])([A-Za-z_]\w*)$", before)
-                if (pw and pw.group(1) not in _KW_STOP and pw.group(1) not in ("return", "case")) or before.endswith(("*", "&")):
-                    out.setdefault(m.group(1), "%s:%d 에 같은 이름의 함수 %s 선언·정의" % (d.rel, d.line_of(m.start()), m.group(1)))
+                if m.group(2) in _CRT_NAME_UNIVERSE:
+                    out.setdefault(m.group(2), []).append((d.rel, "%s:%d 에서 #%s %s" % (d.rel, d.line_of(m.start()), m.group(1), m.group(2))))
+            for m in rx.finditer(st):
+                k = _name_decl_use(st, m.start(), m.end())
+                if k:
+                    out.setdefault(m.group(1), []).append((d.rel, "%s:%d 에 %s %s" % (d.rel, d.line_of(m.start()), what[k], m.group(1))))
         return out
     return _pkg_cached(doc, "crt_redefs", collect)
+
+
+def _crt_visible(doc, rel):
+    """(0.16.17) 파일 rel 의 선언이 doc 에서 보일 수 있는가: 같은 파일, 헤더(include 를 다 풀지 못할 수 있어 모든 헤더), include 로 닿는 파일"""
+    if rel == doc.rel or rel.lower().endswith(_HEADER_EXT):
+        return True
+    ctx = _DET.get("ctx")
+    if ctx is None:
+        return False
+    try:
+        return rel in _inc_reach(ctx, doc.rel)
+    except Exception:
+        return True
 
 
 def _crt_target_unsure(doc, name):
     """(0.16.16) 이 파일의 호출 name(…) 이 CRT 함수인지 확실하지 않은 사유('' 면 확실).
     C 함수는 오버로드가 없고 CRT 의 이름은 extern "C" 라, 원래 코드가 빌드됐고 패키지에 같은 이름의 함수·매크로가 없으면 CRT 의 것이다.
     남는 길은 패키지 밖 헤더의 매크로뿐이라 알려진 헤더(strsafe.h)만 본다. 확인: 패키지의 같은 이름 함수 선언·정의, #define, #undef, strsafe.h include"""
-    red = _pkg_crt_redefs(doc).get(name)
+    red = [why for rel, why in _pkg_crt_redefs(doc).get(name, ()) if _crt_visible(doc, rel)]   # (0.16.17) 이 파일에서 보일 수 있는 것만
     if red:
-        return "호출 대상이 CRT 의 %s 인지 확실하지 않음(%s)" % (name, red)
+        return "호출 대상이 CRT 의 %s 인지 확실하지 않음(%s)" % (name, red[0] + (" 외 %d곳" % (len(red) - 1) if len(red) > 1 else ""))
     pk = _pkg_key(doc)                                         # 파일마다 한 번만 include 를 훑는다(같은 실행·같은 글이면 캐시)
     ck = (pk, doc.rel, hash(doc.text)) if pk is not None else None
     cache = _DET.setdefault("crt_hdr_cache", {})
@@ -7473,14 +7526,50 @@ def resolve_project_includes(ctx, projects):
                                                                               _tv(c["inc_abs"], 200), _tv(c["inc_skip"], 300)))
 
 
-def pick_config(proj):
-    """검사에 쓸 구성 하나를 고른다(Release|Win32 우선)."""
+_PLAT_CFG = {"x64": "x64", "x86": "Win32"}                      # (0.16.17) --platform -> 프로젝트 구성의 플랫폼 이름
+
+
+def _cfg_plat(cfg):
+    """(0.16.17) 구성 이름(Release|x64)의 플랫폼 부분(소문자). 없으면 ''"""
+    n = str((cfg or {}).get("name") or "")
+    return n.rsplit("|", 1)[-1].strip().lower() if "|" in n else ""
+
+
+def pick_config(proj, platform=None):
+    """검사에 쓸 구성 하나를 고른다(Release|Win32 우선).
+    (0.16.17) platform(--platform x64 / x86): 그 플랫폼의 구성(Release -> Debug -> 그 플랫폼의 아무 구성)을 먼저 고른다.
+    그 플랫폼의 구성이 없으면 예전 순서로 고르고, 호출하는 쪽이 config_guess_note 로 '추정' 을 적는다"""
     cfgs = proj.get("configs") or []
+    want_p = _PLAT_CFG.get(str(platform or "").lower())
+    if want_p:
+        for want in ("release|" + want_p.lower(), "debug|" + want_p.lower()):
+            for c in cfgs:
+                if str(c.get("name") or "").lower() == want:
+                    return c
+        for c in cfgs:
+            if _cfg_plat(c) == want_p.lower():
+                return c
     for want in ("Release|Win32", "Debug|Win32"):
         for c in cfgs:
             if c["name"] == want:
                 return c
     return cfgs[0] if cfgs else None
+
+
+def config_guess_note(cfg, platform):
+    """(0.16.17) 요청 플랫폼의 구성이 없어 다른 플랫폼의 구성으로 검사할 때의 설명('' 면 맞는 구성)"""
+    want_p = _PLAT_CFG.get(str(platform or "").lower())
+    if not cfg or not want_p or _cfg_plat(cfg) == want_p.lower():
+        return ""
+    return "요청 플랫폼(%s)의 구성이 없어 %s 구성의 정의·include 로 추정해 검사함" % (want_p, cfg.get("name") or "?")
+
+
+def config_arch(cfg, platform):
+    """(0.16.17) 컴파일러의 대상 아키텍처. --platform x64/x86 이면 그것, keep 이면 고른 구성의 플랫폼(x64 구성만 있으면 x64)"""
+    p = str(platform or "").lower()
+    if p in ("x64", "x86"):
+        return p
+    return "x64" if _cfg_plat(cfg) == "x64" else "x86"
 
 
 # (0.16.3) 없어졌거나 사용 중단된 컴파일러·링커 옵션: (정규식, 이름, 언제, 고칠 것)
@@ -8642,7 +8731,7 @@ def write_preflight_report(ctx, path):
         rt = {"0": "/MT(정적)", "1": "/MTd(정적)", "2": "/MD(DLL)", "3": "/MDd(DLL)"}
         mf = {"0": "미사용", "1": "정적", "2": "공유 DLL"}
         for pf in proj_files:
-            cfg = pick_config(projects.get(pf, {})) if pf in projects else None
+            cfg = pick_config(projects.get(pf, {}), (getattr(ctx, "env", None) or {}).get("platform")) if pf in projects else None   # (0.16.17) 요청 플랫폼의 구성
             if cfg:
                 L.append("| `%s` | %s | %s | %s | %s | %s | %s |" % (
                     pf, md_escape(cfg["name"]), cs.get(cfg["charset"], cfg["charset"] or "-"),
@@ -9057,6 +9146,36 @@ def build_error_recheck(ctx):
                         ctx.store.x("UPDATE issues SET status='manual', note=? WHERE id=?",
                                     (why2 + ". 고친 글은 새 오류가 없어 그대로 두었다", r["id"]))
                         left.append((r["path"], r["line"], code))
+            # (0.16.17) 고친 이슈의 (파일, 코드) 밖에 원래 없던 오류가 생겼는가(오류를 다른 파일·다른 자리로 옮긴 수정). 원본 진단의 자리로 되짚지 못하는
+            # 오류가 하나라도 있으면 이 번역 단위에서 고친 이슈를 모두 확인 필요로 돌린다(어느 수정이 옮겼는지 가리지 못한다)
+            moved = []
+            for (path2, code2), dgs in now2.items():
+                if (path2, code2) in fc or path2.lower() not in real:
+                    continue                                   # 고친 이슈의 묶음(위에서 봄), 패키지에 없는 파일(원본 수집도 보지 않았다)
+                errs2 = [dg for dg in dgs if dg.get("kind") != "warning"]
+                if not errs2:
+                    continue
+                if path2 not in lmap_cache:
+                    lmap_cache[path2] = _orig_to_merged_ranges(ctx, path2, merged)
+                rng2 = lmap_cache[path2]
+                avail2 = [ln for ln, _mk in loc_idx.get((path2, code2, tu), [])]
+                for dg in errs2:
+                    hit = next((ln for ln in avail2 if dg["line"] in (rng2.get(ln) or ())), None) if rng2 else \
+                        next((ln for ln in avail2 if ln == dg["line"]), None)
+                    if hit is None:
+                        moved.append("%s:%d %s" % (path2, dg["line"], code2))
+                    else:
+                        avail2.remove(hit)
+            if moved:
+                why3 = ("고친 뒤 번역 단위 %s 에서 원래 없던 오류가 고친 자리 밖에 생김(%s%s). 오류를 다른 파일·다른 자리로 옮긴 수정일 수 있어 확인 필요"
+                        % (tu, ", ".join(moved[:3]), " 외 %d건" % (len(moved) - 3) if len(moved) > 3 else ""))
+                for r, e in items:
+                    if r["id"] in marked:
+                        continue
+                    marked.add(r["id"])
+                    ctx.store.x("UPDATE issues SET status='manual', note=? WHERE id=?", (why3 + ". 고친 글은 그대로 두었다", r["id"]))
+                    left.append((r["path"], r["line"], e["code"]))
+                LOG8.warn("원본 오류 재확인: %s" % why3[:300])
             continue
         now = {}
         for dg in diags:
@@ -17149,6 +17268,18 @@ def _inc_auto_lines(ctx):
     return L
 
 
+def _l3_unverified(ctx):
+    """(0.16.17) 컴파일 검사를 할 수 있는 환경에서 마지막 컴파일 검사(L3)가 미수행인 변경 파일 [(파일, 사유)].
+    헤더는 include 하는 소스를 하나라도 검사하지 못하면 미수행이다(l3_unverified 에 소스별 사유)"""
+    if getattr(ctx, "grade", "") != "나":
+        return []
+    st, last = ctx.store, {}
+    for r in st.q("SELECT path, result, detail FROM verifications WHERE level='L3' ORDER BY id"):
+        last[r["path"]] = (r["result"] or "", r["detail"] or "")
+    changed = [r["path"] for r in st.q("SELECT path FROM files WHERE status IN ('변경됨','부분수정') ORDER BY path")]
+    return [(p, last[p][1]) for p in changed if p in last and last[p][0].startswith("미수행")]
+
+
 def _guarantee_lines(ctx, grade_txt):
     """보고서 2절의 보장 범위. 등급(할 수 있는 검사)이 아니라 실제로 한 검사의 결과에서 문장을 만든다."""
     if ctx.grade != "나":
@@ -17171,6 +17302,19 @@ def _guarantee_lines(ctx, grade_txt):
     else:
         L.append("- **컴파일 검사로 확인한 변경 파일이 없다.** 보장 범위는 정적 검사까지다(알려진 패턴의 처리와 새 구문 오류가 없음). "
                  "컴파일과 링크 성공은 보장하지 않는다.")
+    unv = _l3_unverified(ctx)                                  # (0.16.17) 미수행 파일과 사유(헤더는 검사하지 못한 소스별)
+    if unv:
+        det = st.get_meta("l3_unverified", {}) or {}
+        rows = []
+        for p_, why in unv:
+            subs = det.get(p_) or []
+            rows.append((p_, ("; ".join("%s: %s" % (a, b) for a, b in subs[:5]) + (" 외 %d개" % (len(subs) - 5) if len(subs) > 5 else "")) if subs
+                         else " ".join(why.split())[:200]))
+        L += ["- **컴파일 검사를 다 하지 못한 변경 파일 %d개(검증 수준 L2, 완료 판정은 '확인 필요')**:" % len(unv), ""] + _table(["파일", "검사하지 못한 것과 사유"], rows) + [""]
+    guess = st.get_meta("cfg_guess", {}) or {}
+    if guess:                                                  # (0.16.17) 요청 플랫폼의 구성이 없어 추정한 구성으로 검사한 파일
+        L += ["- 요청 플랫폼의 프로젝트 구성이 없어 다른 플랫폼의 구성(정의·include)으로 추정해 컴파일 검사한 파일 %d개:" % len(guess), ""] + _table(
+            ["파일", "추정"], [(k, "; ".join(v)) for k, v in sorted(guess.items())][:50]) + [""]
     return L + _blocked_header_lines(ctx) + _inc_auto_lines(ctx)
 
 
@@ -22123,7 +22267,7 @@ def _compile_flags(ctx, rel):
     best, best_dir = None, ""
     own = _project_of(ctx).get(norm_rel(rel).lower())          # (0.10.8) 이 파일을 실은 프로젝트(항목 경로를 패키지의 파일에 맞춰 찾은 것)
     if own in projects:
-        return pick_config(projects[own]), os.path.dirname(own)
+        return pick_config(projects[own], ctx.env.get("platform")), os.path.dirname(own)   # (0.16.17) 요청 플랫폼의 구성
     near = -1
     for pf, proj in sorted(projects.items()):
         pdir = os.path.dirname(pf)
@@ -22144,7 +22288,7 @@ def _compile_flags(ctx, rel):
                     ctx.store.set_meta("compile_guess", g)
             except Exception:
                 pass
-    cfg = pick_config(best) if best else None
+    cfg = pick_config(best, ctx.env.get("platform")) if best else None
     return cfg, best_dir
 
 
@@ -22165,9 +22309,20 @@ def _compile_plan(ctx, rel):
     if not rel.lower().endswith(_HEADER_EXT):
         for pf in (_projects_all(ctx).get(norm_rel(rel).lower()) or [])[1:]:
             if pf in projects:
-                alts.append({"cfg": pick_config(projects[pf]), "pdir": os.path.dirname(pf), "proj": pf})
-    return {"rel": rel, "cfg": cfg, "pdir": pdir, "alts": alts, "arch": "x64" if ctx.env["platform"] == "x64" else "x86",
-            "proj": pf, "guess": guess}
+                alts.append({"cfg": pick_config(projects[pf], ctx.env.get("platform")), "pdir": os.path.dirname(pf), "proj": pf})
+    plat = ctx.env.get("platform")
+    notes = [x for x in [config_guess_note(cfg, plat)] + ["%s: %s" % (a["proj"], config_guess_note(a["cfg"], plat)) for a in alts
+                                                          if config_guess_note(a["cfg"], plat)] if x]
+    if notes:                                                  # (0.16.17) 요청 플랫폼의 구성이 없어 추정한 것: 보고서 2절에 적는다
+        try:
+            g = ctx.store.get_meta("cfg_guess", {}) or {}
+            if g.get(rel) != notes:
+                g[rel] = notes
+                ctx.store.set_meta("cfg_guess", g)
+        except Exception:
+            pass
+    return {"rel": rel, "cfg": cfg, "pdir": pdir, "alts": alts, "arch": config_arch(cfg, plat),
+            "proj": pf, "guess": guess, "cfg_note": "; ".join(notes)}
 
 
 def _plan_tu(plan):
@@ -22189,6 +22344,8 @@ def _compile_run(ctx, plan):
         if ok2 is not True:
             return ok2, "%s(프로젝트 %s 의 설정으로 검사)" % (note2, alt["proj"])
         note += "; 프로젝트 %s: %s" % (alt["proj"], note2)
+    if plan.get("cfg_note"):                                   # (0.16.17) 요청 플랫폼의 구성이 없어 추정한 것을 검사 결과에 적는다
+        note += " [구성 추정: %s]" % plan["cfg_note"]
     return ok, note
 
 
@@ -22423,26 +22580,34 @@ def _compile_run1(ctx, plan, cfg, pdir, cache_key, tag, pf=None):
     if fatal:
         return None, ("원본이 치명적 오류로 컴파일이 중단돼 바뀐 줄을 검사하지 못함(%s: %s)"
                       % (fatal[0]["code"], " ".join(fatal[0]["msg"].split())[:120]))
+    # (0.16.17) 수정 전후의 진단은 파일과 대응 위치까지 맞아야 같은 것이다. (코드, 메시지)만 견주면 다른 파일·다른 자리로 옮긴 오류가
+    # 원래 오류와 짝지어져 '새 오류 없음' 이 된다. 짝: 같은 파일, 같은 코드·메시지, 수정 뒤 줄이 수정 전 줄이 된 자리(_line_map_sets)
+    aroot = ctx.p(*(plan.get("after") or ("work", "merged")))
+    lmaps = {}
+
+    def same_place(y, x):
+        r_ = y.get("rel") or ""
+        if r_ != (x.get("rel") or ""):
+            return False
+        if r_ not in lmaps:
+            lmaps[r_] = _diag_loc_map(ctx.p("snapshot"), aroot, r_)
+        m_ = lmaps[r_]
+        return y["line"] == x["line"] if m_ is None else x["line"] in m_.get(y["line"], ())
     old = {}
     for x in before:
         old.setdefault((x["code"], x["msg"]), []).append(x)
     rest = []
     for x in after:
-        k = (x["code"], x["msg"])
-        if old.get(k):
-            old[k].pop()
+        cand = [y for y in old.get((x["code"], x["msg"])) or [] if same_place(y, x)]
+        if cand:
+            old[(x["code"], x["msg"])].remove(cand[0])
         else:
             rest.append(x)
     rest_old = [x for v in old.values() for x in v]
     reworded = []
     if rest and rest_old:                                      # (0.14.6) 같은 파일의 같은 줄(수정 전후를 맞춘 줄), 같은 오류 코드면 기존 오류의 문구만 바뀐 것
-        lmaps = {}
-        aroot = ctx.p(*(plan.get("after") or ("work", "merged")))
         for x in list(rest):
-            r_ = x.get("rel") or ""
-            if r_ not in lmaps:
-                lmaps[r_] = _diag_line_map(ctx.p("snapshot"), aroot, r_)
-            cand = [y for y in rest_old if y["code"] == x["code"] and (y.get("rel") or "") == r_ and lmaps[r_].get(y["line"]) == x["line"]]
+            cand = [y for y in rest_old if y["code"] == x["code"] and same_place(y, x)]
             if cand:
                 rest_old.remove(cand[0])
                 rest.remove(x)
@@ -22461,6 +22626,22 @@ def _compile_run1(ctx, plan, cfg, pdir, cache_key, tag, pf=None):
     return True, "오류 %d건 -> %d건(새로 생긴 오류 없음%s)" % (len(before), len(after),
                                                     (". 기존 오류 %d건은 같은 줄에서 문구만 바뀜: %s" % (len(reworded), ", ".join(sorted({a["code"] for a, _b in reworded}))))
                                                     if reworded else "")
+
+
+def _diag_loc_map(root_a, root_b, rel):
+    """(0.16.17) 진단 비교용 줄 대응 {수정 전 줄: 수정 뒤 줄 집합}(_line_map_sets). 검사 폴더 밖 파일(절대 경로)이거나 두 글이 같으면 None(같은 줄)"""
+    if not rel or os.path.isabs(rel):
+        return None
+    pa, pb = os.path.join(root_a, *rel.split("/")), os.path.join(root_b, *rel.split("/"))
+    if not os.path.isfile(pa) and not os.path.isfile(pb):
+        return None                                            # 두 폴더 모두에 없는 파일(검사 폴더 밖에서 찾은 헤더 등): 같은 파일로 본다
+    try:
+        a, b = read_bytes(pa), read_bytes(pb)
+    except OSError:
+        return {}
+    if a == b:
+        return None
+    return _line_map_sets(a.decode("latin-1").replace("\r\n", "\n").split("\n"), b.decode("latin-1").replace("\r\n", "\n").split("\n"))
 
 
 def _diag_line_map(root_a, root_b, rel):
@@ -22646,19 +22827,37 @@ def _s8_compile(ctx, rel, is_hdr, s8):
     srcs = _header_includers(ctx, rel, n=cap or None)
     if not srcs:
         return None, "이 헤더를 include 하는 소스를 찾지 못해 컴파일 검사를 하지 못함", []
+    every = _header_includers(ctx, rel, n=None) if cap else srcs
     errs, notes, ran = [], [], 0
     for s in srcs:
         ok, note, ers = one(s)
         if ok is None:
-            notes.append("%s: %s" % (s, note))
+            notes.append((s, " ".join(str(note).split())[:160]))
             continue
         ran += 1
         errs += ers
     if errs:
         return False, "새 컴파일 오류 %d건(include 하는 소스 %d개로 컴파일): %s" % (len(errs), len(srcs), " | ".join(
             "%s %d줄 %s" % (f or "?", ln, m[:100]) for f, ln, m, _s, _k in errs[:3])), errs
-    if not ran:
-        return None, "; ".join(notes)[:300], []
+    # (0.16.17) include 하는 소스를 하나라도 검사하지 못했으면(또는 상한 header_check_max 로 뺐으면) 통과가 아니라 미수행이다(L3 로 올리지 않는다).
+    # 검사하지 못한 소스와 사유를 남겨 보고서 2절과 완료 판정(종료 코드)에 쓴다
+    skipped = [(x, "상한(limits.header_check_max = %d) 때문에 검사하지 않음" % cap) for x in every if x not in srcs]
+    miss = notes + skipped
+    if miss:
+        try:
+            u = ctx.store.get_meta("l3_unverified", {}) or {}
+            u[rel] = [list(x) for x in miss[:50]] + ([["…", "외 %d개" % (len(miss) - 50)]] if len(miss) > 50 else [])
+            ctx.store.set_meta("l3_unverified", u)
+        except Exception:
+            pass
+        return None, ("include 하는 소스 %d개 가운데 %d개를 검사하지 못함(검사한 %d개는 새 오류 없음): %s"
+                      % (len(every), len(miss), ran, "; ".join("%s: %s" % (a, b) for a, b in miss[:3])))[:400], []
+    try:
+        u = ctx.store.get_meta("l3_unverified", {}) or {}
+        if u.pop(rel, None) is not None:                       # 다시 검사에서 모두 검사했다
+            ctx.store.set_meta("l3_unverified", u)
+    except Exception:
+        pass
     return True, "새 오류 없음(include 하는 소스 %d개로 컴파일)" % len(srcs), []
 
 
@@ -22815,6 +23014,7 @@ def s8_verify(ctx):
     바뀐 것이 없을 때까지(최대 S8_RECHECK_ROUNDS 차례). 목표: 사람이 손대지 않아도 빌드되는 결과"""
     st = ctx.store
     st.x("DELETE FROM verifications")
+    st.set_meta("l3_unverified", {})                           # (0.16.17) 헤더의 검사하지 못한 소스(이번 검증에서 다시 모은다)
     use_cl = ctx.grade == "나" and ctx.cfg["compile"]["mode"] != "off"
     paths = [r["path"] for r in st.q("SELECT path FROM files WHERE status='병합됨' ORDER BY path")]
     is_src = lambda rel: os.path.splitext(rel)[1].lower() in (".c", ".cc", ".cpp", ".cxx")
@@ -23250,6 +23450,11 @@ def s9_report(ctx):
         R += ["", "> **컴파일 검사를 하지 못한 변경 파일이 %d개 있다.** 원본이 치명적 오류(열 수 없는 헤더 등)로 컴파일이 중단돼, "
               "바뀐 줄까지 검사하지 못했다. 이 파일들의 검증 수준은 L2(정적 검사)다. 프로젝트의 include 경로가 잡히도록 한 뒤 다시 돌려야 한다. "
               "파일별 오류는 `logs/compile/` 에 있다. 예: %s" % (len(blocked), ", ".join("`%s`" % x for x in blocked[:5]))]
+    unv = _l3_unverified(ctx)                                  # (0.16.17)
+    if unv:
+        R += ["", "> **컴파일 검사를 다 하지 못한 변경 파일이 %d개 있다(완료 판정: 확인 필요).** 소스를 컴파일하지 못했거나, 헤더를 include 하는 "
+              "소스 가운데 검사하지 못한 것이 있다. 이 파일들의 검증 수준은 L2 다. 파일과 사유는 2절. 예: %s"
+              % (len(unv), ", ".join("`%s`" % x for x, _w in unv[:5]))]
     if env_scope(env) == "suppress":                          # (0.16.1)
         R += ["", "> **안내 모드(--scope suppress).** 1~3단계를 분석해 수정을 만들고 검증했지만, 고친 코드 사본(`out/changed/`)은 만들지 않았다. "
               "제안한 수정은 `out/diff/`(파일별 .diff 와 all.patch)와 이 보고서에 있다. 적용하려면 diff 를 원본의 복사본에 적용하거나 "
@@ -24363,6 +24568,10 @@ def run_pipeline(ctx, plan):
     n_manual = st.one("SELECT COUNT(*) FROM issues WHERE status IN ('manual','open') AND tier!='T0'") or 0
     n_changed = st.one("SELECT COUNT(*) FROM files WHERE status IN ('변경됨','부분수정')") or 0
     n_pending = st.one("SELECT COUNT(*) FROM issues WHERE status='pending'") or 0
+    try:
+        n_unv = len(_l3_unverified(ctx)) if not ctx.dry_run else 0   # (0.16.17) 컴파일 검사를 다 하지 못한 변경 파일: 완료가 아니라 확인 필요
+    except Exception:
+        n_unv = 0
     _trace_finish(ctx, "끝(%.1f초)" % (time.time() - t_all))
     if ctx.dry_run:
         _finish_cleanup(ctx)
@@ -24389,7 +24598,9 @@ def run_pipeline(ctx, plan):
         LOGM.warn("sLLM 에 보내지 못한 이슈 %d건이 대기로 남았습니다. 지금의 결과는 받은 응답까지만 반영한 것입니다. "
                   "retry_list.md 의 F1 에서 골라 --retry \"%s\" 로 보냅니다" % (n_pending, ctx.run_dir))
         return EXIT_PENDING
-    return EXIT_REVIEW if n_manual else EXIT_OK
+    if n_unv:
+        LOGM.warn("컴파일 검사를 다 하지 못한 변경 파일 %d개(검증 수준 L2). 완료가 아니라 확인 필요로 끝냅니다. 파일과 사유는 report.md 2절" % n_unv)
+    return EXIT_REVIEW if (n_manual or n_unv) else EXIT_OK
 
 
 # ============================================================================
