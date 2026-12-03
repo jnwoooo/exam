@@ -140,7 +140,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.16.7"
+VERSION = "0.16.8"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -2427,7 +2427,7 @@ RULES = [
                  "그 멤버를 고정 크기 형식(__int32, __int64)으로 바꾸거나 읽고 쓸 때 변환한다."},
     {"id": "R-T1-MFC-NCHITTEST", "tier": "T1", "category": "MFC", "level": 1, "ext": "cpp", "detector": "mfc_sig", "when": {"since": 2005, "standing": True},
      "title": "OnNcHitTest 의 반환형 UINT -> LRESULT(VS2005 의 MFC 시그니처 변경, C2440)",
-     "pattern": r"\b(UINT)\s+(?:[A-Za-z_]\w*\s*::\s*)?OnNcHitTest\s*\(", "group": 1, "action": {"type": "replace", "text": "LRESULT"}},
+     "pattern": r"\b(UINT)\s+(?:(?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)+)?OnNcHitTest\s*\(", "group": 1, "action": {"type": "replace", "text": "LRESULT"}},
     {"id": "R-T1-MFC-ONTIMER", "tier": "T1", "category": "MFC", "level": 1, "ext": "cpp", "detector": "mfc_sig", "when": {"since": 2005, "standing": True},
      "title": "OnTimer 의 인자 UINT -> UINT_PTR(VS2005 의 MFC 시그니처 변경. x64 에서 C2440)",
      "pattern": r"\bOnTimer\s*\(\s*(UINT)\b(?!_PTR)(?=\s+[A-Za-z_]|\s*\))", "group": 1, "action": {"type": "replace", "text": "UINT_PTR"}},
@@ -2436,7 +2436,7 @@ RULES = [
      "pattern": r"\bOnActivateApp\s*\(\s*BOOL\s+\w*\s*,\s*(HTASK)\b", "group": 1, "action": {"type": "replace", "text": "DWORD"}},
     {"id": "R-T3-MFC-SIG-CHECK", "tier": "T3", "category": "MFC", "llm": False, "level": 1, "ext": "cpp", "detector": "mfc_sig", "mode": "hold",
      "when": {"since": 2005, "standing": True}, "risk": "높음",   # (0.16.5) 근거가 없어 자동으로 고치지 않은 곳
-     "pats": [(r"\b(UINT)\s+(?:[A-Za-z_]\w*\s*::\s*)?OnNcHitTest\s*\(", 1, None),
+     "pats": [(r"\b(UINT)\s+(?:(?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)+)?OnNcHitTest\s*\(", 1, None),
               (r"\bOnTimer\s*\(\s*(UINT)\b(?!_PTR)(?=\s+[A-Za-z_]|\s*\))", 1, None),
               (r"\bOnActivateApp\s*\(\s*BOOL\s+\w*\s*,\s*(HTASK)\b", 1, None)],
      "title": "MFC 처리 함수와 이름·인자가 같지만 MFC 클래스인지 확인하지 못해 고치지 않음(OnNcHitTest, OnTimer, OnActivateApp)",
@@ -5072,6 +5072,59 @@ def _top_level(body):
     return "".join(out)
 
 
+def _iter_name_used(text):
+    """(0.16.8) 글이 std::iterator 에서 물려받은 이름(iterator)이나 std::iterator 를 쓰는가.
+    한정하지 않은 iterator(typedef iterator B; iterator::value_type)와 std::iterator 는 쓰는 것이다.
+    다른 이름으로 한정한 것(std::vector<int>::iterator), 멤버 접근(x.iterator), 전처리 줄(#include <iterator>)은 아니다"""
+    for x in re.finditer(r"\biterator\b", text):
+        ls = text.rfind("\n", 0, x.start()) + 1
+        if text[ls:x.start()].lstrip().startswith("#"):
+            continue
+        pre = text[:x.start()].rstrip()
+        if pre.endswith("::"):
+            if re.search(r"(?:^|[^\w:])std\s*$", pre[:-2].rstrip()) or pre[:-2].rstrip() == "":
+                return True                            # std::iterator, ::iterator
+            continue
+        if pre.endswith(".") or pre.endswith("->"):
+            continue
+        return True
+    return False
+
+
+_ITER_BASE_CLAUSE = re.compile(r"[:,]\s*(?:(?:public|protected|private|virtual)\s+)*std\s*::\s*iterator\s*<\Z")   # (0.16.8) 기반 목록의 std::iterator< (끝에 붙은 것만)
+
+
+def _iter_used_elsewhere(doc, cls, header):
+    """(0.16.8) std::iterator 를 상속한 클래스 cls 의 기반 형식에 이 클래스 본문 밖이 기대는가(패키지 전체를 본다)
+    - 클래스 밖의 멤버 함수 정의(cls::f(…) { … }, cls::operator++ 등)의 본문이 iterator 이름을 쓴다
+    - 어디서든 cls::iterator(물려받은 이름)를 쓴다
+    - 클래스가 헤더에 있고 다른 파일이 std::iterator<…> 를 형식으로 쓴다(그 헤더의 클래스를 기반 포인터로 바꿀 수 있다. 어느 클래스의 것인지 못 가린다)"""
+    defs = re.compile(r"\b%s\s*::\s*(?:operator\s*[^\s(]+|~?[A-Za-z_]\w*)\s*\(" % re.escape(cls))
+    for d in _pkg_docs(doc):
+        code = d.code
+        if re.search(r"\b%s\s*::\s*iterator\b" % re.escape(cls), code):
+            return True
+        for x in defs.finditer(code):
+            k, dep = x.end() - 1, 0
+            while k < len(code):
+                dep += code[k] == "("
+                dep -= code[k] == ")"
+                if dep == 0:
+                    break
+                k += 1
+            mm = re.match(r"\s*(?:const\s*)?(?:noexcept\s*)?\{", code[k + 1:k + 80])
+            if mm:
+                o = k + 1 + mm.end() - 1
+                c = _brace_close(code, o)
+                if c > o and _iter_name_used(code[o + 1:c]):
+                    return True
+        if header and d.rel != doc.rel:
+            for x in re.finditer(r"\bstd\s*::\s*iterator\s*<", code):
+                if not _ITER_BASE_CLAUSE.search(code[max(0, x.start() - 60):x.end()]):
+                    return True
+    return False
+
+
 def _det_iterator_base(rule, doc, env=None):
     """(0.16.2) C++17 사용 중단(STL4015): std::iterator 를 상속한 클래스(그것만 상속할 때)를 형식 정의 5줄로 바꾼다.
     std::iterator 는 이 다섯 이름만 주므로 동작이 같다. class 면 public: 으로 넣고 뒤를 private: 로 되돌린다.
@@ -5103,11 +5156,16 @@ def _det_iterator_base(rule, doc, env=None):
     bodies = [(j, bc) for m, o, i, j, bc in cands if bc > j]
     uses = [u.start() for u in re.finditer(r"\biterator\s*<", doc.code) if not any(a_ <= u.start() < b_ for a_, b_ in clauses)]
     outside = any(not any(j_ < u < bc_ for j_, bc_ in bodies) for u in uses)   # 클래스 밖에서 기반 형식을 쓴다(어느 클래스의 것인지 모른다)
+    header = not doc.rel.lower().endswith((".c", ".cpp", ".cc", ".cxx"))
     for m, o, i, j, bc in cands:
         if outside:
             break                                      # (0.16.7) 같은 파일의 클래스 밖에서 std::iterator<…> 를 쓴다: 이 파일은 바꾸지 않는다
         if any(j < u < bc for u in uses):
             continue                                   # (0.16.5, 0.16.7) 본문 전체(멤버 함수 본문 포함)에서 기반 형식을 쓴다
+        if bc > j and _iter_name_used(doc.code[j + 1:bc]):
+            continue                                   # (0.16.8) 본문이 물려받은 이름 iterator 를 쓴다(typedef iterator B; 등)
+        if _iter_used_elsewhere(doc, m.group(2), header):
+            continue                                   # (0.16.8) 다른 곳(클래스 밖 멤버 정의, 다른 파일)이 기반 형식에 기댄다
         args = [a.strip() for a in _split_str(doc.text[o + 1:i])]
         if not 2 <= len(args) <= 5:
             continue
@@ -5228,8 +5286,8 @@ def _mfc_classes(doc):
                 q = "::".join(scope + [n])
                 allq.add(q)
                 edges.setdefault(q, []).append((scope, bases))
-                if re.search(r"\bafx_msg\b|\bDECLARE_MESSAGE_MAP\s*\(", d.code[o:c]):
-                    marked.add(q)
+                if re.search(r"\bafx_msg\b|\bDECLARE_MESSAGE_MAP\s*\(", _top_level(d.code[o + 1:c])):
+                    marked.add(q)                      # (0.16.8) 그 클래스의 직접 멤버만(중첩 클래스의 afx_msg 는 바깥 클래스의 근거가 아니다)
         mfc = set(marked)
         for q, lst in edges.items():
             for scope, bases in lst:
@@ -5268,6 +5326,72 @@ def _mfc_resolve(doc, spans, pos, written, mfc, allq):
     return None
 
 
+_MFC_SIG_NEW = {   # (0.16.8) MFC 처리 함수의 새 시그니처(이미 바꾼 선언·정의)
+    "OnNcHitTest": r"\bLRESULT\s+(?:(?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)+)?OnNcHitTest\s*\(",
+    "OnTimer": r"\bOnTimer\s*\(\s*UINT_PTR\b",
+    "OnActivateApp": r"\bOnActivateApp\s*\(\s*BOOL\s+\w*\s*,\s*DWORD\b"}
+
+
+def _mfc_resolve_q(doc, spans, pos, written, allq):
+    """(0.16.8) pos 에서 쓴 클래스 이름 written 이 가리키는 패키지 클래스의 정규화된 이름. 패키지 밖이면 '', 같은 짧은 이름이 여럿이라 못 풀면 None"""
+    scope = _scope_at(spans, pos)
+    using = re.findall(r"\busing\s+namespace\s+([\w:]+)\s*;", doc.code)
+    for cand in _qual_candidates(scope, written) + ["%s::%s" % (u, written) for u in using]:
+        if cand in allq:
+            return cand
+    bare = written[2:] if written.startswith("::") else written
+    hits = [q for q in allq if q == bare or (not written.startswith("::") and q.endswith("::" + bare))]
+    if len(hits) == 1:
+        return hits[0]
+    return None if hits else ""
+
+
+def _mfc_pair_ok(doc, pats, cls, name, allq):
+    """(0.16.8) 클래스 cls 의 처리 함수 name 의 선언(클래스 본문)과 정의(Class::name)를 패키지에서 모두 찾아, 모두 규칙의 꼴(pats)에 걸리고
+    정의의 'Class::' 를 cls 로 풀 수 있을 때만 True. 하나라도 꼴이 다르거나(반환형을 typedef 로 쓴 정의 등) 어느 클래스인지 못 풀면
+    선언만 바뀌고 정의는 그대로 남는다(반환형·인자가 어긋남). 그때는 고치지 않고 수동 검토(R-T3-MFC-SIG-CHECK)로 넘긴다"""
+    short = cls.split("::")[-1]
+    for d in _pkg_docs(doc):
+        code = d.code
+        if name not in code:
+            continue
+        sp = _scope_spans(code)
+        sites = []
+        for n_, _b, o, c in _class_spans(code):
+            sc = _scope_at(sp, o - 1)
+            if sc and sc[-1] == n_:
+                sc = sc[:-1]
+            if "::".join(sc + [n_]) == cls:
+                body = _top_level(code[o + 1:c])
+                sites += [o + 1 + x.start() for x in re.finditer(r"\b%s\s*\(" % re.escape(name), body)]
+        for x in re.finditer(r"((?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)*[A-Za-z_]\w*)\s*::\s*(%s)\s*\(" % re.escape(name), code):
+            written = re.sub(r"\s+", "", x.group(1))
+            if written.split("::")[-1] != short:
+                continue
+            k, dep = x.end() - 1, 0
+            while k < len(code):                           # 짝 ')' 뒤가 '{' 인 것만 정의(Base::OnTimer(n); 같은 호출은 뺀다)
+                dep += code[k] == "("
+                dep -= code[k] == ")"
+                if dep == 0:
+                    break
+                k += 1
+            if not re.match(r"\s*(?:const\s*)?\{", code[k + 1:k + 64]):
+                continue
+            res = _mfc_resolve_q(d, sp, x.start(), written, allq)
+            if res is None:
+                return False                               # 같은 짧은 이름의 클래스가 여럿: 이 정의가 cls 의 것인지 모른다
+            if res == cls:
+                sites.append(x.start(2))
+        if not sites:
+            continue
+        spans_hit = [(y.start(), y.end()) for pat, _g, _a in pats for y in _rx(pat).finditer(code)]
+        if name in _MFC_SIG_NEW:                           # 이미 새 꼴인 선언·정의(LRESULT, UINT_PTR, DWORD)도 짝이 맞는다
+            spans_hit += [(y.start(), y.end()) for y in re.finditer(_MFC_SIG_NEW[name], code)]
+        if any(not any(a <= p < b for a, b in spans_hit) for p in sites):
+            return False                                   # 규칙의 꼴에 걸리지 않는 선언·정의가 있다(그것은 바뀌지 않는다)
+    return True
+
+
 def _det_mfc_sig(rule, doc, env=None):
     """(0.16.5) MFC 처리 함수의 시그니처 변경(OnNcHitTest, OnTimer, OnActivateApp). 규칙의 pattern·group·action 으로 찾되,
     MFC 근거가 있는 곳만 고친다: 선언 줄에 afx_msg 가 있거나 MFC 클래스 본문 안, 또는 정의의 'Class::' 가 MFC 클래스.
@@ -5287,13 +5411,19 @@ def _det_mfc_sig(rule, doc, env=None):
             name_at = m.start() + (nm.start() if nm else 0)   # (0.16.7) 이 일치의 함수 이름 자리
             q = re.search(r"((?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)*[A-Za-z_]\w*)\s*::\s*$", doc.code[la:name_at])   # (0.16.7) 이름 바로 앞의 Class:: 만(같은 줄 앞 함수의 것은 보지 않는다)
             own = [(o, c) for n, _b, o, c in spans if o < m.start() < c]
+            cls = None                                     # (0.16.8) 이 함수가 속한 클래스의 정규화된 이름(선언·정의 짝 확인에 쓴다)
             if q:
-                ok = bool(_mfc_resolve(doc, sspans, m.start(), re.sub(r"\s+", "", q.group(1)), mfc, allq))   # 정의: Class:: 의 클래스(0.16.6 이름공간 포함)
+                written = re.sub(r"\s+", "", q.group(1))
+                ok = bool(_mfc_resolve(doc, sspans, m.start(), written, mfc, allq))   # 정의: Class:: 의 클래스(0.16.6 이름공간 포함)
+                cls = _mfc_resolve_q(doc, sspans, m.start(), written, allq) if ok else None
             elif own:
                 o_, c_ = own[-1]
-                ok = "::".join(_scope_at(sspans, o_ + 1)) in mfc   # 클래스 본문 안의 선언: 감싼 클래스의 정규화된 이름(0.16.6)
+                cls = "::".join(_scope_at(sspans, o_ + 1))
+                ok = cls in mfc                            # 클래스 본문 안의 선언: 감싼 클래스의 정규화된 이름(0.16.6)
             else:
                 ok = "afx_msg" in line
+            if ok and cls and nm:
+                ok = _mfc_pair_ok(doc, pats, cls, nm.group(0).rstrip("( \t\r\n"), allq)   # (0.16.8) 선언과 정의를 함께 고칠 수 있을 때만
             if ok == hold:
                 continue
             if hold and not uses_afx:
@@ -7775,6 +7905,7 @@ def build_error_scan(ctx):
     rows, seen, n_send, failed = [], set(), 0, []
     ctx.build_err_counts = {}                                  # (0.16.5) (파일, 코드, 메시지) -> 원본의 건수(고친 뒤 다시 볼 때 견준다)
     ctx.build_err_tucounts = {}                                # (0.16.7) (파일, 코드, 메시지, 번역 단위) -> 그 번역 단위에서의 건수
+    ctx.build_err_tulocs = {}                                  # (0.16.8) (파일, 코드, 메시지, 번역 단위) -> 원본의 줄 목록(고치지 않은 것 포함)
     seen_tu, entry_of = set(), {}                              # (0.16.7) 헤더 오류는 그것이 난 번역 단위를 모두 적는다
     pkg = os.path.normcase(os.path.abspath(ctx.package))
     for rel in tus:
@@ -7804,10 +7935,13 @@ def build_error_scan(ctx):
                 seen_tu.add(key + (rel,))
                 tck = (frel, code, _diag_msg_key(dg["msg"]), rel)
                 ctx.build_err_tucounts[tck] = ctx.build_err_tucounts.get(tck, 0) + 1
+                ctx.build_err_tulocs.setdefault(tck, []).append(dg["line"])
             if key in seen:
                 ent = entry_of.get(key)
                 if ent is not None and rel not in ent["tus"]:
                     ent["tus"].append(rel)                     # 고친 뒤 이 번역 단위도 다시 컴파일한다
+                    ent["tu_keys"][rel] = _diag_msg_key(dg["msg"])   # (0.16.8) 같은 줄이라도 번역 단위마다 메시지가 다를 수 있다(TYPE::missing 의 TYPE)
+                    ent["tu_msgs"][rel] = dg["msg"][:200]
                 continue
             seen.add(key)
             if frel:
@@ -7838,7 +7972,8 @@ def build_error_scan(ctx):
                 except Exception:
                     txt = ""
                 ent = {"line": dg["line"], "code": code, "msg": dg["msg"][:200], "tu": rel, "tus": [rel],
-                       "key": _diag_msg_key(dg["msg"]), "text": txt}
+                       "key": _diag_msg_key(dg["msg"]), "text": txt,
+                       "tu_keys": {rel: _diag_msg_key(dg["msg"])}, "tu_msgs": {rel: dg["msg"][:200]}}   # (0.16.8)
                 ctx.build_errors.setdefault(frel, []).append(ent)
                 entry_of[key] = ent
                 n_send += 1
@@ -7861,7 +7996,8 @@ def build_error_scan(ctx):
                                          "errors": n_err, "send": n_send, "state": state})
     ctx.store.set_meta("build_errors_detail", {"errors": ctx.build_errors,   # (0.16.6) 재처리가 고친 뒤 다시 보기에 쓴다
                                                 "counts": [[k[0], k[1], k[2], v] for k, v in ctx.build_err_counts.items()],
-                                                "tucounts": [list(k) + [v] for k, v in ctx.build_err_tucounts.items()]})   # (0.16.7)
+                                                "tucounts": [list(k) + [v] for k, v in ctx.build_err_tucounts.items()],   # (0.16.7)
+                                                "tulocs": [list(k) + [v] for k, v in ctx.build_err_tulocs.items()]})      # (0.16.8)
     if failed:
         LOG2.warn("원본 컴파일 오류 수집: 번역 단위 %d개를 컴파일하지 못함(%s)" % (len(failed), state))
     LOG2.info("원본 컴파일 오류: 번역 단위 %d개, 진단 %d건, sLLM 에 보낼 것 %d건(out/build_errors.md)" % (len(tus), len(rows), n_send))
@@ -7881,6 +8017,7 @@ def build_error_recheck(ctx):
         ctx.build_errors = det.get("errors") or {}
         ctx.build_err_counts = {(a, b, c): n for a, b, c, n in det.get("counts") or []}
         ctx.build_err_tucounts = {(a, b, c, d): n for a, b, c, d, n in det.get("tucounts") or []}   # (0.16.7)
+        ctx.build_err_tulocs = {(a, b, c, d): ls for a, b, c, d, ls in det.get("tulocs") or []}     # (0.16.8)
     if not ctx.build_errors:
         return []
     rows = ctx.store.q("SELECT id, path, line, detail, note FROM issues WHERE rule_id='R-T3-BUILD-ERR' AND status='fixed'")
@@ -7898,6 +8035,8 @@ def build_error_recheck(ctx):
     real = {x["path"].lower(): x["path"] for x in ctx.store.q("SELECT path FROM files")}
     counts = getattr(ctx, "build_err_counts", {}) or {}
     tucounts = getattr(ctx, "build_err_tucounts", {}) or {}
+    tulocs = getattr(ctx, "build_err_tulocs", {}) or {}
+    lmap_cache = {}
     left, notdone, marked, noted = [], [], set(), set()
     for tu, items in by_tu.items():
         src = os.path.join(merged, *tu.split("/"))
@@ -7940,10 +8079,33 @@ def build_error_recheck(ctx):
                 now.setdefault((rel, dg["code"], _diag_msg_key(dg["msg"])), []).append(dg)
         groups = OrderedDict()
         for r, e in items:
-            groups.setdefault((r["path"], e["code"], e["key"]), []).append((r, e))
+            tk = (e.get("tu_keys") or {}).get(tu, e["key"])   # (0.16.8) 이 번역 단위에서의 메시지
+            groups.setdefault((r["path"], e["code"], tk), []).append((r, e))
         for key, its in groups.items():
             remain = now.get(key, [])
-            orig = tucounts.get(key + (tu,))                   # (0.16.7) 이 번역 단위에서의 원본 건수
+            locs = tulocs.get(key + (tu,))
+            if locs is not None:                               # (0.16.8) 건수가 아니라 자리로 가린다
+                if key[0] not in lmap_cache:
+                    lmap_cache[key[0]] = _orig_to_merged_ranges(ctx, key[0], merged)
+                sure, unexplained = _recheck_by_location(lmap_cache[key[0]], locs, its, remain)
+                if not sure and not unexplained:
+                    continue
+                code0 = its[0][1]["code"]
+                where = "" if len(by_tu) == 1 else " 번역 단위 %s 에서" % tu
+                sure_ids = {r["id"] for r, _e in sure}
+                for r, e in its:
+                    if r["id"] in marked or not (r["id"] in sure_ids or unexplained):
+                        continue
+                    if r["id"] in sure_ids:
+                        why2 = "고친 뒤에도%s 같은 오류(%s)가 이 자리에 남음" % (where, code0)
+                    else:
+                        why2 = ("%s 같은 오류(%s) %d건이 원본의 어느 자리에서 온 것인지 가리지 못함. 확인 필요" % (where.strip(), code0, unexplained)).strip()
+                    marked.add(r["id"])
+                    ctx.store.x("UPDATE issues SET status='manual', note=? WHERE id=?",
+                                (why2 + ". 고친 글은 새 오류가 없어 그대로 두었다", r["id"]))
+                    left.append((r["path"], r["line"], e["code"]))
+                continue
+            orig = tucounts.get(key + (tu,))                   # (0.16.7) 이 번역 단위에서의 원본 건수(0.16.7 의 기록: 자리 없음)
             if orig is None:
                 orig = counts.get(key, len(its))               # 0.16.6 의 기록(번역 단위별 건수 없음)
             untouched = max(0, orig - len(its))               # 고치려 하지 않은 같은 오류(그대로 남아야 하는 것)
@@ -7980,6 +8142,64 @@ def build_error_recheck(ctx):
     ctx.store.set_meta("build_errors_recheck", {"left": len(left), "not_rechecked": len(notdone)})
     ctx.build_err_left = left
     return []
+
+
+def _orig_to_merged_ranges(ctx, rel, merged):
+    """(0.16.8) 원본(패키지)의 줄 번호 -> 결과본(work/merged)에서 그 줄이 있을 수 있는 줄 범위(처음, 끝. 1부터). 지운 줄은 None.
+    결과본에 그 파일이 없으면(고치지 않음) 같은 줄. 바꾼 구간의 줄은 그 구간 전체로 본다(줄 수가 달라도)"""
+    try:
+        a = (_decode_text(read_bytes(os.path.join(ctx.package, *rel.split("/")))) or "").replace("\r\n", "\n").split("\n")
+    except Exception:
+        return {}
+    f = os.path.join(merged, *rel.split("/"))
+    if not os.path.isfile(f):
+        return {i: (i, i) for i in range(1, len(a) + 1)}
+    try:
+        b = (_decode_text(read_bytes(f)) or "").replace("\r\n", "\n").split("\n")
+    except Exception:
+        return {}
+    out = {}
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        for k in range(i1, i2):
+            if op == "equal":
+                out[k + 1] = (j1 + (k - i1) + 1, j1 + (k - i1) + 1)
+            elif op == "replace":
+                out[k + 1] = (j1 + 1, j2)
+            else:
+                out[k + 1] = None                              # 지운 줄
+    return out
+
+
+def _recheck_by_location(rng, locs, its, remain):
+    """(0.16.8) 고친 뒤 남은 진단(remain)을 원본의 자리(locs: 이 번역 단위의 같은 (파일, 코드, 메시지)의 원본 줄, 고치지 않은 것 포함)로 되짚는다.
+    남은 진단이 고친 이슈의 자리에서 왔으면 그 이슈는 남은 것이다(sure). 고치지 않은 자리에서 왔으면 그것으로 설명된다(한 자리에 하나씩).
+    어느 자리에서도 오지 않았으면 가리지 못한 것이다(unexplained 건수). 고치지 않은 오류가 다른 수정으로 없어져도 건수로 메우지 않는다.
+    돌려주는 값: ([(이슈, 항목)], 가리지 못한 건수)"""
+    fixed = {}
+    for r, e in its:
+        fixed.setdefault(e["line"], []).append((r, e))
+    avail = {}
+    for ln in locs:
+        if ln not in fixed:
+            avail[ln] = avail.get(ln, 0) + 1
+    sure, seen_ids, unexplained = [], set(), 0
+    for d in remain:
+        L = d["line"]
+        cand = [ol for ol in set(locs) | set(fixed) if rng.get(ol) is not None and rng[ol][0] <= L <= rng[ol][1]] if rng else \
+            [ol for ol in set(locs) | set(fixed) if ol == L]
+        fx = [x for ol in cand if ol in fixed for x in fixed[ol]]
+        if fx:
+            for r, e in fx:
+                if r["id"] not in seen_ids:
+                    seen_ids.add(r["id"])
+                    sure.append((r, e))
+            continue
+        un = [ol for ol in sorted(cand) if avail.get(ol, 0) > 0]
+        if un:
+            avail[un[0]] -= 1
+            continue
+        unexplained += 1
+    return sure, unexplained
 
 
 def _pkg_rel_merged(ctx, path, base, merged, real):
@@ -8032,7 +8252,9 @@ def _det_build_error(rule, doc, env=None):
             continue
         used.add(e["line"])
         hint = _BUILD_LLM_ERR.get(e["code"]) or _BUILD_LLM_WARN.get(e["code"]) or ""
-        hits.append({"start": a + lead, "end": b, "detail": "%s: %s | 고치는 방법: %s" % (e["code"], e["msg"], hint)})
+        more = sorted({m_ for m_ in (e.get("tu_msgs") or {}).values() if m_ != e["msg"]})   # (0.16.8) 다른 번역 단위에서의 다른 메시지
+        msg = e["msg"] + ("" if not more else " (다른 번역 단위에서: %s)" % " / ".join(more)[:300])
+        hits.append({"start": a + lead, "end": b, "detail": "%s: %s | 고치는 방법: %s" % (e["code"], msg, hint)})
     return hits
 
 

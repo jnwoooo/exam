@@ -222,8 +222,9 @@ def run(limit=None, again=False):
 
 try:
     rows2, meta2, rd2 = run()
-    check("2: 같은 오류 2곳 가운데 1곳만 고쳐지면 둘 다 고친 것으로 두지 않음(어느 곳인지 가리지 못하면 둘 다 확인 필요)",
-          len(rows2) == 2 and all(r["status"] == "manual" for r in rows2) and all("가리지 못함" in (r["note"] or "") or "남음" in (r["note"] or "") for r in rows2))
+    left2 = [r for r in rows2 if r["line"] == 8]                # 둘째 곳(고쳐지지 않은 곳)
+    check("2: 같은 오류 2곳 가운데 1곳만 고쳐지면 남은 곳을 고친 것으로 두지 않음(0.16.8: 자리로 가려 남은 곳만 수동 검토)",
+          len(rows2) == 2 and len(left2) == 1 and left2[0]["status"] == "manual" and "남음" in (left2[0]["note"] or ""))
     mode.update(fix="good", merged_fail=True)
     rows3, meta3, rd3 = run()
     check("3: 고친 뒤 다시 컴파일하지 못하면 '재확인 못함' 을 이슈와 build_errors.md 에 남김",
