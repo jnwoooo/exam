@@ -100,8 +100,8 @@ check("9: 인자가 둘인 OnTimer(UINT, int) 오버로드는 처리 함수가 �
 s10 = 'int operator"" _tag(const char*, size_t);\n#if __cpp_user_defined_literals\nauto x = "ab"_tag;\n#endif\nconst char* f = "%"PRId64; auto y = "cd"s;'
 check('10: 사용자 정의 리터럴 "ab"_tag 과 표준 "cd"s 는 그대로, 매크로 "%"PRId64 는 띄움, 확인 못 하는 "x"_unknown 은 보류',
       apply("R-T1-LITERAL-SPACE", s10, ea) == s10.replace('"%"PRId64', '"%" PRId64') and kinds("R-T1-LITERAL-SPACE", 'auto x = "ab"_unknown;', ea) == ["hold"])
-check("11: ::std::uncaught_exception() -> (std::uncaught_exceptions() > 0)(앞의 :: 까지), 다른 이름공간의 x::std:: 는 그대로",
-      apply("R-T1-UNCAUGHT-EXC", "bool b = ::std::uncaught_exception();", ea) == "bool b = (std::uncaught_exceptions() > 0);"
+check("11: ::std::uncaught_exception() 을 앞의 :: 까지 한 덩이로 바꾸되 (0.16.18) ::std:: 는 지킨다(지역 std 를 가리지 않게), 다른 이름공간의 x::std:: 는 그대로",
+      apply("R-T1-UNCAUGHT-EXC", "bool b = ::std::uncaught_exception();", ea) == "bool b = (::std::uncaught_exceptions() > 0);"
       and apply("R-T1-UNCAUGHT-EXC", "bool b = x::std::uncaught_exception();", ea) == "bool b = x::std::uncaught_exception();")
 check("12: struct reference {…} 같은 같은 이름의 직접 멤버가 있으면 typedef 를 더하지 않고 보류",
       kinds("R-T2-ITERATOR-BASE", "struct K : std::iterator<std::forward_iterator_tag, int> { struct reference { int x; }; };", e3) == ["hold"])

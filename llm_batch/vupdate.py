@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.16.17"
+VERSION = "0.16.18"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -2616,7 +2616,8 @@ RULES = [
     {"id": "R-T1-UNCAUGHT-EXC", "tier": "T1", "category": "C++ 표준", "level": 4, "ext": "cpp", "when": {"min_std": "c++17"},
      "title": "C++17 사용 중단·C++20 제거: std::uncaught_exception() -> (std::uncaught_exceptions() > 0)",
      "pattern": r"(?:(?<![\w>)\]:])::\s*|(?<!:))\bstd\s*::\s*uncaught_exception\s*\(\s*\)",   # (0.16.15) 앞의 전역 한정자 :: 까지(::std::… -> (std::… > 0))
-     "action": {"type": "replace", "text": "(std::uncaught_exceptions() > 0)"}},
+     "action": {"type": "sub", "pattern": r"^((?:::\s*)?)std\s*::\s*uncaught_exception\s*\(\s*\)$", "repl": r"(\1std::uncaught_exceptions() > 0)"},
+     "detector": "uncaught_exc"},   # (0.16.18) ::std:: 는 ::std:: 로 둔다(지역 std 를 가리지 않게)
     {"id": "R-T1-NOT-FN", "tier": "T1", "category": "C++ 표준", "level": 4, "ext": "cpp", "review": True, "when": {"min_std": "c++17"},
      "title": "C++17 사용 중단·C++20 제거: std::not1, std::not2 -> 같은 방식으로 부르는 람다(argument_type 의 const 참조, 술어 복사. 결과를 unary_negate 형식의 변수에 받으면 컴파일 오류로 드러난다)",
      "pattern": r"\bstd\s*::\s*not[12]\s*\(", "detector": "not_fn"},   # (0.16.15) std::not_fn 은 const 성·오버로드 선택이 달라질 수 있다
@@ -3374,6 +3375,8 @@ def _apply_action(act, before):
         return before + act["text"]
     if t == "replace":
         return act["text"]
+    if t == "sub":                                             # (0.16.18) 정규식 치환(앞의 ::std:: 를 그대로 두는 등)
+        return re.sub(act["pattern"], act["repl"], before, count=1)
     if t == "delete":
         return ""
     raise ValueError("알 수 없는 action: %r" % (t,))
@@ -3403,9 +3406,11 @@ def _pkg_udl_macros(doc):
     """(0.16.15) 패키지에서 사용자 정의 리터럴 연산자로 선언한 접미사(operator"" _tag)와 #define 한 이름(실행마다 한 번)"""
     def collect(docs):
         udl, macros = set(), set()
-        for d in docs:
-            udl.update(re.findall(r'\boperator\s*""\s*([A-Za-z_]\w*)', d.text))
-            macros.update(re.findall(r"(?m)^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)", d.text))
+        for d in docs:                                         # (0.16.18) 주석·문자열 속 글은 근거로 쓰지 않는다(가린 글 d.code 에서 operator·#define 이 보여야 한다)
+            for m in re.finditer(r'\boperator\s*""\s*([A-Za-z_]\w*)', d.text):
+                if d.code[m.start():m.start() + 8] == "operator":
+                    udl.add(m.group(1))
+            macros.update(re.findall(r"(?m)^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)", d.code))
         return udl, macros
     return _pkg_cached(doc, "udl_macros", collect)
 
@@ -3482,6 +3487,66 @@ def _not_fn_algorithm(code, a, c, which):
     return name if ok else ""
 
 
+_UNEVAL_KW = ("decltype", "sizeof", "noexcept", "typeid", "alignof", "__alignof", "_Alignof", "__typeof__", "__typeof", "typeof", "requires")
+
+
+def _unevaluated_ctx(code, pos, limit=4000):
+    """(0.16.18) pos 를 둘러싼 괄호 가운데 미평가 문맥(decltype(…), sizeof(…), noexcept(…), typeid(…) 등)이 있으면 그 이름.
+    문장 경계(바깥의 ; { })까지 거슬러 본다. 한도(limit 글자) 안에서 경계를 찾지 못하면 '확인하지 못한 문맥'(보수적으로 미평가로 본다)"""
+    d, bd, i, lo = 0, 0, pos - 1, max(-1, pos - 1 - limit)
+    while i > lo:
+        ch = code[i]
+        if ch == "}":
+            bd += 1                                            # 람다 본문·앞 블록: 짝 { 까지 건너뛴다
+        elif ch == "{":
+            if bd == 0:
+                return ""                                      # 둘러싼 블록의 시작
+            bd -= 1
+        elif bd:
+            pass
+        elif ch in ")]":
+            d += 1
+        elif ch in "([":
+            if d == 0:
+                if ch == "(":
+                    mm = re.search(r"([A-Za-z_]\w*)\s*$", code[max(0, i - 40):i])
+                    if mm and mm.group(1) in _UNEVAL_KW:
+                        return mm.group(1) + "(…)"
+            else:
+                d -= 1
+        elif ch == ";" and d == 0:
+            return ""
+        i -= 1
+    return "" if i <= -1 else "확인하지 못한 문맥(경계를 %d자 안에서 찾지 못함)" % limit
+
+
+def _det_uncaught_exc(rule, doc, env=None):
+    """(0.16.18) std::uncaught_exception() -> (std::uncaught_exceptions() > 0). 앞의 ::std:: 는 그대로 둔다(action sub).
+    패키지에 std 라는 클래스·구조체·열거형·이름공간 별칭이 있으면 한정하지 않은 std:: 가 그것을 가리킬 수 있어 보류(::std:: 는 전역 std 라 바꾼다)"""
+    hits = []
+    local_std = _pkg_local_std(doc)
+    for m in _rx(rule["pattern"]).finditer(doc.code):
+        before = doc.text[m.start():m.end()]
+        det = doc.text[doc.line_span(doc.line_of(m.start()))[0]:doc.line_span(doc.line_of(m.start()))[1]].strip()[:120]
+        if local_std and not before.lstrip().startswith("::"):
+            hits.append({"start": m.start(), "end": m.end(), "detail": det,
+                         "hold": "패키지에 std 라는 이름(%s)이 있어 한정하지 않은 std:: 가 표준 이름공간인지 확인하지 못함" % local_std})
+            continue
+        hits.append({"start": m.start(), "end": m.end(), "after": _apply_action(rule["action"], before), "detail": det})
+    return hits
+
+
+def _pkg_local_std(doc):
+    """(0.16.18) 패키지에서 std 라는 이름을 새로 정한 곳(클래스·구조체·공용체·열거형·이름공간 별칭). 없으면 ''"""
+    def collect(docs):
+        for d in docs:
+            m = re.search(r"\b(?:class|struct|union|enum(?:\s+class)?)\s+std\b(?!\s*::)|\bnamespace\s+std\s*=", d.struct)
+            if m:
+                return "%s:%d" % (d.rel, d.line_of(m.start()))
+        return ""
+    return _pkg_cached(doc, "local_std", collect)
+
+
 def _det_not_fn(rule, doc, env=None):
     """(0.16.15) C++17 사용 중단·C++20 제거: std::not1(p), std::not2(p).
     std::not_fn 으로 바꾸면 인자를 그대로 넘겨(perfect forwarding) const 성과 오버로드 선택이 달라질 수 있다(술어에 const int&, int& 오버로드가 있으면).
@@ -3503,6 +3568,11 @@ def _det_not_fn(rule, doc, env=None):
             continue
         if re.search(r"\b(?:ptr_fun|mem_fun|mem_fun_ref|bind1st|bind2nd)\b", arg):
             hits.append({"start": m.start(), "end": c + 1, "hold": "C++17 에서 없어진 함수 어댑터를 함께 씀(그 규칙이 맡는다)", "detail": det})
+            continue
+        unev = _unevaluated_ctx(doc.code, m.start())            # (0.16.18) decltype·sizeof·noexcept 등 미평가 문맥: 람다는 C++20 부터, 그래도 쓸 때마다 다른 형식
+        if unev:
+            hits.append({"start": m.start(), "end": c + 1, "detail": det,
+                         "hold": "%s 안이라 람다로 바꿀 수 없음(미평가 문맥의 람다는 C++20 부터 되고, 그래도 쓸 때마다 다른 형식이 된다)" % unev})
             continue
         alg = _not_fn_algorithm(doc.code, m.start(), c, m.group(1))   # (0.16.16) 표준 알고리즘의 인자로 바로 쓸 때만(결과 형식이 바뀌어도 상관없다)
         if not alg:
@@ -3545,14 +3615,47 @@ def _std_name_ok(doc, name):
     return name not in _pkg_declared(doc, {name}, tag="std_" + name, universe={name})
 
 
+def _pkg_ns_aliases(doc):
+    """(0.16.18) 패키지의 이름공간 별칭: {별칭: {가리키는 이름(공백 없이)}}"""
+    def collect(docs):
+        out = {}
+        for d in docs:
+            for m in re.finditer(r"\bnamespace\s+([A-Za-z_]\w*)\s*=\s*([:\w\s]+?)\s*;", d.struct):
+                out.setdefault(m.group(1), set()).add(re.sub(r"\s+", "", m.group(2)))
+        return out
+    return _pkg_cached(doc, "ns_aliases", collect)
+
+
+def _std_qual_kind(doc, q):
+    """(0.16.18) 이름 앞 한정자 q 가 std 인가. 돌려주는 값: ('none' 한정 없음 | 'std' | 'other', 사유).
+    std::, ::std::, 패키지에서 std(또는 ::std)만 가리키는 이름공간 별칭(namespace s = std;)의 s:: 는 std. 그 밖(다른 이름공간, 풀지 못한 별칭)은 other"""
+    q = re.sub(r"\s+", "", q or "")
+    if not q:
+        return "none", ""
+    if q in ("std::", "::std::"):
+        return "std", ""
+    parts = [x for x in q.split("::") if x]
+    if len(parts) == 1:
+        tg = _pkg_ns_aliases(doc).get(parts[0])
+        if tg and tg <= {"std", "::std"}:
+            return "std", ""
+        if tg:
+            return "other", "한정자 %s 가 가리키는 이름공간이 std 가 아님(%s)" % (q, ", ".join(sorted(tg)))
+    return "other", "한정자 %s 를 std 로 확인하지 못함(다른 이름공간이거나 풀지 못한 별칭)" % q
+
+
 def _det_make_pair_targs(rule, doc, env=None):
     """(0.16.15) make_pair 의 명시적 템플릿 인자. C++11 의 make_pair 는 인자를 전달 참조로 받아 make_pair<A, B>(x, y) 가 컴파일되지 않는다.
     템플릿 인자를 지우면 형식 변환과 결과 형식이 달라진다(make_pair<unsigned char, int>(257, 0) 의 첫 값 1 -> 257).
     std::pair<A, B>(x, y) 로 바꿔 원래의 형식 변환과 결과 형식을 지킨다. std::make_pair 인지 확인한다(std:: 로 쓰거나 using 과 패키지 선언 없음).
     사용자 정의 make_pair 는 건드리지 않고, 템플릿 인자가 2개가 아니거나 std 인지 확인하지 못하면 보류"""
     hits = []
-    for m in re.finditer(r"(?<![\w.>])((?:::\s*)?(?:std\s*::\s*)?)make_pair\s*<", doc.code):
+    for m in re.finditer(r"(?<![\w.>:])((?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)*)make_pair\s*<", doc.code):   # (0.16.18) 한정자 전체(s::, a::std::)를 함께 잡는다
         lt = m.end() - 1
+        qk, qwhy = _std_qual_kind(doc, m.group(1))
+        if qk == "other":
+            hits.append({"start": m.start(), "end": m.end(), "hold": qwhy, "detail": " ".join(doc.text[m.start():m.end() + 40].split())[:120]})
+            continue
         e = _skip_targs(doc.code, lt, limit=2000)
         det = " ".join(doc.text[m.start():(e if e > 0 else m.end() + 40)].split())[:120]
         q = e
@@ -3562,7 +3665,7 @@ def _det_make_pair_targs(rule, doc, env=None):
             if e < 0:
                 hits.append({"start": m.start(), "end": m.end(), "hold": "템플릿 인자를 풀지 못함", "detail": det})
             continue
-        if "std" not in m.group(1):
+        if qk == "none":
             if _pkg_user_make_pair(doc):
                 hits.append({"start": m.start(), "end": e, "hold": "패키지에 make_pair 함수가 있어 std::make_pair 인지 확인하지 못함", "detail": det})
                 continue
@@ -3577,9 +3680,60 @@ def _det_make_pair_targs(rule, doc, env=None):
     return hits
 
 
-_PTR_TYPE_RE = re.compile(r"\*|\bnullptr_t\b|^(?:const\s+)?(?:LP|LPC|P|PC)[A-Z]\w*$|^(?:const\s+)?H[A-Z]\w*$|^(?:const\s+)?HANDLE$")
+_PTR_TYPE_RE = re.compile(r"\*|\bnullptr_t\b")   # (0.16.18) 이름의 접두어(H…, LP…)만으로 포인터라 하지 않는다(HRESULT, LPARAM 은 정수)
+_WIN_PTR_TYPES = set((   # (0.16.18) Windows SDK 에서 포인터로 정의된 것을 확인한 이름만(패키지가 같은 이름을 typedef 하면 그것을 따른다)
+    "HANDLE HWND HINSTANCE HMODULE HDC HGDIOBJ HBITMAP HBRUSH HFONT HICON HCURSOR HMENU HPEN HRGN HPALETTE HKEY HGLOBAL HLOCAL "
+    "HACCEL HDWP HENHMETAFILE HMETAFILE HMONITOR HDESK HWINSTA HHOOK HRSRC HDROP HIMAGELIST HTREEITEM HCERTSTORE "
+    "LPSTR LPCSTR LPWSTR LPCWSTR LPTSTR LPCTSTR LPOLESTR LPCOLESTR LPVOID LPCVOID LPBYTE LPWORD LPDWORD LPLONG LPINT LPBOOL LPHANDLE "
+    "PVOID PCVOID PSTR PCSTR PWSTR PCWSTR PTSTR PCTSTR PBYTE PWORD PDWORD PLONG PINT PUINT PULONG PBOOL PHANDLE PCHAR PWCHAR BSTR").split())
+_WIN_INT_TYPES = set((   # (0.16.18) H·LP·P 로 시작하지만 정수인 이름과 흔한 정수 typedef
+    "HRESULT HFILE LPARAM WPARAM LRESULT ATOM COLORREF LCID LANGID LCTYPE SOCKET DWORD64 UINT64 INT64 ULONG64 LONG64 DWORDLONG ULONGLONG LONGLONG "
+    "WCHAR TCHAR CHAR UCHAR BOOLEAN SIZE_T SSIZE_T HALF_PTR UHALF_PTR NTSTATUS").split())
 _INT_TYPE_RE = re.compile(r"^(?:const\s+)?(?:(?:unsigned|signed)\s+)?(?:char|short|int|long|long\s+long|__int64|size_t|ptrdiff_t|intptr_t|uintptr_t|"
                           r"BOOL|BYTE|WORD|DWORD|UINT|INT|LONG|ULONG|SHORT|USHORT|DWORD_PTR|UINT_PTR|INT_PTR|LONG_PTR|ULONG_PTR|bool|float|double)$")
+
+
+def _pkg_typedefs(doc):
+    """(0.16.18) 패키지의 typedef·using 별칭: {이름: [(파일, 원래 형식 글)]}. 함수 포인터 typedef(typedef R (*F)(…);)는 '*' 로 적는다"""
+    def collect(docs):
+        out = {}
+        for d in docs:
+            st = d.struct
+            for m in re.finditer(r"\btypedef\s+([^;{}()]+?)\s*\b([A-Za-z_]\w*)\s*(?:\[[^\];]*\]\s*)?;", st):
+                out.setdefault(m.group(2), []).append((d.rel, " ".join(m.group(1).split())))
+            for m in re.finditer(r"\btypedef\s+[^;{}]*?\(\s*(?:__\w+\s+|WINAPI\s+|CALLBACK\s+)?\*\s*([A-Za-z_]\w*)\s*\)", st):
+                out.setdefault(m.group(1), []).append((d.rel, "*"))
+            for m in re.finditer(r"\busing\s+([A-Za-z_]\w*)\s*=\s*([^;{}]+);", st):
+                out.setdefault(m.group(1), []).append((d.rel, " ".join(m.group(2).split())))
+        return out
+    return _pkg_cached(doc, "typedefs", collect)
+
+
+def _type_ptr_kind(doc, ty, depth=0):
+    """(0.16.18) 형식 글 ty 가 포인터인가. 돌려주는 값: ('ptr'|'int'|'', 사유). 패키지의 typedef·using 을 끝까지(8 단계) 따라간다.
+    이름의 접두어(H…, LP…)로는 정하지 않는다. Windows SDK 의 이름은 확인한 목록(_WIN_PTR_TYPES, _WIN_INT_TYPES)만 쓴다. 그 밖은 ''(보류)"""
+    t = " ".join(str(ty).split())
+    t = re.sub(r"^(?:const|volatile)\s+|\s+(?:const|volatile)$", "", t).strip()
+    if _PTR_TYPE_RE.search(t):
+        return "ptr", ""
+    if "&" in t or "<" in t or "(" in t:
+        return "", "형식 %s 를 풀지 못함" % t
+    if _INT_TYPE_RE.match(t):
+        return "int", ""
+    name = re.sub(r"^(?:::\s*)?(?:std\s*::\s*)?", "", t)
+    defs = {b for _r, b in _pkg_typedefs(doc).get(name, ())}
+    if defs:
+        if depth >= 8:
+            return "", "typedef %s 를 따라가는 단계가 한도(8)를 넘음" % name
+        if len(defs) > 1:
+            return "", "%s 의 typedef 가 여럿(%s)" % (name, ", ".join(sorted(defs))[:80])
+        k, why = _type_ptr_kind(doc, next(iter(defs)), depth + 1)
+        return k, why or ""
+    if name in _WIN_PTR_TYPES:
+        return "ptr", ""
+    if name in _WIN_INT_TYPES:
+        return "int", ""
+    return "", "%s 의 정의(typedef)를 패키지에서 찾지 못함" % name
 
 
 def _det_make_pair_null(rule, doc, env=None):
@@ -3587,8 +3741,9 @@ def _det_make_pair_null(rule, doc, env=None):
     받는 쪽 형식을 확인한 경우에만 고친다: 같은 문장의 'pair<A, B> 이름 = make_pair(…)' 에서 그 자리의 형식이 포인터면 nullptr 로,
     정수 형식이면 그대로 둔다(정수 pair 로 받으면 NULL 이 맞다). 형식이 불명확하면(인자로 넘김, 반환, 다른 곳에 선언된 변수에 대입) 보류"""
     hits = []
-    for m in re.finditer(r"(?<![\w.>])((?:::\s*)?(?:std\s*::\s*)?)make_pair\s*\(", doc.code):
+    for m in re.finditer(r"(?<![\w.>:])((?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)*)make_pair\s*\(", doc.code):   # (0.16.18) 한정자 전체
         o = m.end() - 1
+        qk, qwhy = _std_qual_kind(doc, m.group(1))
         c = _param_close(doc.code, o)
         if c < 0:
             continue
@@ -3596,8 +3751,8 @@ def _det_make_pair_null(rule, doc, env=None):
         idx = [k for k, (a, b) in enumerate(parts) if doc.code[a:b].strip() == "NULL"]
         if not idx or len(parts) != 2:
             continue
-        if "std" not in m.group(1) and not _std_name_ok(doc, "make_pair"):
-            continue                                           # std::make_pair 가 아닐 수 있다(사용자 함수는 건드리지 않는다)
+        if qk == "other" or (qk == "none" and not _std_name_ok(doc, "make_pair")):
+            continue                                           # std::make_pair 가 아닐 수 있다(사용자 함수·다른 이름공간은 건드리지 않는다)
         st = max(doc.code.rfind(";", 0, m.start()), doc.code.rfind("{", 0, m.start()), doc.code.rfind("}", 0, m.start())) + 1
         head = doc.code[st:m.start()]
         tgt = None
@@ -3614,12 +3769,13 @@ def _det_make_pair_null(rule, doc, env=None):
                 continue
             ty = " ".join(tgt[k].split())
             s_, e_ = a + (len(doc.code[a:b]) - len(doc.code[a:b].lstrip())), b - (len(doc.code[a:b]) - len(doc.code[a:b].rstrip()))
-            if _PTR_TYPE_RE.search(ty):
+            kind_, why_ = _type_ptr_kind(doc, ty)             # (0.16.18) 패키지의 typedef·using 을 따라가고, 모르면 보류
+            if kind_ == "ptr":
                 hits.append({"start": s_, "end": e_, "after": "nullptr", "detail": det})
-            elif _INT_TYPE_RE.match(ty):
+            elif kind_ == "int":
                 continue                                       # 정수 형식으로 받는다: NULL(0) 그대로가 맞다
             else:
-                hits.append({"start": s_, "end": e_, "hold": "받는 형식 %s 가 포인터인지 확인하지 못함" % ty, "detail": det})
+                hits.append({"start": s_, "end": e_, "hold": "받는 형식 %s 가 포인터인지 확인하지 못함%s" % (ty, "(%s)" % why_ if why_ else ""), "detail": det})
     return hits
 
 
@@ -5695,6 +5851,41 @@ def _iter_blank_bases(code):
     return re.sub(r"(?m)^[ \t]*#[^\n]*", lambda mm: " " * len(mm.group(0)), t)
 
 
+_ITER_ALIAS_ROUNDS = 64   # (0.16.18) iterator 별칭 전파의 분석 한도(넘으면 상속을 지우지 않는다)
+
+
+def _iter_qual_iterator(t, alt, rel):
+    """(0.16.18) 글 t 에서 클래스 이름(또는 별칭, alt) 뒤에 공백·템플릿 인자(람다·중괄호 식 포함)를 건너 '::' 로 이어지는 한정 이름에
+    iterator 가 있으면(I::iterator, I<…>::iterator, A7 ::  iterator) 그 사유. 템플릿 인자를 풀지 못하면 쓰는지 모르므로 보류 사유"""
+    def line(p):
+        return t.count("\n", 0, p) + 1
+    for x in alt.finditer(t):
+        j = x.end()
+        while j < len(t) and t[j] in " \t\r\n":
+            j += 1
+        if j < len(t) and t[j] == "<":
+            e = _skip_targs(t, j, limit=20000)
+            if e < 0:
+                return "%s:%d 의 %s<…> 를 풀지 못함(그 뒤에 ::iterator 를 쓰는지 모름)" % (rel, line(x.start()), x.group(1))
+            j = e
+        while True:
+            mm = re.compile(r"\s*::\s*(?:template\s+)?([A-Za-z_]\w*)").match(t, j)
+            if not mm:
+                break
+            if mm.group(1) == "iterator":
+                return "%s:%d 가 %s…::iterator(물려받은 이름)를 씀" % (rel, line(x.start()), x.group(1))
+            j = mm.end()
+            k = j
+            while k < len(t) and t[k] in " \t\r\n":
+                k += 1
+            if k < len(t) and t[k] == "<":
+                e = _skip_targs(t, k, limit=20000)
+                if e < 0:
+                    return "%s:%d 의 한정 이름 %s::…<…> 를 풀지 못함" % (rel, line(x.start()), x.group(1))
+                j = e
+    return ""
+
+
 def _iter_qual_unsure(t, alt, rel):
     """(0.16.15) 글 t 에서 클래스 이름(alt)…:: 멤버(…) 꼴을 풀어, 한정자·멤버 이름·인자 목록·정의의 뒤를 다 풀지 못한 곳이 있으면 그 사유.
     연산자 이름(operator(), operator[], operator+=, operator const char*), 멤버·연산자 뒤의 템플릿 인자(f<int>, operator()<int>)를 먼저 가른 뒤
@@ -5776,7 +5967,8 @@ def _iter_index(doc):
         if not names:
             return held, std_rels
         owner = {n: {n} for n in names}                        # 이름(클래스 또는 별칭) -> 그것이 가리키는 클래스들
-        for _round in range(6):                                # 별칭의 별칭까지
+        capped = False
+        for _round in range(_ITER_ALIAS_ROUNDS):               # (0.16.18) 별칭의 별칭을 더 늘지 않을 때까지(고정점). 6 단계에서 끊어 7 단계 별칭을 놓쳤다
             alt = re.compile(r"\b(%s)\b" % "|".join(sorted(re.escape(n) for n in owner)))
             grown = False
             for rel, code in texts:
@@ -5798,6 +5990,12 @@ def _iter_index(doc):
                         grown = True
             if not grown:
                 break
+        else:
+            capped = True                                      # 한도 안에서 고정점에 닿지 못함: 모든 클래스의 상속을 둔다
+        if capped:
+            for c_ in names:
+                held.setdefault(c_, "별칭을 따라가는 단계가 분석 한도(%d)를 넘음" % _ITER_ALIAS_ROUNDS)
+            return held, std_rels
         alt = re.compile(r"\b(%s)\b" % "|".join(sorted(re.escape(n) for n in owner)))
         for rel, code in texts:
             ms = alt.findall(code)
@@ -5810,8 +6008,8 @@ def _iter_index(doc):
                 why = "%s 의 기반 목록 std::iterator<…> 를 풀지 못함" % rel
             elif _iter_name_used(t):
                 why = "%s 가 물려받은 이름 iterator(또는 std::iterator)를 씀(클래스 밖 정의·별칭·람다 등 어느 꼴이든)" % rel
-            elif re.search(r"\b(?:%s)\b[^;{}]{0,300}?::\s*iterator\b" % "|".join(sorted(re.escape(n) for n in owner)), t):
-                why = "%s 가 클래스이름::iterator(물려받은 이름)를 씀" % rel
+            else:
+                why = _iter_qual_iterator(t, alt, rel)         # (0.16.18) 클래스이름 <템플릿 인자> :: … iterator 를 구조로 푼다(글자 수 한도 없이, 람다 인자도)
             if not why and t is not None:
                 why = _iter_qual_unsure(t, alt, rel)           # (0.16.15) 클래스이름…:: 뒤의 정의를 풀지 못하면 보류(사용자 확인)
             if why:
@@ -5907,8 +6105,18 @@ def _det_iterator_base(rule, doc, env=None):
         simple = lambda ty: re.fullmatch(r"[\w:\s<>,*&]+", ty) is not None and "(" not in ty and "[" not in ty
         # (0.16.15) 형식 문자열 뒤에 *, & 를 단순히 붙이지 않는다: 기본값은 value_type*, value_type& 로(함수 포인터·배열 형식도 맞다)
         dist = args[2] if len(args) > 2 else "std::ptrdiff_t"
-        ptr = args[3] if len(args) > 3 else ("%s*" % t if simple(t) else "value_type*")
-        ref = args[4] if len(args) > 4 else ("%s&" % t if simple(t) else "value_type&")
+        # (0.16.18) 기본 Pointer = T*, Reference = T& 를 글자로 붙이지 않는다(T = int& 이면 'int&&' 가 된다). 생성하는 value_type(= T)을 거쳐
+        # value_type*, value_type& 로 적으면 typedef 의 참조 축약으로 원래와 같다(int& 의 & 는 int&).
+        # 클래스가 value_type 을 따로 정했으면(have) 그 이름은 기반의 T 와 다를 수 있고 선언이 뒤에 있을 수 있어 쓰지 않는다:
+        # T 가 참조·괄호 없는 단순한 형식이면 T*, T& 로, 아니면 보류
+        need_def = (len(args) <= 3 and "pointer" not in have) or (len(args) <= 4 and "reference" not in have)
+        plain_t = simple(t) and "&" not in t
+        if "value_type" in have and need_def and not plain_t:
+            held("클래스가 value_type 을 따로 정해 기본 pointer·reference(기반 인자 %s 의 *, &)를 원래 형식으로 적을 수 없음" % " ".join(t.split()))
+            continue
+        base_t = t if plain_t else "value_type"
+        ptr = args[3] if len(args) > 3 else "%s*" % base_t
+        ref = args[4] if len(args) > 4 else "%s&" % base_t
         ind = "    "
         lines = ["public:"] if m.group(1) == "class" else []
         for n_, v in (("iterator_category", cat), ("value_type", t), ("difference_type", dist), ("pointer", ptr), ("reference", ref)):
@@ -6305,7 +6513,8 @@ def _mfc_sites(doc, name, allq):
                     t, off = snip(o + 1 + x.start())
                     ps = _mfc_arity(code, o + 1 + x.start())
                     out.append({"cls": "::".join(sc + [n_]), "short": n_, "snip": t, "off": off,
-                                "arity": None if ps is None else len(ps), "unsure": ps is None})
+                                "arity": None if ps is None else len(ps), "unsure": ps is None,
+                                "static": bool(re.search(r"\bstatic\b", t[:off]))})   # (0.16.18) static 멤버 함수는 메시지 처리 함수가 아니다
             for x in rx_def.finditer(code):
                 written = _strip_targs(x.group(1))            # (0.16.12) 템플릿 인자를 빼고 클래스로 푼다
                 k = _param_close(code, x.end() - 1)            # (0.16.13) {} 기본 인자도
@@ -6335,6 +6544,15 @@ def _mfc_sites(doc, name, allq):
                     out.append({"cls": None, "short": "*", "snip": "", "off": -1, "unsure": True})   # (0.16.12) 이 이름의 짝 확인은 모두 보류
         return out
     return _pkg_cached(doc, "mfc_sites_" + name, collect)
+
+
+def _mfc_static_decl(doc, cls, name, allq, params):
+    """(0.16.18) 클래스 cls 의 본문에 name 의 static 선언(인자 수가 같은 것)이 있는가. 있으면 메시지 처리 함수가 아니다"""
+    n = None if params is None else len(params)
+    for s_ in _mfc_sites(doc, name, allq):
+        if s_.get("static") and s_["cls"] == cls and (n is None or s_.get("arity") in (None, n)):
+            return True
+    return False
 
 
 def _mfc_pair_ok(doc, pats, cls, name, allq):
@@ -6404,6 +6622,8 @@ def _det_mfc_sig(rule, doc, env=None):
             sig = _mfc_handler_sig(doc.code, name_at, nmn, doc.code[st0:name_at])   # (0.16.15) 인자 수·반환형·첫 인자
             if sig == "other":
                 continue                                   # 인자 수가 다른 오버로드(OnTimer(UINT, int) 등): 처리 함수가 아니다
+            if not q and own and re.search(r"\bstatic\b", doc.code[st0:name_at]):
+                continue                                   # (0.16.18) 클래스 본문의 static 선언: 메시지 처리 함수가 아니다(콜백 등). 바꾸지도 보류하지도 않는다
             cls = None                                     # (0.16.8) 이 함수가 속한 클래스의 정규화된 이름(선언·정의 짝 확인에 쓴다)
             in_spec = any(so < m.start() < sc_ for _sn, so, sc_ in specs)
             if in_spec:
@@ -6420,6 +6640,10 @@ def _det_mfc_sig(rule, doc, env=None):
                 ok = cls in mfc                            # 클래스 본문 안의 선언: 감싼 클래스의 정규화된 이름(0.16.6)
             else:
                 ok = "afx_msg" in line
+            if q and nm:
+                qcls = cls or _mfc_resolve_q(doc, sspans, m.start(), _strip_targs(q.group(1)), allq)
+                if qcls and _mfc_static_decl(doc, qcls, nmn, allq, _mfc_arity(doc.code, name_at)):
+                    continue                               # (0.16.18) 클래스 본문의 선언이 static 인 정의: 처리 함수가 아니다(선언과 함께 뺀다)
             if ok and sig == "unsure":
                 ok = False                                 # (0.16.15) 반환형·인자를 확인하지 못함: 보류
             if ok and cls and nm:
@@ -6458,7 +6682,7 @@ _DETECTORS = {"mfc_sig": _det_mfc_sig, "pow_int": _det_pow_int, "abs_double": _d
               "msc_ver_branch": _det_msc_ver_branch, "std_header_need": _det_std_header_need, "trigraph": _det_trigraph,
               "keyword_name": _det_keyword_name, "u8_literal": _det_u8_literal, "throw_in_nothrow": _det_throw_in_nothrow,
               "posix_rename": _det_posix_rename, "old_call": _det_old_call,   # (0.16.1)
-              "not_fn": _det_not_fn, "make_pair_targs": _det_make_pair_targs, "make_pair_null": _det_make_pair_null}   # (0.16.15)
+              "not_fn": _det_not_fn, "uncaught_exc": _det_uncaught_exc, "make_pair_targs": _det_make_pair_targs, "make_pair_null": _det_make_pair_null}   # (0.16.15)
 
 
 def rule_hits(rule, doc, env=None):
@@ -8653,6 +8877,8 @@ def s0_prepare(ctx):
 # ============================================================================
 LOG1 = Log("S1.인벤토리")
 _INC_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*([<"])([^>"\r\n]*)[>"]', re.M)
+_INC_MACRO_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]+([A-Za-z_]\w*)', re.M)                          # (0.16.18) #include APP_HEADER
+_INC_DEF_RE = re.compile(r'^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)[ \t]+("[^"\r\n]+"|<[^>\r\n]+>)[ \t]*(?://.*)?$', re.M)   # (0.16.18) #define APP_HEADER "app.h"
 
 _KNOWN_SYS = set("""assert.h ctype.h errno.h float.h limits.h locale.h math.h setjmp.h signal.h stdarg.h
 stddef.h stdio.h stdlib.h string.h time.h wchar.h wctype.h stdint.h inttypes.h memory.h malloc.h io.h
@@ -8783,6 +9009,7 @@ def s1_inventory(ctx):
     only, exclude = ctx.opts.get("only") or [], []      # (0.15.0) --exclude 를 없앴다
     deps = {x.lower() for x in ((st.get_meta("backup_stat", None) or {}).get("deps") or [])}   # (0.15.2) 읽기 전용 의존성
     n_dep = 0
+    inc_macro, inc_defs = {}, {}                               # (0.16.18) #include 매크로 이름과 그 매크로의 #define 값
     for r in st.q("SELECT path, kind FROM files WHERE kind IN ('source','project','text') ORDER BY path"):
         rel, kind = r["path"], r["kind"]
         data = read_bytes(ctx.snap(rel))
@@ -8845,7 +9072,12 @@ def s1_inventory(ctx):
         for m in _INC_RE.finditer(d.code):
             st.x("INSERT INTO includes(path,header,angle) VALUES(?,?,?)",
                  (rel, d.text[m.start(2):m.end(2)], 1 if m.group(1) == "<" else 0))
+        for m in _INC_MACRO_RE.finditer(d.code):              # (0.16.18) #include APP_HEADER: 매크로로 적은 include
+            inc_macro.setdefault(rel, []).append(m.group(1))
+        for m in _INC_DEF_RE.finditer(d.code):                # (0.16.18) #define APP_HEADER "app.h"
+            inc_defs.setdefault(m.group(1), []).append(d.text[m.start(2) + 1:m.end(2) - 1].strip())
     st.set_meta("projects", projects)
+    st.set_meta("inc_macro", {"inc": inc_macro, "defs": inc_defs})   # (0.16.18) 헤더 검증의 사용처 찾기(_inc_reach)가 쓴다
     notes = project_checks(projects, ctx.env)
     try:                                                       # (0.16.3) 옛 재배포 파일과 설치 스크립트
         notes += redist_checks(ctx.package, [r["path"] for r in st.q("SELECT path FROM files ORDER BY path")], ctx.env["to_vs"])
@@ -10033,6 +10265,8 @@ def _inc_table(ctx):
             t["files"][norm_rel(r["path"]).lower()] = r["path"]
         for r in ctx.store.q("SELECT path, header FROM includes"):
             t["inc"].setdefault(r["path"], []).append(norm_rel(r["header"]).strip())
+        mi = ctx.store.get_meta("inc_macro", {}) or {}         # (0.16.18) #include 매크로: 패키지의 #define 값으로 푼다. 못 풀면 그 파일의 사용처 찾기는 불완전
+        t["minc"], t["mdefs"], t["incomplete"] = mi.get("inc") or {}, mi.get("defs") or {}, {}
     return t
 
 
@@ -10372,25 +10606,39 @@ def _inc_resolve(ctx, rel, header, dirs=()):
 
 
 def _inc_reach(ctx, rel):
-    """rel 이 직접 또는 다른 헤더를 거쳐 include 하는 패키지 안의 파일. 돌려주는 값: {경로: 깊이}(자기 자신은 0). 8 단계까지 본다.
+    """rel 이 직접 또는 다른 헤더를 거쳐 include 하는 패키지 안의 파일. 돌려주는 값: {경로: 깊이}(자기 자신은 0). (0.16.18) 단계 한도 없이 끝까지, #include 매크로는 패키지의 #define 값으로 본다.
     헤더 안의 include 도 rel 이 든 프로젝트의 추가 include 폴더로 찾는다(같은 번역 단위이므로)."""
     t = _inc_table(ctx)
     if rel in t["reach"]:
         return t["reach"][rel]
     seen, todo, dirs = {rel: 0}, [rel], _inc_dirs(ctx, rel)
-    for depth in range(1, 9):
+    depth, miss = 0, []
+    while todo:                                                # (0.16.18) 8 단계에서 끊지 않고 더 닿는 파일이 없을 때까지(9 단계 include 를 놓쳤다)
+        depth += 1
         nxt = []
         for p in todo:
-            for h in t["inc"].get(p, ()):
+            hs = list(t["inc"].get(p, ()))
+            for nm in (t.get("minc") or {}).get(p, ()):        # (0.16.18) #include APP_HEADER: 패키지의 #define 값 모두(조건부라도)
+                vals = (t.get("mdefs") or {}).get(nm) or []
+                if not vals:
+                    miss.append("%s 의 #include %s(값을 정하는 #define 을 패키지에서 찾지 못함)" % (p, nm))
+                hs += [norm_rel(v).strip() for v in vals]
+            for h in hs:
                 for q in _inc_resolve(ctx, p, h, dirs):
                     if q not in seen:
                         seen[q] = depth
                         nxt.append(q)
         todo = nxt
-        if not todo:
-            break
+    if miss:
+        t.setdefault("incomplete", {})[rel] = miss             # 이 파일의 include 를 다 알지 못한다(헤더 검증이 잠재 사용처로 본다)
     t["reach"][rel] = seen
     return seen
+
+
+def _inc_incomplete(ctx, rel):
+    """(0.16.18) rel 의 include 를 다 풀지 못한 사유 목록(비면 다 풀었다). #include 매크로의 값을 패키지에서 찾지 못한 것"""
+    _inc_reach(ctx, rel)
+    return (_inc_table(ctx).get("incomplete") or {}).get(rel) or []
 
 
 def _pick_by_file(ctx, rel, rels):
@@ -22415,6 +22663,8 @@ def _cc_key(ctx, root, rel, flags, arch):
         head = [json.dumps(ctx.tools or {}, sort_keys=True, ensure_ascii=False), arch, rel,
                 "\x1f".join(norm_flag(f) for f in flags)]
         dirs = _inc_dirs(ctx, rel)
+        if _inc_incomplete(ctx, rel):
+            return None                                        # (0.16.18) include 를 다 풀지 못했다(#include 매크로): 닿는 파일을 몰라 같은 입력인지 정할 수 없다
         todo = sorted(_inc_reach(ctx, rel))
         seen, parts = set(todo), []
         while todo:
@@ -22824,10 +23074,16 @@ def _s8_compile(ctx, rel, is_hdr, s8):
         cap = int(ctx.cfg["limits"].get("header_check_max", 0) or 0)
     except (TypeError, ValueError):
         cap = 0
-    srcs = _header_includers(ctx, rel, n=cap or None)
+    srcs = list(_header_includers(ctx, rel, n=cap or None))
+    every = list(_header_includers(ctx, rel, n=None)) if cap else list(srcs)
+    # (0.16.18) include 를 다 풀지 못한 소스(#include 매크로의 값을 패키지에서 찾지 못함)는 이 헤더를 쓰는지 모른다. 잠재 사용처로 함께 컴파일한다
+    pot = [r["path"] for r in ctx.store.q("SELECT path FROM files WHERE kind='source' ORDER BY path")
+           if os.path.splitext(r["path"])[1].lower() in _SRC_EXTS and not r["path"].lower().endswith(_HEADER_EXT)
+           and r["path"] not in every and _inc_incomplete(ctx, r["path"])]
+    srcs += pot
+    every += pot
     if not srcs:
         return None, "이 헤더를 include 하는 소스를 찾지 못해 컴파일 검사를 하지 못함", []
-    every = _header_includers(ctx, rel, n=None) if cap else srcs
     errs, notes, ran = [], [], 0
     for s in srcs:
         ok, note, ers = one(s)
@@ -22858,7 +23114,7 @@ def _s8_compile(ctx, rel, is_hdr, s8):
             ctx.store.set_meta("l3_unverified", u)
     except Exception:
         pass
-    return True, "새 오류 없음(include 하는 소스 %d개로 컴파일)" % len(srcs), []
+    return True, "새 오류 없음(include 하는 소스 %d개로 컴파일%s)" % (len(srcs), ". include 를 다 풀지 못한 잠재 사용처 %d개 포함" % len(pot) if pot else ""), []
 
 
 def _s8_causes(ctx, errs):
