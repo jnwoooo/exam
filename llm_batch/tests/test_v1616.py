@@ -47,8 +47,8 @@ ea = env(from_vs="2008", to_vs="2022", to_cpp="c++17", scope="all")       # 4단
 SNP = "#define snprintf _snprintf\n"
 
 # 1. snprintf 매크로: 반환값을 쓰는 호출이 있으면 보류
-check("1: 패키지의 snprintf 호출이 모두 단독 문장이면 _MSC_VER < 1900 가드로 감쌈",
-      kinds("R-T1-SNPRINTF-MACRO", SNP, ea, "c.h", [("a.cpp", "void f(char* b) { snprintf(b, 8, \"%d\", 1); }\n")]) == ["fix"])
+check("1: (0.16.19) 호출이 모두 단독 문장이어도 잘리면 버퍼 내용이 달라 가드로 감싸지 않고 보류",
+      kinds("R-T1-SNPRINTF-MACRO", SNP, ea, "c.h", [("a.cpp", "void f(char* b) { snprintf(b, 8, \"%d\", 1); }\n")]) == ["hold"])
 h1 = hits("R-T1-SNPRINTF-MACRO", SNP, ea, "c.h", [("a.cpp", "int f(char* b) { int n = snprintf(b, 8, \"%d\", 1); return n; }\n")])
 check("1: 다른 파일에서 반환값을 쓰면(int n = snprintf(…)) 보류하고 사유에 위치(a.cpp:1)",
       len(h1) == 1 and "after" not in h1[0] and "a.cpp:1" in h1[0]["hold"])

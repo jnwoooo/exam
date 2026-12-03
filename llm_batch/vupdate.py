@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.16.18"
+VERSION = "0.16.19"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -2307,7 +2307,8 @@ RULES = [
      "title": "저장 클래스로 쓴 auto 제거(C3530/C4430)",
      "pattern": r"\bauto[ \t]+(?=(?:(?:const|unsigned|signed|static|volatile)[ \t]+)*(?:int|char|short|long|float|double|bool|"
                 r"unsigned|signed|struct|BOOL|BYTE|WORD|DWORD|UINT|LONG|ULONG|TCHAR|CString)\b)",
-     "action": {"type": "delete"}, "ref": "MS 변경 이력 2010: auto 키워드의 뜻이 바뀜"},
+     "action": {"type": "delete"}, "ref": "MS 변경 이력 2010: auto 키워드의 뜻이 바뀜",
+     "detector": "auto_storage"},   # (0.16.19) 뒤의 이름이 형식인지, 추론 변수의 이름(auto DWORD = 7;)인지 가른다
     {"id": "R-T0-ITER-DEBUG", "tier": "T0", "category": "C++ 표준", "collapse": True, "when": {"since": 2010},
      "title": "_SECURE_SCL / _HAS_ITERATOR_DEBUGGING 정의 사용",
      "pattern": r"\b(?:_SECURE_SCL|_HAS_ITERATOR_DEBUGGING)\b",
@@ -3520,6 +3521,46 @@ def _unevaluated_ctx(code, pos, limit=4000):
     return "" if i <= -1 else "확인하지 못한 문맥(경계를 %d자 안에서 찾지 못함)" % limit
 
 
+_AUTO_KW_TYPES = {"const", "unsigned", "signed", "static", "volatile", "int", "char", "short", "long", "float", "double", "bool", "struct"}
+
+
+def _det_auto_storage(rule, doc, env=None):
+    """(0.16.19) 저장 클래스로 쓴 auto(auto int n = 0;)를 지운다. 뒤가 키워드 형식(int, char, unsigned …)이면 늘 저장 클래스다.
+    뒤가 형식으로 쓰이는 이름(DWORD, CString 등. 키워드가 아니다)이면 그다음을 본다: 선언자(이름, *, &)가 오면 저장 클래스,
+    = ; , { [ : ) 가 오면 그 이름은 형식 추론 변수의 이름이라(auto DWORD = 7; 새 표준 분기) 그대로 둔다. ( 이거나 그 밖이면 보류"""
+    hits = []
+    for m in _rx(rule["pattern"]).finditer(doc.code):
+        la, lb = doc.line_span(doc.line_of(m.start()))
+        det = doc.text[la:lb].strip()[:120]
+        j = m.end()
+        toks = []
+        while True:
+            mm = re.compile(r"[ \t]*([A-Za-z_]\w*)").match(doc.code, j)
+            if not mm or (toks and mm.group(1) not in _AUTO_KW_TYPES and toks[-1] not in ("const", "volatile", "static", "unsigned", "signed")):
+                break
+            toks.append(mm.group(1))
+            j = mm.end()
+            if mm.group(1) not in _AUTO_KW_TYPES:
+                break                                          # 형식 이름(DWORD 등) 하나 뒤에서 멈춘다
+        if not toks:
+            continue
+        if all(t in _AUTO_KW_TYPES for t in toks):
+            hits.append({"start": m.start(), "end": m.end(), "after": "", "detail": det})
+            continue
+        k = j
+        while k < len(doc.code) and doc.code[k] in " \t\r\n":
+            k += 1
+        nxt = doc.code[k:k + 2]
+        if re.match(r"[A-Za-z_*&]", nxt):
+            hits.append({"start": m.start(), "end": m.end(), "after": "", "detail": det})
+        elif nxt[:1] in "=;,{[:)" and nxt != "::":
+            continue                                           # auto DWORD = 7; : DWORD 는 형식 추론 변수의 이름
+        else:
+            hits.append({"start": m.start(), "end": m.end(), "detail": det,
+                         "hold": "auto 뒤의 %s 가 형식인지 형식 추론 변수의 이름인지 가리지 못함" % toks[-1]})
+    return hits
+
+
 def _det_uncaught_exc(rule, doc, env=None):
     """(0.16.18) std::uncaught_exception() -> (std::uncaught_exceptions() > 0). 앞의 ::std:: 는 그대로 둔다(action sub).
     패키지에 std 라는 클래스·구조체·열거형·이름공간 별칭이 있으면 한정하지 않은 std:: 가 그것을 가리킬 수 있어 보류(::std:: 는 전역 std 라 바꾼다)"""
@@ -3610,9 +3651,9 @@ def _std_name_ok(doc, name):
     """(0.16.15) 한정하지 않은 name 이 std::name 인가: 이 파일에 using namespace std; 나 using std::name; 이 있고 패키지에 같은 이름의 선언이 없을 때만"""
     if not re.search(r"\busing\s+namespace\s+std\s*;|\busing\s+std\s*::\s*%s\s*;" % re.escape(name), doc.code):
         return False
-    if name == "make_pair":
-        return not _pkg_user_make_pair(doc)
-    return name not in _pkg_declared(doc, {name}, tag="std_" + name, universe={name})
+    if name == "make_pair" and _pkg_user_make_pair(doc):
+        return False
+    return name not in _pkg_declared(doc, {name}, tag="std_" + name, universe={name})   # (0.16.19) make_pair 도 지역 람다·변수 등으로 가린 곳을 본다
 
 
 def _pkg_ns_aliases(doc):
@@ -3699,8 +3740,8 @@ def _pkg_typedefs(doc):
         out = {}
         for d in docs:
             st = d.struct
-            for m in re.finditer(r"\btypedef\s+([^;{}()]+?)\s*\b([A-Za-z_]\w*)\s*(?:\[[^\];]*\]\s*)?;", st):
-                out.setdefault(m.group(2), []).append((d.rel, " ".join(m.group(1).split())))
+            for m in re.finditer(r"\btypedef\s+([^;{}()]+?)\s*\b([A-Za-z_]\w*)\s*((?:\[[^\];]*\]\s*)*);", st):
+                out.setdefault(m.group(2), []).append((d.rel, " ".join(m.group(1).split()) + re.sub(r"\s+", "", m.group(3) or "")))   # (0.16.19) 배열 typedef 는 [N] 까지
             for m in re.finditer(r"\btypedef\s+[^;{}]*?\(\s*(?:__\w+\s+|WINAPI\s+|CALLBACK\s+)?\*\s*([A-Za-z_]\w*)\s*\)", st):
                 out.setdefault(m.group(1), []).append((d.rel, "*"))
             for m in re.finditer(r"\busing\s+([A-Za-z_]\w*)\s*=\s*([^;{}]+);", st):
@@ -3812,12 +3853,12 @@ def _det_snprintf_macro(rule, doc, env=None):
         before = doc.text[m.start():m.end()]
         if used is None:
             used = _pkg_snprintf_ret_used(doc)
-        if used:
-            hits.append({"start": m.start(), "end": m.end(), "detail": before.strip(),
-                         "hold": "snprintf 의 반환값을 쓰는 곳(%s)이 있어 _snprintf(잘리면 -1) 와 표준 snprintf(필요한 길이)의 차이로 동작이 바뀔 수 있음" % used})
-            continue
+        # (0.16.19) 반환값을 버려도 잘릴 때 버퍼 내용이 다르다(3바이트 버퍼에 "abcd": _snprintf 는 'abc'(끝 0 없음), 표준 snprintf 는 'ab\0').
+        # 잘림이 없음을 증명하려면 서식과 인자의 최대 길이를 알아야 해 도구가 증명하지 못한다. 늘 보류(수동 검토)하고 가둘 꼴은 사유에 적는다
         hits.append({"start": m.start(), "end": m.end(), "detail": before.strip(),
-                     "after": "#if defined(_MSC_VER) && _MSC_VER < 1900\n" + before + "\n#endif"})
+                     "hold": "잘리면 버퍼 내용이 달라짐(_snprintf 는 끝 0 없이 count 글자, 표준 snprintf 는 count-1 글자와 끝 0%s). "
+                             "잘림이 없음을 확인한 뒤 '#if defined(_MSC_VER) && _MSC_VER < 1900' 로 가두거나, 잘림 동작을 지키는 함수로 바꾼다"
+                             % ((". 반환값도 다름(잘리면 -1 / 필요한 길이). 반환값을 쓰는 곳: %s" % used) if used else "")})
     return hits
 
 
@@ -3898,7 +3939,7 @@ def _det_guard_macro(rule, doc, env=None):
     return hits
 
 
-_WINVER_RE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+(WINVER|_WIN32_WINNT)[ \t]+(0[xX][0-9A-Fa-f]{3,4})\b", re.M)
+_WINVER_RE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+(WINVER|_WIN32_WINNT)[ \t]+\(?[ \t]*(0[xX][0-9A-Fa-f]{3,4})\b", re.M)   # (0.16.19) (0x0400) 도
 
 
 
@@ -3926,6 +3967,13 @@ def _det_winver_old(rule, doc, env=None):
     hits = []
     for m in _WINVER_RE.finditer(doc.code):
         if int(m.group(2), 16) >= 0x0501:
+            continue
+        rest = doc.code[m.end():doc.line_span(doc.line_of(m.start()))[1]]   # (0.16.19) 숫자 뒤의 글(주석은 가린 글이라 공백)
+        paren = "(" in doc.code[m.start(1):m.start(2)]
+        if rest.strip() != (")" if paren else ""):              # 0x0400 + 0x0100 같은 복합식: 앞 숫자만 바꾸면 최종값이 요청한 값이 아니다
+            hits.append({"start": m.start(2), "end": m.end(2), "detail": "%s %s%s" % (m.group(1), m.group(2), doc.text[m.end():m.end() + 40].rstrip()),
+                         "hold": "값이 단일 상수가 아니라 식(%s%s)이라 일부만 바꾸면 최종값이 달라짐. 식 전체를 %s 로 바꿀지 사람이 정한다"
+                                 % (m.group(2), (" " + " ".join(rest.split()))[:40], new)})
             continue
         if not want:                                           # (0.16.16) 대상 OS 를 모르면 값을 추정해 넣지 않는다(구조체 크기·API 가 값에 따라 달라진다)
             hits.append({"start": m.start(2), "end": m.end(2), "detail": "%s %s" % (m.group(1), m.group(2)),
@@ -4315,7 +4363,8 @@ def _pkg_declared(doc, names, tag="posix", universe=None):
                 docs = [doc]
         found = set()
         allnames = set(universe) if universe is not None else set(_NONSTDC_HDR)
-        rx_all = _rx(r"(?<![\w$])(%s)(?![\w$])" % "|".join(sorted(allnames, key=len, reverse=True))) if allnames and tag != "std" else None   # (0.16.17) 헤더 찾기(std)는 바꾸는 판정이 아니라 빼지 않는다
+        rx_all = _rx(r"(?<![\w$])(%s)(?![\w$])" % "|".join(sorted(allnames, key=len, reverse=True))) if allnames and tag != "std" else None
+        fm = _pkg_fmacros_of(docs) if rx_all is not None else set()   # (0.16.17) 헤더 찾기(std)는 바꾸는 판정이 아니라 빼지 않는다
         for d in docs:
             st = d.struct
             for m in _DECL_NAME_RE.finditer(st):
@@ -4328,7 +4377,7 @@ def _pkg_declared(doc, names, tag="posix", universe=None):
                         or re.search(r"\bdefine[ \t]+$", d.code[max(0, m.start() - 20):m.start()]):
                     found.add(n)
             for m in (rx_all.finditer(st) if rx_all is not None else ()):   # (0.16.17) 지역 변수·람다(auto getch = […]), 매개변수, 멤버, 다른 이름공간의 같은 이름
-                if m.group(1) not in found and _name_decl_use(st, m.start(), m.end()):
+                if m.group(1) not in found and _name_decl_use(st, m.start(), m.end(), fm):
                     found.add(m.group(1))
             for m in re.finditer(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)", d.code, re.M):   # 같은 이름의 매크로
                 if m.group(1) in allnames:
@@ -5186,7 +5235,7 @@ _CRT_REDEF_HDRS = {"strsafe.h"}   # (0.16.16) CRT 함수 이름을 매크로로 
 _CRT_NAME_UNIVERSE = set((_SCRT_OLD + "|" + _SCRT_NEW + "|" + _SCRT_TCHAR + "|itoa|ltoa|ultoa|strlwr|strupr").split("|"))   # (0.16.17) 호출 대상을 확인하는 CRT 이름
 
 
-def _name_decl_use(st, s, e):
+def _name_decl_use(st, s, e, fmacros=None):
     """(0.16.17) st[s:e] 의 이름이 그 이름을 새로 정하는(가리는) 자리인지. 돌려주는 값: '' (호출·값으로 쓰는 곳) / 'decl' / 'assign' / 'qual'.
     decl: 앞이 형식 이름·*·&·> 이고 뒤가 ( ; , ) [ ] { = : (함수·변수·매개변수·멤버 선언, 함수 포인터 선언자 (*name) 포함).
     assign: 뒤가 = (== 아님. auto name = [](…){…}; 지역 람다, 초기화 캡처 [name = …], 변수에 대입).
@@ -5203,9 +5252,56 @@ def _name_decl_use(st, s, e):
         return "" if (not q or q.group(1) == "std") else "qual"
     if nxt.startswith("=") and not nxt.startswith("=="):
         return "assign"
+    if before.endswith(("[", ",")):                            # (0.16.19) 구조적 바인딩 auto [name, y] = …, auto& [x, name] = …
+        k, d_ = len(before) - 1, 0
+        lo = max(0, len(before) - 200)
+        while k >= lo:
+            ch = before[k]
+            if ch in ";{}":
+                break
+            if ch in ")]":
+                d_ += 1
+            elif ch in "([":
+                if d_ == 0:
+                    if ch == "[" and re.search(r"\bauto\s*(?:&&?)?\s*$", before[:k]):
+                        return "decl"
+                    break
+                d_ -= 1
+            k -= 1
+    if fmacros and nxt[:1] != "(":                             # (0.16.19) 패키지의 함수 꼴 매크로에 맨 이름으로 넘김(DECL_FN(strcpy)): 매크로가 선언을 만들 수 있다
+        k, d_ = len(before) - 1, 0
+        lo = max(0, len(before) - 300)
+        while k >= lo:
+            ch = before[k]
+            if ch in ";{}":
+                break
+            if ch == ")":
+                d_ += 1
+            elif ch == "(":
+                if d_ == 0:
+                    mm = re.search(r"([A-Za-z_]\w*)\s*$", before[:k])
+                    if mm and mm.group(1) in fmacros:
+                        return "macro"
+                    break
+                d_ -= 1
+            k -= 1
+    if before.endswith("(") and nxt[:1] == ")":               # (0.16.19) 괄호 선언자 auto (getch) = …, int (strcpy);  (앞이 형식이고 뒤가 = ; , [ { ( 이면)
+        pb = re.search(r"(?<![\w])([A-Za-z_]\w*)\s*\($", before)
+        k = j + 1
+        while k < len(st) and st[k] in " \t\r\n":
+            k += 1
+        if pb and pb.group(1) not in _KW_STOP and pb.group(1) not in ("return", "case", "if", "while", "for", "switch", "catch", "sizeof", "decltype",
+                                                                      "alignof", "typeid", "noexcept", "static_assert") \
+                and st[k:k + 1] in ("=", ";", ",", "[", "{", "(") and st[k:k + 2] != "==":
+            return "decl"
     pw = re.search(r"(?<![\w])([A-Za-z_]\w*)$", before)
     typeish = bool(pw and pw.group(1) not in _KW_STOP and pw.group(1) not in ("return", "case"))
-    if not typeish and before.endswith(("*", "&")) and not before.endswith("&&"):
+    if not typeish and before.endswith("&&") and nxt[:1] in ";,)=[{:":   # (0.16.19) F&& name(전달 참조 매개변수). a && name( 는 논리곱이라 아니다
+        k = len(before) - 2
+        while k > 0 and before[k - 1] in " \t\r\n":
+            k -= 1
+        typeish = k > 0 and (before[k - 1].isalnum() or before[k - 1] in "_>")
+    elif not typeish and before.endswith(("*", "&")) and not before.endswith("&&"):
         k = len(before)
         while k > 0 and before[k - 1] in "*& \t\r\n":
             k -= 1
@@ -5217,6 +5313,14 @@ def _name_decl_use(st, s, e):
     return ""
 
 
+def _pkg_fmacros_of(docs):
+    """(0.16.19) 문서들에서 #define 한 함수 꼴 매크로 이름(#define NAME( …)"""
+    out = set()
+    for d in docs:
+        out.update(re.findall(r"(?m)^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)\(", d.code))
+    return out
+
+
 def _pkg_crt_redefs(doc):
     """(0.16.16) 패키지에서 C 이름을 다시 정한 곳: {이름: [(파일, 사유)]}. 같은 이름의 함수 선언·정의(앞이 형식 이름·*·&), #define, #undef.
     (0.16.17) 지역 변수·람다(auto strcpy = […]), 매개변수, 멤버, 함수 포인터, 다른 이름공간의 같은 이름(ns::strcpy, using ns::strcpy)도"""
@@ -5224,14 +5328,16 @@ def _pkg_crt_redefs(doc):
 
     def collect(docs):
         out = {}
-        what = {"decl": "같은 이름의 선언(함수·변수·매개변수·멤버)", "assign": "같은 이름의 변수·함수 객체(람다)", "qual": "다른 이름공간·클래스의 같은 이름"}
+        what = {"decl": "같은 이름의 선언(함수·변수·매개변수·멤버·구조적 바인딩·괄호 선언자)", "assign": "같은 이름의 변수·함수 객체(람다)",
+                "qual": "다른 이름공간·클래스의 같은 이름", "macro": "같은 이름을 패키지의 함수 꼴 매크로에 넘김(매크로가 선언을 만들 수 있음)"}
+        fm = _pkg_fmacros_of(docs)
         for d in docs:
             st = d.struct
             for m in re.finditer(r"(?m)^[ \t]*#[ \t]*(define|undef)[ \t]+([A-Za-z_]\w*)", d.code):
                 if m.group(2) in _CRT_NAME_UNIVERSE:
                     out.setdefault(m.group(2), []).append((d.rel, "%s:%d 에서 #%s %s" % (d.rel, d.line_of(m.start()), m.group(1), m.group(2))))
             for m in rx.finditer(st):
-                k = _name_decl_use(st, m.start(), m.end())
+                k = _name_decl_use(st, m.start(), m.end(), fm)
                 if k:
                     out.setdefault(m.group(1), []).append((d.rel, "%s:%d 에 %s %s" % (d.rel, d.line_of(m.start()), what[k], m.group(1))))
         return out
@@ -5758,6 +5864,63 @@ def _det_dyn_except_remove(rule, doc, env=None):
     return out
 
 
+_FUND_TYPES = {"void", "bool", "char", "wchar_t", "char8_t", "char16_t", "char32_t", "short", "int", "long", "float", "double", "signed", "unsigned",
+               "__int8", "__int16", "__int32", "__int64"}
+_STD_NONALIAS_T = {"size_t", "ptrdiff_t", "nullptr_t", "max_align_t", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t",
+                   "uint64_t", "intptr_t", "uintptr_t", "intmax_t", "uintmax_t", "byte"}
+
+
+def _param_adjust_unsure(doc, a, depth=0):
+    """(0.16.19) 형식 글 a 를 함수 매개변수로 쓸 때 조정(맨 바깥 const·volatile 제거, 배열·함수 -> 포인터)이 일어나지 않음을 증명하지 못한 사유('' 면 증명).
+    증명하는 꼴: 참조(…&, …&&: 조정 없음), 맨 바깥 cv 없는 포인터(…*), 기본 형식(int, unsigned long 등), 패키지의 클래스·구조체·열거형,
+    std:: 의 클래스 템플릿(_t 별칭 제외). typedef·using 별칭은 패키지에서 끝까지 따라가 같은 판정을 한다(8 단계). 그 밖(템플릿 매개변수, 모르는 이름)은 증명 못 함"""
+    t = " ".join(str(a).split())
+    if not t:
+        return "빈 인자"
+    if t.endswith("&"):
+        return ""                                              # 참조는 조정되지 않는다
+    if re.search(r"\b(?:const|volatile)\s*$", t):
+        return "맨 바깥 const·volatile"
+    if "[" in t or "(" in t:
+        return "배열·함수 꼴"
+    if t.endswith("*"):
+        return ""                                              # 맨 바깥이 포인터(조정 없음)
+    if re.match(r"(?:const|volatile)\b", t):
+        return "맨 바깥 const·volatile"
+    core = re.sub(r"^(?:typename\s+|struct\s+|class\s+|enum\s+)", "", t)
+    words = core.split()
+    if words and all(w in _FUND_TYPES for w in words):
+        return ""
+    q = re.sub(r"\s+", "", core)
+    base = _strip_targs(q) if "<" in q else q
+    last = base.split("::")[-1]
+    if base.startswith(("std::", "::std::")):
+        if last.endswith("_t") and last not in _STD_NONALIAS_T:
+            return "std::%s 는 별칭일 수 있음" % last
+        return ""
+    if "<" in q:
+        return "템플릿 %s 가 별칭인지 확인하지 못함" % base
+    defs = {b for _r, b in _pkg_typedefs(doc).get(last, ())}
+    if defs:
+        if depth >= 8 or len(defs) > 1:
+            return "%s 의 별칭을 따라가지 못함" % last
+        w = _param_adjust_unsure(doc, next(iter(defs)), depth + 1)
+        return ("별칭 %s = %s: %s" % (last, next(iter(defs)), w)) if w else ""
+    if last in _pkg_class_names(doc):
+        return ""
+    return "%s 의 정의를 패키지에서 찾지 못함(템플릿 매개변수·별칭일 수 있음)" % last
+
+
+def _pkg_class_names(doc):
+    """(0.16.19) 패키지에서 정의한 클래스·구조체·공용체·열거형 이름(본문 { 가 있는 것)"""
+    def collect(docs):
+        out = set()
+        for d in docs:
+            out.update(re.findall(r"\b(?:class|struct|union|enum(?:\s+class|\s+struct)?)\s+(?:__declspec\([^()]*\)\s*)?([A-Za-z_]\w*)\s*(?:final\s*)?(?::[^;{()]*)?\{", d.struct))
+        return out
+    return _pkg_cached(doc, "class_names", collect)
+
+
 def _det_result_of(rule, doc, env=None):
     """(0.16.2) C++17 사용 중단, C++20 제거: std::result_of<F(A, B)> -> std::invoke_result<F, A, B> (result_of_t 도).
     F 에 괄호가 없는 단순한 꼴만 바꾼다(함수 포인터 형식 등은 사용 중단 목록에 남는다)"""
@@ -5788,12 +5951,14 @@ def _det_result_of(rule, doc, env=None):
         det = " ".join(doc.text[m.start():i + 1].split())[:100]
         # (0.16.16) result_of<F(A)> 는 함수 형식이라 인자의 맨 바깥 const·volatile 이 빠지고 배열·함수는 포인터가 된다. invoke_result<F, A> 는 그대로 넘긴다.
         # 그런 인자(const A, A* const, A[3], A(int))가 있으면 고르는 오버로드가 달라질 수 있어 보류
-        bad = [a for a in args if "[" in a or "(" in a
-               or (re.match(r"(?:const|volatile)\b", a) and not re.search(r"[*&]\s*$", a))
-               or re.search(r"\b(?:const|volatile)\s*$", a)]
+        bad = []
+        for a in args:                                         # (0.16.19) 함수 형식의 매개변수 조정(맨 바깥 cv 제거, 배열·함수 -> 포인터)이 일어나지 않음을 증명한 인자만
+            why = _param_adjust_unsure(doc, a)
+            if why:
+                bad.append("%s(%s)" % (a, why))
         if bad:
-            hits.append({"start": m.start(), "end": i + 1, "hold": "인자 %s 는 함수 형식에서 바뀌는 꼴(맨 바깥 const·volatile, 배열, 함수)이라 invoke_result 와 결과가 다를 수 있음"
-                         % ", ".join(bad), "detail": det})
+            hits.append({"start": m.start(), "end": i + 1, "hold": "인자 %s: 함수 형식에서 바뀔 수 있는 꼴이라 invoke_result 와 결과가 다를 수 있음"
+                         % "; ".join(bad), "detail": det})
             continue
         new = "std::invoke_result%s<%s>" % (m.group(1) or "", ", ".join([mm.group(1).strip()] + args))
         hits.append({"start": m.start(), "end": i + 1, "after": new, "detail": det})
@@ -6682,7 +6847,7 @@ _DETECTORS = {"mfc_sig": _det_mfc_sig, "pow_int": _det_pow_int, "abs_double": _d
               "msc_ver_branch": _det_msc_ver_branch, "std_header_need": _det_std_header_need, "trigraph": _det_trigraph,
               "keyword_name": _det_keyword_name, "u8_literal": _det_u8_literal, "throw_in_nothrow": _det_throw_in_nothrow,
               "posix_rename": _det_posix_rename, "old_call": _det_old_call,   # (0.16.1)
-              "not_fn": _det_not_fn, "uncaught_exc": _det_uncaught_exc, "make_pair_targs": _det_make_pair_targs, "make_pair_null": _det_make_pair_null}   # (0.16.15)
+              "not_fn": _det_not_fn, "uncaught_exc": _det_uncaught_exc, "auto_storage": _det_auto_storage, "make_pair_targs": _det_make_pair_targs, "make_pair_null": _det_make_pair_null}   # (0.16.15)
 
 
 def rule_hits(rule, doc, env=None):
@@ -19862,7 +20027,8 @@ def _precheck_compile(ctx, rels):
         p["after"] = ("work", "precheck")
         p["before_cache"] = ctx._cl_before
         plans.append(p)
-    get_vs_env(ctx.tools, plans[0]["arch"])
+    for a_ in sorted({p_["arch"] for p_ in plans} | {a.get("arch") or p_["arch"] for p_ in plans for a in p_.get("alts") or []}):
+        get_vs_env(ctx.tools, a_)                              # (0.16.19) 아키텍처마다(보조 프로젝트 포함)
     with ThreadPoolExecutor(max_workers=min(compile_workers(ctx), len(plans))) as ex:
         res = list(ex.map(lambda p: _compile_run(ctx, p), plans))
     lower = {r["path"].lower(): r["path"] for r in ctx.store.q("SELECT path FROM files")}
@@ -22557,7 +22723,9 @@ def _compile_plan(ctx, rel):
     if not rel.lower().endswith(_HEADER_EXT):
         for pf in (_projects_all(ctx).get(norm_rel(rel).lower()) or [])[1:]:
             if pf in projects:
-                alts.append({"cfg": pick_config(projects[pf], ctx.env.get("platform")), "pdir": os.path.dirname(pf), "proj": pf})
+                acfg = pick_config(projects[pf], ctx.env.get("platform"))
+                alts.append({"cfg": acfg, "pdir": os.path.dirname(pf), "proj": pf,
+                             "arch": config_arch(acfg, ctx.env.get("platform"))})   # (0.16.19) 보조 프로젝트마다 그 구성의 아키텍처(keep 이면 Win32/x64 가 섞일 수 있다)
     plat = ctx.env.get("platform")
     notes = [x for x in [config_guess_note(cfg, plat)] + ["%s: %s" % (a["proj"], config_guess_note(a["cfg"], plat)) for a in alts
                                                           if config_guess_note(a["cfg"], plat)] if x]
@@ -22588,7 +22756,8 @@ def _compile_run(ctx, plan):
         if ok is not True:
             break
         name = posixpath.splitext(posixpath.basename(norm_rel(alt["proj"])))[0]
-        ok2, note2 = _compile_run1(ctx, plan, alt["cfg"], alt["pdir"], (plan["rel"], alt["pdir"]), "@" + name, pf=alt["proj"])
+        a_arch = alt.get("arch") or plan["arch"]
+        ok2, note2 = _compile_run1(ctx, plan, alt["cfg"], alt["pdir"], (plan["rel"], alt["pdir"], a_arch), "@" + name, pf=alt["proj"], arch=a_arch)
         if ok2 is not True:
             return ok2, "%s(프로젝트 %s 의 설정으로 검사)" % (note2, alt["proj"])
         note += "; 프로젝트 %s: %s" % (alt["proj"], note2)
@@ -22773,9 +22942,11 @@ def _inc_seen_note(ctx, raw, key):
                 seen[k] = {"path": p, "via": [os.path.basename(x.replace("\\", "/")) for x in stack[:-1]]}
 
 
-def _compile_run1(ctx, plan, cfg, pdir, cache_key, tag, pf=None):
-    """(0.13.1) 프로젝트 하나의 설정(cfg, pdir)으로 원본과 수정본을 컴파일해 새 오류를 본다. 돌려주는 값은 _compile_run 과 같다."""
+def _compile_run1(ctx, plan, cfg, pdir, cache_key, tag, pf=None, arch=None):
+    """(0.13.1) 프로젝트 하나의 설정(cfg, pdir)으로 원본과 수정본을 컴파일해 새 오류를 본다. 돌려주는 값은 _compile_run 과 같다.
+    (0.16.19) arch: 그 프로젝트 구성의 아키텍처(보조 프로젝트). 컴파일과 결과 기록의 키에 같이 쓴다"""
     rel = plan["rel"]
+    arch = arch or plan["arch"]
     tmo = ctx.cfg["limits"]["compile_timeout_sec"]
 
     def run(base):
@@ -22786,13 +22957,13 @@ def _compile_run1(ctx, plan, cfg, pdir, cache_key, tag, pf=None):
         flags = cl_flags_for(ctx.env, cfg, os.path.join(root, *pdir.split("/")) if pdir else root, orig_proj, (orig_src,),
                              roots=(root, ctx.package), tu=tu)
         src = os.path.join(root, *rel.split("/"))
-        key = _cc_key(ctx, root, rel, flags, plan["arch"])     # (0.14.0) 같은 입력(도구, 옵션, 소스와 닿는 헤더의 내용)이면 같은 결과
+        key = _cc_key(ctx, root, rel, flags, arch)     # (0.14.0) 같은 입력(도구, 옵션, 소스와 닿는 헤더의 내용)이면 같은 결과
         hit = _cc_get(ctx, key)
         t0 = time.time()
         if hit is not None:
             ran, diags, raw = hit["ran"], _cc_abs_diags(hit["diags"], root), "(같은 입력의 컴파일 결과를 다시 씀)\n" + hit["raw"]
         else:
-            ran, diags, raw = run_cl_syntax(ctx.tools, src, os.path.dirname(src), flags, tmo, plan["arch"])
+            ran, diags, raw = run_cl_syntax(ctx.tools, src, os.path.dirname(src), flags, tmo, arch)
             if ran:
                 _cc_put(ctx, key, ran, _cc_rel_diags(diags, root, src), raw)
         _trace_cl(ctx, "검사", rel, base[-1], pdir, tag, hit is not None, key, ran, diags, time.time() - t0, flags)
@@ -22922,7 +23093,8 @@ def _precompile(ctx, paths):
     if not paths:
         return {}
     plans = [_compile_plan(ctx, rel) for rel in paths]
-    get_vs_env(ctx.tools, plans[0]["arch"])        # 개발자 환경은 스레드를 띄우기 전에 한 번만 만든다
+    for a_ in sorted({p_["arch"] for p_ in plans} | {a.get("arch") or p_["arch"] for p_ in plans for a in p_.get("alts") or []}):
+        get_vs_env(ctx.tools, a_)                              # 개발자 환경은 스레드를 띄우기 전에 아키텍처마다 한 번 만든다(0.16.19 보조 프로젝트의 아키텍처도)
     n_par = min(compile_workers(ctx), len(plans))
     LOG8.info("컴파일 검사: 변경 파일 %d개, 동시 %d" % (len(plans), n_par))
     t0 = time.time()
@@ -25894,7 +26066,9 @@ def cmd_selftest(args):
         check("strdup -> _strdup (코드만)", "char* p = _strdup(name);" in txt)
         check("주석과 문자열 안의 strdup 은 그대로", "// strdup( 는 주석" in txt and '"strdup( in string"' in txt)
         check('리터럴 뒤 매크로에 공백 삽입', '"%" FMT' in txt)
-        check("snprintf 매크로를 구 컴파일러 전용으로 제한", "#if defined(_MSC_VER) && _MSC_VER < 1900\r\n#define snprintf _snprintf\r\n#endif" in txt)
+        check("snprintf 매크로는 (0.16.19) 잘림 동작이 달라 바꾸지 않고 수동 검토", "_MSC_VER < 1900" not in txt and "#define snprintf _snprintf" in txt
+              and "R-T1-SNPRINTF-MACRO" in (read_bytes(os.path.join(out, "manual_review.md")).decode("utf-8", "replace")
+                                             if os.path.isfile(os.path.join(out, "manual_review.md")) else ""))
         check("make_pair 명시 인자: std::pair<A, B>(…) 로(형식 변환·결과 형식 유지, 0.16.15)", "std::pair<int, int>(1, 2)" in txt)
         check("요청사항: 상수 인덱스를 필드로 치환", "g_data.temp = 1;" in txt and "g_data.count = g_data.temp + 2;" in txt)
         hdr_txt = read_bytes(hp).decode("utf-8", "replace") if os.path.isfile(hp) else ""

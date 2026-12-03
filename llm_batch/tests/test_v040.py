@@ -89,7 +89,7 @@ h = hits("R-T2-C99-MATH-MACRO", "#define round(x) \\\n    floor((x) + 0.5)\nint 
 check("C99 매크로: 이어지는 줄까지 찾되(0.16.16) 동작이 다를 수 있어 감싸지 않고 보류(가둘 꼴은 사유에)",
       "after" not in h and "_MSC_VER < 1800" in h["hold"] and h["detail"].startswith("#define round(x)"))
 h = hits("R-T1-SNPRINTF-MACRO", "#define vsnprintf _vsnprintf\n")
-check("vsnprintf 매크로도 구 컴파일러 전용으로 감쌈", len(h) == 1 and "_MSC_VER < 1900" in h[0]["after"])
+check("vsnprintf 매크로도 찾되 (0.16.19) 잘림 동작이 달라 감싸지 않고 보류(가둘 꼴은 사유에)", len(h) == 1 and "after" not in h[0] and "_MSC_VER < 1900" in h[0]["hold"])
 check(".c 파일에는 C++ 전용 규칙을 적용하지 않음", not hits("R-T0-REGISTER", "register int i;", name="a.c")
       and hits("R-T0-REGISTER", "register int i;", name="a.cpp"))
 check("WINVER: (0.16.16) 대상 OS 를 모르면 보류하고 후보 값(Windows 7, 0x0601)은 사유에", "after" not in hits("R-T2-WINVER-OLD", "#define WINVER 0x0400\n")[0] and "0x0601" in hits("R-T2-WINVER-OLD", "#define WINVER 0x0400\n")[0]["hold"])
