@@ -8,6 +8,10 @@ _CMDS = ("run", "preflight", "llmcheck")
 
 
 def _run(cmd, *a, **k):
+    # (0.16.2) --compat-llm 의 기본이 1 에서 3 으로 바뀌었다. 그 앞에 만든 시험은 옛 기본(1)으로 돌린다(run, rules 에 값을 주지 않았을 때)
+    if isinstance(cmd, (list, tuple)) and any(str(x).endswith("vupdate.py") for x in cmd) and any(c in cmd for c in ("run", "rules")) \
+            and not any(str(x).startswith("--compat-llm") for x in cmd) and "--retry" not in cmd and "--help" not in cmd:
+        cmd = list(cmd) + ["--compat-llm", "1"]
     if isinstance(cmd, (list, tuple)) and any(str(x).endswith("vupdate.py") for x in cmd) and "--out" in cmd \
             and any(c in cmd for c in _CMDS) and "options-example" not in cmd:
         cmd = list(cmd)
@@ -34,6 +38,10 @@ except ImportError:
 
 
 def _legacy(ctx, args):
+    ctx.cfg["limits"]["build_error_files"] = 0                  # (0.16.4) 옛 시험은 원본 컴파일 오류의 sLLM 처리(B안) 없이 돈다(test_v164 가 본다)
+    if getattr(args, "compat_llm", None) is None and not getattr(args, "retry", None):   # (0.16.2) 옛 시험은 옛 기본(--compat-llm 1)으로
+        ctx.opts["compat_llm"] = 1
+        ctx.env["compat"] = 1
     if getattr(args, "fix_level", None) is not None:
         return
     retry = getattr(args, "retry", None)

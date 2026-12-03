@@ -80,7 +80,7 @@ for rid, pos, neg in CASES:
         bad.append("%s(잡음 %d, 잘못 잡음 %d)" % (rid, n_pos, n_neg))
 print("새 규칙 %d개 시험. 어긋난 것: %s" % (len(CASES), ", ".join(bad) or "없음"))
 check("새 규칙 %d개: 잡아야 할 코드를 잡고 비슷한 다른 코드는 잡지 않음" % len(CASES), not bad and len(CASES) == 21)
-check("내장 규칙이 135개(0.4.0 의 38개 + 0.6.0 의 DB·HMI 27개 + 0.9.3 의 보안 CRT 기계적 변환 1개 + 0.10.3 의 3단계 sLLM 규칙 2개 + 0.14.6 의 SQL Server 판 규칙 19개 + 0.16.0 의 VS 연도·언어 표준 규칙 18개 + 0.16.1 의 사용 중단 규칙 17개와 코드 처리 짝 13개)", len(V.RULES) == 135 and len({r["id"] for r in V.RULES}) == 135)
+check("내장 규칙이 159개(0.16.1 의 135개 + 0.16.2 의 검토 반영 25개 - 설정 짝 2개 + 0.16.4 의 원본 컴파일 오류 1개)", len(V.RULES) == 159 and len({r["id"] for r in V.RULES}) == 159)
 
 # 자동 수정 결과
 h = hits("R-T2-AUTO-STORAGE", "auto int i;")[0]

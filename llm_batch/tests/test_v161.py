@@ -106,8 +106,8 @@ check("compat_max: 남은 보안 CRT 호출 목록(R-T3-CRT-SECURE-W)은 --compa
       on("R-T3-CRT-SECURE-W", compat=2, scope="warn")[0] and not on("R-T3-CRT-SECURE-W", compat=3, scope="warn")[0]
       and on("R-T3-CRT-SECURE-REST", compat=3, scope="warn")[0] and not on("R-T3-CRT-SECURE-REST", compat=3, scope="build")[0])
 twins = [r for r in V.RULES if r.get("twin_of")]
-check("설정 항목의 코드 처리 짝 13개: 이름은 R-T3-…-FIX, 단계는 원래 설정 규칙과 같고, 켜지는 범위는 그 단계를 따른다",
-      len(twins) == 13 and all(r["id"].endswith("-FIX") and r["tier"] == "T3" and V.rule_level(r) == V.rule_level(rule(r["twin_of"]))
+check("설정 항목의 코드 처리 짝 11개(0.16.2: register, 동적 예외 지정은 규칙이 지워 짝이 없다): 이름은 R-T3-…-FIX, 단계는 원래 설정 규칙과 같고, 켜지는 범위는 그 단계를 따른다",
+      len(twins) == 11 and all(r["id"].endswith("-FIX") and r["tier"] == "T3" and V.rule_level(r) == V.rule_level(rule(r["twin_of"]))
                                 for r in twins)
       and all(not V.rule_state(r, dict(env(scope="build", to_vs="2026", to_cpp="c++latest"), compat=2))[0] for r in twins))
 uf = os.path.join(work, "rules_bad.json")
