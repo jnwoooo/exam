@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.16.13"
+VERSION = "0.16.14"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -2006,7 +2006,7 @@ def word_parts(name):
 LOGRU = Log("M05.규칙")   # (0.16.10) 재처리의 LOGR 이 이 이름을 덮어 규칙 로그가 재처리(M10b)로 찍혔다
 
 # (0.16.12) 클래스 이름 뒤의 템플릿 인자(W<TAG>, W<TAG, X<Y>>. 세 겹까지, 괄호·중괄호·; 는 받지 않는다). 한정자(W<T>::)를 읽을 때 쓴다
-_TA_ATOM = r"(?:[^<>;{}()]|\((?:[^();{}]|\([^();{}]*\))*\))"   # (0.16.13) 괄호가 든 인자(sizeof(int), (3>1))도 한 덩이로
+_TA_ATOM = r"(?:[^<>;{}()]|\((?:[^();]|\([^();]*\))*\))"   # (0.16.13) 괄호가 든 인자(sizeof(int), (3>1))도 한 덩이로. (0.16.14) 괄호 안의 중괄호(sizeof(int{}))도
 _TA = r"(?:\s*<(?:%s|<(?:%s|<%s*>)*>)*>)?" % (_TA_ATOM, _TA_ATOM, _TA_ATOM)
 _QUAL = r"(?:::\s*)?(?:[A-Za-z_]\w*" + _TA + r"\s*::\s*)*[A-Za-z_]\w*" + _TA   # (0.16.12) 한정자(마지막 '::' 앞까지)
 
@@ -2023,8 +2023,9 @@ def _strip_targs(written):
 
 
 def _skip_targs(code, i, limit=400):
-    """(0.16.13) code[i] 가 '<' 일 때 짝 '>' 다음 자리(괄호·꺾쇠가 겹쳐도). ';', '{', '}' 를 만나거나 짝이 없으면 -1"""
-    da, dp, j, n = 0, 0, i, min(len(code), i + limit)
+    """(0.16.13) code[i] 가 '<' 일 때 짝 '>' 다음 자리(괄호·꺾쇠가 겹쳐도). ';' 를 만나거나 짝이 없으면 -1.
+    (0.16.14) 괄호·꺾쇠 안의 중괄호 식(sizeof(int{}), X<T{}>)은 짝으로 건너뛴다. 꺾쇠 밖의 '{' '}' 는 실패"""
+    da, dp, db, j, n = 0, 0, 0, i, min(len(code), i + limit)
     while j < n:
         c = code[j]
         if c == "(":
@@ -2033,13 +2034,21 @@ def _skip_targs(code, i, limit=400):
             dp -= 1
             if dp < 0:
                 return -1
-        elif dp == 0 and c == "<":
+        elif c == "{":
+            if da <= 0:
+                return -1
+            db += 1
+        elif c == "}":
+            db -= 1
+            if db < 0:
+                return -1
+        elif dp == 0 and db == 0 and c == "<":
             da += 1
-        elif dp == 0 and c == ">":
+        elif dp == 0 and db == 0 and c == ">":
             da -= 1
             if da == 0:
                 return j + 1
-        elif c in ";{}":
+        elif c == ";":
             return -1
         j += 1
     return -1
@@ -5273,7 +5282,8 @@ def _iter_index(doc):
             return uses, std_rels, unsure
         alt = "|".join(sorted(re.escape(n) for n in names))
         rx_name = re.compile(r"\b(%s)\b" % alt)
-        rx_mem = re.compile(r"\s*::\s*(?:(iterator)\b(?!\s*\()|(operator\s*[^\s(]+|~?[A-Za-z_]\w*)\s*\()")
+        # (0.16.14) 멤버 이름: operator()(…), operator const char*(…), operator new[](…), f<int>(…) 도. 이름 뒤 '(' 나 '<' 는 아래에서 본다
+        rx_mem = re.compile(r"\s*::\s*(?:(iterator)\b(?!\s*[(<])|(operator\s*(?:\(\s*\)|\[\s*\]|[^(;{}]*?)(?=\s*\()|~?[A-Za-z_]\w*))")
         ctx = _DET.get("ctx")
         for rel in rels:                                       # 둘째 훑기: 그 클래스 이름이 든 파일만(멤버 정의가 iterator 글 없이 있을 수 있다)
             try:
@@ -5290,7 +5300,7 @@ def _iter_index(doc):
                 if j < len(code) and code[j] == "<":           # (0.16.13) 템플릿 인자(I<sizeof(int)>, I<(3>1), X<Y>>)는 짝을 따라 건너뛴다
                     e = _skip_targs(code, j)
                     if e < 0:
-                        if re.match(r"[^;{}]{0,200}::", code[j:j + 220]):
+                        if re.match(r"[^;]{0,300}?::", code[j:j + 320]):   # (0.16.14) 중괄호가 있어도 '::' 가 이어지면 보류
                             unsure.setdefault(cls, "%s:%d 의 한정자 %s<…>:: 를 풀지 못함" % (d.rel, d.line_of(x.start()), cls))
                         continue
                     j = e
@@ -5300,9 +5310,23 @@ def _iter_index(doc):
                 if mm.group(1):
                     uses.add(cls)                              # cls::iterator(물려받은 이름)
                     continue
-                k = _param_close(code, mm.end() - 1)           # (0.16.13) {} 기본 인자도
+                mname = " ".join(mm.group(2).split())
+                p_ = mm.end()
+                while p_ < len(code) and code[p_] in " \t\r\n":
+                    p_ += 1
+                if p_ < len(code) and code[p_] == "<" and not mname.startswith("operator"):   # (0.16.14) 멤버 템플릿 f<int>(…)
+                    e = _skip_targs(code, p_)
+                    if e < 0:
+                        unsure.setdefault(cls, "%s:%d 의 클래스 밖 멤버 정의 %s::%s<…> 를 풀지 못함" % (d.rel, d.line_of(x.start()), cls, mname))
+                        continue
+                    p_ = e
+                    while p_ < len(code) and code[p_] in " \t\r\n":
+                        p_ += 1
+                if p_ >= len(code) or code[p_] != "(":
+                    continue
+                k = _param_close(code, p_)                     # (0.16.13) {} 기본 인자도
                 if k < 0:
-                    unsure.setdefault(cls, "%s:%d 의 클래스 밖 멤버 정의 %s::%s 의 인자 목록을 풀지 못함" % (d.rel, d.line_of(x.start()), cls, mm.group(2)))
+                    unsure.setdefault(cls, "%s:%d 의 클래스 밖 멤버 정의 %s::%s 의 인자 목록을 풀지 못함" % (d.rel, d.line_of(x.start()), cls, mname))
                     continue
                 st_, spans = _def_scan(code, k)
                 if st_ == "none":
@@ -5550,16 +5574,27 @@ def _def_scan(code, k, limit=800):
     i, unsure, had_try, init = k + 1, False, False, None
 
     def skip_group(j):
-        """code[j] 가 '(' 일 때 짝 ')' 다음 자리와 안에 괄호가 또 있는지. 짝이 없으면 (-1, False)"""
-        d, q = 0, j
+        """code[j] 가 '(' 일 때 짝 ')' 다음 자리와 안에 괄호·중괄호가 또 있는지. 짝이 없으면 (-1, False).
+        (0.16.14) 안의 중괄호 초기화(noexcept(noexcept(int{})))는 짝으로 건너뛴다"""
+        d, db, q = 0, 0, j
         while q < n:
-            if code[q] == "(":
+            c_ = code[q]
+            if c_ == "(":
                 d += 1
-            elif code[q] == ")":
+            elif c_ == ")":
                 d -= 1
-                if d == 0:
-                    return q + 1, "(" in code[j + 1:q]
-            elif code[q] in "{};":
+                if d == 0 and db == 0:
+                    inner = code[j + 1:q]
+                    return q + 1, ("(" in inner or "{" in inner)
+                if d < 0:
+                    return -1, False
+            elif c_ == "{":
+                db += 1
+            elif c_ == "}":
+                db -= 1
+                if db < 0:
+                    return -1, False
+            elif c_ == ";" and db == 0:
                 return -1, False
             q += 1
         return -1, False
@@ -5601,7 +5636,7 @@ def _def_scan(code, k, limit=800):
                     if prev and (prev.isalnum() or prev in "_>"):
                         cl = _brace_close(code, j)
                         if cl < 0:
-                            return "none", []
+                            return "unsure", []                # (0.16.14) 해석 실패는 정의 아님이 아니라 보류
                         j = cl + 1
                         continue
                     break
@@ -5626,7 +5661,7 @@ def _def_scan(code, k, limit=800):
             if j < n and code[j] == "(":
                 e, nested = skip_group(j)
                 if e < 0:
-                    return "none", []
+                    return "unsure", []                        # (0.16.14) 예외 명세·매크로 인자를 풀지 못함: 정의일 수 있으니 보류
                 if w in ("noexcept", "throw"):
                     unsure = unsure or nested                  # noexcept(noexcept(…)), throw(f(…)): 겹친 괄호
                 else:
@@ -5640,11 +5675,11 @@ def _def_scan(code, k, limit=800):
         unsure = True                                          # 모르는 글자([[…]] 등)
         i += 1
     else:
-        return "none", []
+        return ("unsure" if n < len(code) and unsure else "none"), []   # (0.16.14) 읽을 길이를 넘음: 모르는 것을 읽던 중이면 보류
     o = i
     c = _brace_close(code, o)
     if c <= o:
-        return "none", []
+        return "unsure", []                                    # (0.16.14) 본문의 짝을 못 찾음: 보류
     spans = [(o, c)]
     if init is not None:
         spans.append(init)
@@ -5670,7 +5705,7 @@ def _def_scan(code, k, limit=800):
 def _def_body_open(code, k):
     """(0.16.9) code[k] 가 인자 목록의 닫는 ')' 일 때, 함수 정의면 본문의 '{' 자리, 아니면 -1. (0.16.12) _def_scan 으로(정의로 보이면 unsure 도)"""
     st, spans = _def_scan(code, k)
-    return spans[0][0] if st != "none" else -1
+    return spans[0][0] if st != "none" and spans else -1
 
 
 def _def_body_spans(code, k):
