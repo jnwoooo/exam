@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.16.19"
+VERSION = "0.16.20"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -4042,7 +4042,13 @@ def _pp_tokens(expr):
     return toks
 
 
-def _pp_eval(toks, msc):
+_NON_MSVC_MACROS = {"__GNUC__", "__GNUG__", "__unix", "__unix__", "unix", "__linux", "__linux__", "linux", "__APPLE__", "__MACH__",
+                    "__MINGW32__", "__MINGW64__", "__CYGWIN__", "__sun", "__sun__", "__SVR4", "__FreeBSD__", "__NetBSD__", "__OpenBSD__",
+                    "__DragonFly__", "__hpux", "_AIX", "__HAIKU__", "__ANDROID__", "__EMSCRIPTEN__", "__BORLANDC__", "__CODEGEARC__",
+                    "__MWERKS__", "__WATCOMC__", "__DMC__", "__SUNPRO_CC", "__SUNPRO_C", "__IBMCPP__", "__xlC__", "__HP_aCC", "__PGI"}   # (0.16.20) MSVC(cl) 에서 정의되지 않는 컴파일러·플랫폼 매크로
+
+
+def _pp_eval(toks, msc, nonmsvc=False):
     """(0.16.0) #if 식을 _MSC_VER = msc 로 계산한다(세 값 논리). 돌려주는 값: 정수, 또는 None(다른 매크로에 달림). 읽지 못하면 ValueError.
     _MSC_VER 말고 모르는 이름은 None 이다. 0 이 확정이면 && 는 0, 0 이 아닌 값이 확정이면 || 는 1 이다."""
     pos = [0]
@@ -4093,6 +4099,8 @@ def _pp_eval(toks, msc):
                 nm = take("id")[1]
                 if par:
                     take("op", ")")
+                if nonmsvc and nm in _NON_MSVC_MACROS:
+                    return 0                                   # (0.16.20) MSVC 에서 정의되지 않는다
                 return 1 if nm in ("_MSC_VER", "_WIN32") else None    # _WIN32 는 MSVC 에서 늘 정의돼 있다(x86, x64 모두)
             if peek() == ("op", "("):                     # 함수꼴 매크로(FOO(1), __has_include(<x>)): 괄호를 건너뛰고 모르는 값
                 depth = 0
@@ -4110,6 +4118,8 @@ def _pp_eval(toks, msc):
                 return msc
             if name == "_WIN32":
                 return 1
+            if nonmsvc and name in _NON_MSVC_MACROS:
+                return 0                                       # (0.16.20) 정의되지 않은 이름은 #if 에서 0
             if name in ("true", "false"):
                 return 1 if name == "true" else 0
             return None
@@ -6850,9 +6860,167 @@ _DETECTORS = {"mfc_sig": _det_mfc_sig, "pow_int": _det_pow_int, "abs_double": _d
               "not_fn": _det_not_fn, "uncaught_exc": _det_uncaught_exc, "auto_storage": _det_auto_storage, "make_pair_targs": _det_make_pair_targs, "make_pair_null": _det_make_pair_null}   # (0.16.15)
 
 
+_PP_DIR_RE = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b((?:[^\n]*\\\r?\n)*[^\n]*)", re.M)
+
+
+def _msvc_dead_spans(doc):
+    """(0.16.20) MSVC(cl)로 컴파일하면 확실히 빠지는 전처리 분기의 글 범위 [(시작, 끝)]. #ifdef __unix, #if defined(__GNUC__), #ifndef _WIN32,
+    #ifndef _MSC_VER 처럼 MSVC 에서 정의되지 않는(또는 늘 정의된) 이름만으로 정해지는 분기. _MSC_VER 의 판 비교, 다른 매크로에 달린 분기는 모른다(빼지 않는다)"""
+    key = hash(doc.code)
+    c = getattr(doc, "_dead_cache", None)
+    if c and c[0] == key:
+        return c[1]
+    spans, stack = [], []                                      # 틀: [바깥이 죽었나, 앞 분기가 확실히 참이었나, 지금 분기가 죽었나, 지금 분기 시작]
+
+    def cond(kind, expr):
+        if kind == "ifdef":
+            nm = expr.split()[0] if expr.split() else ""
+            return 0 if nm in _NON_MSVC_MACROS else (1 if nm in ("_MSC_VER", "_WIN32") else None)
+        if kind == "ifndef":
+            nm = expr.split()[0] if expr.split() else ""
+            return 1 if nm in _NON_MSVC_MACROS else (0 if nm in ("_MSC_VER", "_WIN32") else None)
+        try:
+            v = _pp_eval(_pp_tokens(" ".join(re.sub(r"\\\r?\n", " ", expr).split())), None, nonmsvc=True)
+        except (ValueError, IndexError, KeyError):
+            return None
+        return None if v is None else (1 if v else 0)
+    for m in _PP_DIR_RE.finditer(doc.code):
+        kind, expr = m.group(1), m.group(2)
+        if kind in ("if", "ifdef", "ifndef"):
+            outer = bool(stack and (stack[-1][0] or stack[-1][2]))
+            v = cond(kind, expr)
+            stack.append([outer, v == 1, outer or v == 0, m.end()])
+        elif not stack:
+            continue
+        elif kind in ("elif", "else"):
+            fr = stack[-1]
+            if fr[2] and not fr[0]:
+                spans.append((fr[3], m.start()))
+            v = 1 if kind == "else" else cond(kind, expr)
+            dead = fr[0] or fr[1] or v == 0
+            fr[1] = fr[1] or v == 1
+            fr[2], fr[3] = dead, m.end()
+        else:                                                  # endif
+            fr = stack.pop()
+            if fr[2] and not fr[0]:
+                spans.append((fr[3], m.start()))
+    out = sorted(spans)
+    try:
+        doc._dead_cache = (key, out)
+    except AttributeError:
+        pass
+    return out
+
+
+_WINPLAT_RE = re.compile(r"^(?:_?_?WIN(?:32|64|DOWS|NT)?_*|_MSC_VER|__NT__|\w+_WIN(?:32|64|DOWS)?|\w*_USE_WIN\w*|\w*_WINDOWS\w*|\w*_WINAPI\w*)$")
+_WINVER_NAMES = {"WINVER", "_WIN32_WINNT", "_WIN32_IE", "_WIN32_WINDOWS", "WINAPI_FAMILY", "_WINDOWS_"}
+
+
+def _win_test(kind, expr):
+    """(0.16.20) 조건이 Windows 플랫폼을 시험하는가: 'pos'(Windows 일 때 참), 'neg'(Windows 가 아닐 때 참), ''(시험하지 않음).
+    defined(_WIN32), #ifdef LUA_WIN, defined(_MSC_VER) 같은 '정의되어 있나' 만 본다(WINVER·_MSC_VER 판 비교는 둘 다 Windows 라 아님)"""
+    if kind in ("ifdef", "ifndef"):
+        nm = expr.split()[0] if expr.split() else ""
+        if nm in _WINVER_NAMES or not _WINPLAT_RE.match(nm):
+            return ""
+        return "pos" if kind == "ifdef" else "neg"
+    e = " ".join(expr.split())
+    found = ""
+    for m in re.finditer(r"(!\s*)?defined\s*\(?\s*([A-Za-z_]\w*)", e):
+        if m.group(2) in _WINVER_NAMES or not _WINPLAT_RE.match(m.group(2)):
+            continue
+        k = "neg" if m.group(1) else "pos"
+        if found and found != k:
+            return "mixed"
+        found = k
+    return found
+
+
+_POSIX_ONLY_INC_RE = re.compile(r"^[ \t]*#[ \t]*include[ \t]*<(unistd\.h|pthread\.h|dlfcn\.h|termios\.h|strings\.h|libgen\.h|glob\.h|fnmatch\.h|"
+                                r"poll\.h|syslog\.h|pwd\.h|grp\.h|sys/(?:time|socket|wait|mman|ioctl|select|un|utsname|resource|times|uio)\.h|"
+                                r"netinet/[\w.]+|arpa/[\w.]+|netdb\.h)>", re.M)   # (0.16.20) MSVC(Windows SDK·UCRT)에 없는 POSIX 헤더
+
+
+def _platform_branch_spans(doc):
+    """(0.16.20) Windows 가 아닌 플랫폼을 위한 분기로 보이는 범위 [(시작, 끝, 사유)]. #if/#elif/#else 사슬에서
+    ① 그 분기의 조건이 Windows 가 아님을 시험하거나(#ifndef LUA_WIN, !defined(_WIN32)), ② 그 분기는 Windows 를 시험하지 않는데
+    같은 사슬의 다른 분기가 Windows 를 시험하면(#if defined(LUA_USE_ISATTY) … #elif defined(LUA_WIN)) 다른 플랫폼 분기로 본다"""
+    key = hash(doc.code)
+    c = getattr(doc, "_plat_cache", None)
+    if c and c[0] == key:
+        return c[1]
+    chains, stack = [], []
+    for m in _PP_DIR_RE.finditer(doc.code):
+        kind, expr = m.group(1), m.group(2)
+        if kind in ("if", "ifdef", "ifndef"):
+            ch = {"br": [[kind, expr, m.end(), None, m.start()]]}
+            chains.append(ch)
+            stack.append(ch)
+        elif not stack:
+            continue
+        elif kind in ("elif", "else"):
+            br = stack[-1]["br"]
+            br[-1][3] = m.start()
+            br.append([kind, expr, m.end(), None, m.start()])
+        else:
+            stack.pop()["br"][-1][3] = m.start()
+    out = []
+    for ch in chains:
+        br = [b for b in ch["br"] if b[3] is not None]
+        for b in br:                                           # MSVC 에 없는 POSIX 헤더를 include 하는 분기: MSVC 로는 컴파일되지 않는 분기
+            mh = _POSIX_ONLY_INC_RE.search(doc.code, b[2], b[3])
+            if mh:
+                out.append((b[2], b[3], "MSVC 에 없는 헤더 <%s> 를 include 하는 분기(%s)" % (mh.group(1), " ".join(("#%s %s" % (b[0], b[1])).split())[:60])))
+        tests = [_win_test(b[0], b[1]) if b[0] != "else" else "" for b in br]
+        if not any(t in ("pos", "neg") for t in tests):
+            continue
+        for i, b in enumerate(br):
+            t = tests[i]
+            why = ""
+            if t == "neg":
+                why = "조건(%s)이 Windows 가 아닐 때의 분기" % " ".join(("#%s %s" % (b[0], b[1])).split())[:60]
+            elif t == "" and any(x == "pos" for j, x in enumerate(tests) if j != i):
+                w = next(br[j] for j, x in enumerate(tests) if x == "pos" and j != i)
+                why = "같은 #if 사슬의 다른 분기(%s)가 Windows 용이라 이 분기는 다른 플랫폼용으로 보임" % " ".join(("#%s %s" % (w[0], w[1])).split())[:60]
+            if why:
+                out.append((b[2], b[3], why))
+    try:
+        doc._plat_cache = (key, out)
+    except AttributeError:
+        pass
+    return out
+
+
+def _drop_dead_fixes(doc, hits):
+    """(0.16.20) MSVC 로 컴파일하지 않는 분기(#ifdef __unix 등) 안의 자동 수정은 하지 않는다. 그 분기는 다른 컴파일러가 쓰는 코드라
+    MSVC 이름(_close, strcpy_s 등)으로 바꾸면 그쪽 빌드가 깨진다. 탐지·보류는 그대로 둔다"""
+    if not hits or not any("after" in h for h in hits):
+        return hits
+    dead = _msvc_dead_spans(doc)
+    plat = _platform_branch_spans(doc)
+    if not dead and not plat:
+        return hits
+    out = []
+    for h in hits:
+        if "after" in h and any(a <= h["start"] < b for a, b in dead):
+            continue
+        if "after" in h:
+            why = next((w for a, b, w in plat if a <= h["start"] < b), "")
+            if why:                                            # (0.16.20) 다른 플랫폼용으로 보이는 분기: MSVC 이름으로 바꾸면 그쪽 빌드가 깨질 수 있어 보류
+                h = dict(h)
+                h.pop("after")
+                h["hold"] = "%s. MSVC 가 컴파일하는 분기인지 확실하지 않아 바꾸지 않음" % why
+        out.append(h)
+    return out
+
+
 def rule_hits(rule, doc, env=None):
     """규칙 하나를 파일 하나에 적용한 결과. 각 항목: start, end, detail, (자동 치환이면) after
     env 는 환경값(탐지 함수가 대상 OS 같은 값을 쓸 때 필요). 규칙에 "ext": "cpp" 가 있으면 .c 파일에는 적용하지 않는다."""
+    return _drop_dead_fixes(doc, _rule_hits_raw(rule, doc, env))
+
+
+def _rule_hits_raw(rule, doc, env=None):
     if rule.get("ext") == "cpp" and doc.rel.lower().endswith(".c"):
         return []
     det = rule.get("detector")
