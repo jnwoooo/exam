@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.16.21"
+VERSION = "0.16.22"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -492,7 +492,8 @@ DEFAULT_SERVER = {
         "chunk_head_lines": 25,      # 뒤 조각에 참고로 붙이는 함수 앞부분 줄 수
         "compile_timeout_sec": 180,
         "keep_work": False,          # (0.14.2) 끝난 실행의 snapshot, work 를 남긴다. 기본은 지운다(문제를 직접 컴파일해 볼 때만 true)
-        "build_error_files": 300,    # (0.16.4) 원본 컴파일 오류를 모으는 번역 단위 수의 상한(--compat-llm 3 이고 컴파일러가 있을 때). 0 이면 하지 않는다
+        "build_error_files": 3000,   # (0.16.4) 원본 컴파일 오류를 모으는 번역 단위 수의 상한(--compat-llm 3 이고 컴파일러가 있을 때). 0 이면 하지 않는다.
+                                     # (0.16.22) 기본 300 -> 3000. 실행마다 --build-error-files N 으로 바꿀 수 있다(명령줄이 앞선다)
         "lib_check": 60,             # (0.16.4) dumpbin 으로 점검하는 .lib 수의 상한(Windows). 0 이면 하지 않는다
         "deprecation_scan": True,    # (0.16.1) Windows 에서 컴파일러로 CRT·SDK 헤더를 전처리해 사용 중단 목록을 모은다(설정 안내의 탐지에 더함). out/deprecation_scan.md
     },
@@ -1010,7 +1011,8 @@ def collect_opts(args, saved=None):
     처리 범위(only, exclude)와 호출자는 처음 실행의 값을 그대로 쓴다(중간에 바꾸면 앞 단계 결과와 어긋난다)."""
     o = {"no_llm": False, "no_compile": False, "compat_llm": 3, "only": [], "caller": "",   # (0.16.2) --compat-llm 기본 3
          "max_parallel": 0, "disable_rules": [], "exceptions": "", "backups": "skip", "ask_match": 0,
-         "fix_level": None, "force_fix": None, "impact": None, "post_check": None, "scrt_track": None}
+         "fix_level": None, "force_fix": None, "impact": None, "post_check": None, "scrt_track": None,
+         "build_error_files": None}                            # (0.16.22) None 이면 설정 limits.build_error_files(기본 3000)
     if saved is not None:
         o.update({k: saved[k] for k in o if k in saved})
     for k in ("no_llm", "no_compile"):
@@ -1042,6 +1044,15 @@ def collect_opts(args, saved=None):
             raise UserInputError("--fix-level 은 1, 2, 3 가운데 하나입니다: %s" % v)
         o["fix_level"] = int(v)
         o.update(fix_level_values(int(v)))
+    v = getattr(args, "build_error_files", None)   # (0.16.22) 원본 컴파일 오류를 모으는 번역 단위 수의 상한. 주지 않으면 설정(limits.build_error_files)
+    if v is not None:
+        try:
+            n = int(str(v).strip())
+        except ValueError:
+            raise UserInputError("--build-error-files 는 0 이상의 정수입니다(0 이면 하지 않는다): %s" % v)
+        if n < 0:
+            raise UserInputError("--build-error-files 는 0 이상의 정수입니다(0 이면 하지 않는다): %s" % v)
+        o["build_error_files"] = n
     v = getattr(args, "post_check", None)      # (0.11.0) 수정 뒤 sLLM 재검토. 주지 않으면 설정(limits.post_check)
     if v is not None:
         o["post_check"] = str(v).lower() == "true"
@@ -9519,12 +9530,23 @@ def _diag_msg_key(msg):
     return " ".join(str(msg or "").split())[:200]
 
 
+def build_error_files_limit(ctx):
+    """(0.16.22) 원본 컴파일 오류를 모으는 번역 단위 수의 상한. 명령줄 --build-error-files, 설정 limits.build_error_files, 기본 3000 순. 0 이면 하지 않는다"""
+    v = (getattr(ctx, "opts", None) or {}).get("build_error_files")
+    if v is None:
+        v = (ctx.cfg.get("limits") or {}).get("build_error_files", 3000)
+    try:
+        return max(0, int(v or 0))
+    except (TypeError, ValueError):
+        return 3000
+
+
 def build_error_scan(ctx):
     """(0.16.4) B안: 원본 번역 단위를 대상 설정으로 컴파일해(cl /Zs) 오류를 모은다(--compat-llm 3 이고 컴파일러가 있을 때, R-T3-BUILD-ERR 이 켜졌을 때).
     고칠 수 있는 코드(_BUILD_LLM_ERR, 범위가 warn 이상이면 _BUILD_LLM_WARN)만 ctx.build_errors 에 넣고, 모든 오류를 out/build_errors.md 에 적는다.
     설정·환경으로 푸는 오류(_BUILD_NO_LLM), 패키지 밖(SDK 헤더)의 오류, 메시지의 이름이 그 줄에 없는 오류는 보내지 않는다"""
     ctx.build_errors = {}
-    lim = int((ctx.cfg.get("limits") or {}).get("build_error_files", 300) or 0)
+    lim = build_error_files_limit(ctx)                         # (0.16.22) --build-error-files, 설정 limits.build_error_files(기본 3000) 순
     if lim <= 0 or not any(r["id"] == "R-T3-BUILD-ERR" for r in ctx.rules):
         return {}
     warn_ok = SCOPE_RANK[env_scope(ctx.env)] >= SCOPE_RANK["warn"]
@@ -9614,7 +9636,7 @@ def build_error_scan(ctx):
     state = ("실패(컴파일하지 못함)" if tus and len(failed) == len(tus) else "일부 실패" if failed else
              "일부만 검사(상한 %d)" % lim if skipped else "완료")
     L = ["# 원본 컴파일 오류(0.16.6)", "",
-         "- 결과: **%s**. 대상 번역 단위 %d개, 검사한 것 %d개(컴파일하지 못한 것 %d개), 상한(limits.build_error_files = %d) 때문에 검사하지 않은 것 %d개"
+         "- 결과: **%s**. 대상 번역 단위 %d개, 검사한 것 %d개(컴파일하지 못한 것 %d개), 상한(--build-error-files 또는 limits.build_error_files = %d) 때문에 검사하지 않은 것 %d개"
          % (state, len(all_tus), len(tus) - len(failed), len(failed), lim, skipped),
          "- sLLM 에 보낸 것은 R-T3-BUILD-ERR 로 고치고 다시 컴파일해 새 오류가 없는지, 같은 오류가 남았는지 본다",
          "- 보내지 않은 것은 사유와 함께 적었다(빌드 안내와 오류표 참고)", ""]
@@ -24050,6 +24072,9 @@ def s9_report(ctx):
         1: "기계적 변경만 했다(기본). 규칙의 수정과 설정 처리까지다",
         2: "1 에 더해, 선언을 읽어 판정하는 기계적 변환(지역 배열에 쓰는 보안 CRT 호출)까지 했다. sLLM 에는 보내지 않았다",
         3: "2 의 기계적 변경 뒤에, 규칙이 고치지 못한 항목(고치지 않으면 컴파일되지 않는 것)을 sLLM 에 보냈다"}[compat_level(ctx)]))
+    opt_lines.append("원본 컴파일 오류를 모으는 번역 단위 수의 상한: %d%s" % (build_error_files_limit(ctx), (
+        " (--build-error-files)" if o.get("build_error_files") is not None else " (설정 limits.build_error_files, 기본 3000)")
+        + (". 0 이라 원본 컴파일 오류를 모으지 않았다" if build_error_files_limit(ctx) == 0 else "")))   # (0.16.22)
     for key, text in (("no_llm", "sLLM 을 쓰지 않음(--no-llm). sLLM 대상 이슈는 수동 검토로 보냈다"),
                       ("no_compile", "컴파일 검사를 하지 않음(--no-compile)")):
         if o.get(key):
@@ -26493,6 +26518,7 @@ def run_options_of(args, base=None):
 
 
 _OPT_EXAMPLES = {"package": "D:/src/PKG_A", "from-vs": "2008", "to-vs": "2022", "compat-llm": "3", "to-os": "Windows 10",   # (0.16.21) to-os: 없으면 WINVER 는 수동 검토
+                 "build-error-files": "3000",                 # (0.16.22) 원본 컴파일 오류를 모으는 번역 단위 수의 상한(기본값)
                  "ask": ["WriteLog 호출에 줄 번호 인자(__LINE__)를 추가한다", "g_data 배열을 구조체 배열로 바꾼다"]}
 
 
@@ -26522,7 +26548,7 @@ def cmd_options_example(args):
     full = os.path.join(out, "run_options.example.jsonc")
     write_text(full, "\n".join(L) + "\n")
     mini = OrderedDict([("_설명", "최소 실행 옵션. 요청문(ask)은 실제 요청 글을 그대로 적는다. 다른 옵션은 run_options.example.jsonc 를 본다")])
-    mini.update((k, _OPT_EXAMPLES[k]) for k in ("package", "from-vs", "to-vs", "to-os", "compat-llm", "ask"))
+    mini.update((k, _OPT_EXAMPLES[k]) for k in ("package", "from-vs", "to-vs", "to-os", "compat-llm", "build-error-files", "ask"))
     mini["from-db"], mini["to-db"] = "2008", "2025"
     small = os.path.join(out, "run_options.min.json")
     write_text(small, json.dumps(mini, ensure_ascii=False, indent=2) + "\n")
@@ -26564,7 +26590,9 @@ def build_parser():
     r.add_argument("--deprecated", help=argparse.SUPPRESS)    # (0.16.1) 없앤 옵션. 받아서 --scope 를 알리는 입력 오류(종료 코드 3)로 멈춘다(별칭 아님)
     r.add_argument("--from-msvc", dest="from_msvc", metavar="14.30|14.37|…",
                    help="(0.16.6) 원본 MSVC 툴셋 판. 같은 VS 안의 업데이트 전환(예: --from-vs 2022 --from-msvc 14.30 --to-vs 2022 --to-msvc 14.38)에 "
-                        "--to-msvc 와 함께 준다. 그 사이 업데이트에서 생긴 문제(STL4043 등)만 본다")
+                        "--to-msvc 와 함께 준다. 그 사이 업데이트에서 생긴 문제(STL4043 등)만 본다. 같은 연도면 원본 판이 대상 판보다 앞이어야 하고, 원본 VS 의 "
+                        "판 범위 밖이면 입력 오류. (0.16.7) 같은 연도 안에서 제거 시점을 넘으면(예: VS2026 14.50 -> 14.51) 그 제거 규칙(tr1, hash_map, "
+                        "experimental/filesystem, stdext)을 켜고 1단계(빌드 실패)로 센다. --from-cpp 가 그 원본 판에 없는 표준이면 입력 오류")
     r.add_argument("--to-msvc", dest="to_msvc", metavar="14.44|14.50|14.51|14.52",
                    help="(0.16.3) 대상 MSVC 툴셋 판. 컴파일러가 없는 PC 에서 VS2022 의 업데이트(14.38 = 17.8)나 VS2026 의 판(14.50, 14.51, 14.52)을 "
                         "알려 준다. 제거 기능(14.51), c++23(14.52), c++23preview(14.43), STL4043(14.38) 판정에 쓴다. 컴파일러가 있으면 그 판을 읽는다")
@@ -26601,6 +26629,10 @@ def build_parser():
                         "모두 따라가 크기를 증명하면 받는다. 모델이 요청한 정의를 찾지 못하면 그 이름에 기대지 않는 수정만 하라고 다시 묻는다('근거 없이 강제 수정'으로 표시). "
                         "2(보수에 가깝게): 선언을 바꾸는 sLLM 수정은 받지 않고 바꾸지 말라고 다시 묻는다. 보안 함수는 위험도 낮은 조건(전역, 2차원 배열)만 따라간다. "
                         "정의를 못 찾으면 수동 검토로 둔다. 1(완전 보수): 2 와 같되 보안 함수의 보류 조건을 따라가지 않는다")
+    r.add_argument("--build-error-files", dest="build_error_files", metavar="N",
+                   help="(0.16.22) 원본 컴파일 오류를 모으는 번역 단위(.cpp 등) 수의 상한. 원본을 대상 설정으로 한 번 컴파일해(cl /Zs) 고칠 수 있는 오류를 "
+                        "sLLM 에 보내는 단계(--compat-llm 3 이고 컴파일러가 있을 때)가 이 수까지만 컴파일한다. 기본 3000(0.16.21 까지 300 고정). "
+                        "0 이면 하지 않는다. 주지 않으면 서버 설정의 limits.build_error_files. 상한 밖의 번역 단위는 out/build_errors.md 에 수를 적는다")
     r.add_argument("--post-check", dest="post_check", choices=["false", "true"], default=None,
                    help="수정 뒤 검사. 컴파일 검사를 할 수 없는 파일(컴파일러 없음, 원본이 헤더를 못 엶, 헤더 파일)의 수정 범위 모두를 sLLM 이 재검토한다. "
                         "false(기본): 하지 않는다. 컴파일할 수 있는 파일은 옵션과 관계없이 병합 결과를 미리 컴파일한다. "

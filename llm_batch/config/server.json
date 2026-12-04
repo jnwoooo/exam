@@ -37,7 +37,8 @@
     "size_arg_check": true,
     "ask_check_over": 8,
     "conflict_rejudge": true,
-    "conflict_rejudge_max": 20
+    "conflict_rejudge_max": 20,
+    "build_error_files": 3000
   },
   "compile": {
     "mode": "changed"
