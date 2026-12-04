@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.16.20"
+VERSION = "0.16.21"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -4279,6 +4279,33 @@ def _std_break_on(h, names_rx, env):
     return None
 
 
+_WIN_MINMAX_HDRS = {"windows.h", "windef.h", "minwindef.h", "winsock.h", "winsock2.h", "ole2.h", "objbase.h", "oleauto.h", "shlobj.h",
+                    "shellapi.h", "commctrl.h", "mmsystem.h", "wininet.h", "winbase.h", "winuser.h", "wingdi.h", "comdef.h", "comutil.h"}
+
+
+def _win_minmax_macro(doc, docs):
+    """(0.16.21) 이 파일에서 한정하지 않은 min( max( 가 Windows SDK 의 min·max 매크로일 수 있는가.
+    windows.h 계열·MFC(afx*)·ATL(atl*) 헤더가 이 파일이나 include 로 닿는 패키지 헤더에 있고, NOMINMAX 를 정의하지 않았으면(코드의 #define,
+    프로젝트 구성의 정의) 그렇다. 패키지 밖에서 include 를 풀지 못한 것은 보지 못한다"""
+    seen = _incl_seen(doc)
+    win = bool(seen & _WIN_MINMAX_HDRS) or any(h.startswith(("afx", "atl")) for h in seen)
+    if not win:
+        return False
+    for d in docs:
+        if re.search(r"^[ \t]*#[ \t]*define[ \t]+NOMINMAX\b", d.code, re.M):
+            return False
+    ctx = _DET.get("ctx")
+    if ctx is not None:
+        try:
+            for pr in (ctx.store.get_meta("projects", {}) or {}).values():
+                for c in pr.get("configs") or []:
+                    if any(str(x).split("=")[0].strip() == "NOMINMAX" for x in c.get("defines") or []):
+                        return False
+        except Exception:
+            pass
+    return True
+
+
 def _det_std_header_need(rule, doc, env=None):
     """(0.16.0) 파일이 표준 이름(std::sort 등)을 쓰는데, 이 파일과 include 로 닿는 패키지 헤더 어디에도 그 표준 헤더가 없다. docs/67 M9.
     (0.16.2) using namespace std 가 닿는 파일은 std:: 없는 이름(_STD_UNQ, 패키지에 같은 이름의 선언이 없을 때)도 본다. 헤더 파일도 본다
@@ -4316,6 +4343,8 @@ def _det_std_header_need(rule, doc, env=None):
                     cand = [mm for mm in cand if not re.fullmatch(brx, mm.group(1))]
                 decl = _pkg_declared(doc, {mm.group(1) for mm in cand}, "std", _STD_UNQ_NAMES) if cand else set()
                 cand = [mm for mm in cand if mm.group(1) not in decl]
+                if cand and any(mm.group(1) in ("min", "max") for mm in cand) and _win_minmax_macro(doc, docs):
+                    cand = [mm for mm in cand if mm.group(1) not in ("min", "max")]   # (0.16.21) Windows 의 min·max 매크로(windows.h, NOMINMAX 없음): std::min 이 아니다
                 if cand:
                     found = (cand[0], cand[0].group(1) + "(using namespace std)")
         if found:
@@ -26463,7 +26492,7 @@ def run_options_of(args, base=None):
     return data
 
 
-_OPT_EXAMPLES = {"package": "D:/src/PKG_A", "from-vs": "2008", "to-vs": "2022", "compat-llm": "3",
+_OPT_EXAMPLES = {"package": "D:/src/PKG_A", "from-vs": "2008", "to-vs": "2022", "compat-llm": "3", "to-os": "Windows 10",   # (0.16.21) to-os: 없으면 WINVER 는 수동 검토
                  "ask": ["WriteLog 호출에 줄 번호 인자(__LINE__)를 추가한다", "g_data 배열을 구조체 배열로 바꾼다"]}
 
 
@@ -26493,7 +26522,7 @@ def cmd_options_example(args):
     full = os.path.join(out, "run_options.example.jsonc")
     write_text(full, "\n".join(L) + "\n")
     mini = OrderedDict([("_설명", "최소 실행 옵션. 요청문(ask)은 실제 요청 글을 그대로 적는다. 다른 옵션은 run_options.example.jsonc 를 본다")])
-    mini.update((k, _OPT_EXAMPLES[k]) for k in ("package", "from-vs", "to-vs", "compat-llm", "ask"))
+    mini.update((k, _OPT_EXAMPLES[k]) for k in ("package", "from-vs", "to-vs", "to-os", "compat-llm", "ask"))
     mini["from-db"], mini["to-db"] = "2008", "2025"
     small = os.path.join(out, "run_options.min.json")
     write_text(small, json.dumps(mini, ensure_ascii=False, indent=2) + "\n")
@@ -26523,7 +26552,10 @@ def build_parser():
     r.add_argument("--from-cpp", dest="from_cpp", metavar="c++14|c++17|c++20|c++23preview|c++23|c++latest",
                    help="원본 C++ 언어 표준. 원본 VS 가 2015 이상일 때만 준다(기본 c++14. 2013 이전은 고르는 설정이 없다). "
                         "원본이 이미 그 판으로 빌드하던 코드면 그 판의 규칙을 끈다(예: --from-cpp c++17 이면 c++17 규칙은 끈다)")
-    r.add_argument("--platform", help="대상 플랫폼(keep, x86, x64). 기본 keep. x64 면 64비트 규칙이 켜진다")
+    r.add_argument("--platform", help="대상 플랫폼(keep, x86, x64). 기본 keep. x64 면 64비트 규칙이 켜진다. (0.16.17) 컴파일 검사는 이 플랫폼의 프로젝트 구성"
+                                      "(Release|x64 -> Debug|x64 순)을 고르고, 그 구성이 없으면 다른 구성으로 추정해 검사하며 보고서 2절에 적는다. keep 이면 "
+                                      "Release|Win32 를 먼저 고르고 고른 구성의 플랫폼으로 검사한다(x64 구성만 있으면 x64. 0.16.19 같은 소스를 싣는 보조 프로젝트도 "
+                                      "각자의 구성·아키텍처로)")
     r.add_argument("--conformance", help="준수 모드 /permissive- (off, on). 기본 off. --to-cpp c++20 이상이면 on. "
                                          "on 이면 표준에 엄격한 컴파일러 검사(예: 문자열 상수를 char* 에 넣는 코드를 오류로)로 확인하고 그 규칙이 켜진다")
     r.add_argument("--scope", choices=list(SCOPES), help="(0.16.1) 처리 범위. 항목은 빌드 영향으로 1~5단계로 나뉜다(1 빌드 실패·코드, 2 빌드 실패·설정, "
@@ -26538,7 +26570,9 @@ def build_parser():
                         "알려 준다. 제거 기능(14.51), c++23(14.52), c++23preview(14.43), STL4043(14.38) 판정에 쓴다. 컴파일러가 있으면 그 판을 읽는다")
     r.add_argument("--from-os", dest="from_os", metavar="\"이름 판\"", help="원본 OS(선택). 예: \"Windows 7\"")
     r.add_argument("--to-os", dest="to_os", metavar="\"이름 판\"",
-                   help="대상 OS(선택). 예: \"Windows 11\". 주면 sLLM 요청의 [환경]과 보고서에 들어가고, 낮은 WINVER 를 이 OS 의 값으로 올린다")
+                   help="대상 OS(선택). 예: \"Windows 11\". 주면 sLLM 요청의 [환경]과 보고서에 들어가고, 낮은 WINVER·_WIN32_WINNT 를 이 OS 의 값으로 올린다. "
+                        "(0.16.16) 주지 않으면 값을 추정해 올리지 않고 수동 검토로 둔다(후보 값은 사유에). (0.16.19) 값이 단일 상수가 아닌 식"
+                        "(0x0400 + 0x0100 등)이면 주어도 수동 검토")
     r.add_argument("--from-db", dest="from_db", metavar="\"이름 판\"", help="원본 DB(선택). 예: \"Oracle 11g\". SQL Server 는 판(2008, 2008R2, 2012 … 2025)을 주면 판별 규칙이 켜진다")
     r.add_argument("--to-db", dest="to_db", metavar="\"이름 판\"",
                    help="대상 DB(선택). 예: \"Oracle 19c\". 주면 sLLM 요청의 [환경]과 보고서에 들어간다. 규칙의 조건(when 의 db)으로도 쓸 수 있다")
@@ -26583,7 +26617,9 @@ def build_parser():
                         "(바꿀 수 있는 것: --max-parallel, --llm-endpoint, --fix-level, --post-check, --ask-match, --vs-path, --sdk-path. "
                         "--fix-level 은 다시 묻는 곳에만 쓴다(설정 때문에 막힌 F6 주제는 --fix-level 3 으로 다시 묻는다). "
                         "스냅샷은 원본 패키지에서 다시 만든다(원본이 바뀌었으면 재처리하지 않는다))")
-    r.add_argument("--no-compile", dest="no_compile", action="store_true", help="컴파일 검사를 하지 않음")
+    r.add_argument("--no-compile", dest="no_compile", action="store_true",
+                   help="컴파일 검사를 하지 않음(검증 수준 L2). (0.16.17) 컴파일 검사를 하는 실행에서 변경 파일의 검사를 다 하지 못하면(헤더는 include 하는 "
+                        "소스를 하나라도 못 하면) 그 파일은 L2 로 두고 종료 코드 1(확인 필요)로 끝낸다")
     r.add_argument("--no-llm", dest="no_llm", action="store_true",
                    help="sLLM 을 쓰지 않는다. 규칙 수정만 하고 sLLM 대상은 수동 검토로 보낸다(요청문도 분석하지 못한다)")
     r.add_argument("--compat-llm", dest="compat_llm", nargs="?", const="(값 없음)", default=None, metavar="1|2|3",
@@ -26591,7 +26627,10 @@ def build_parser():
                         "규칙이 고치지 못한 것은 수동 검토 목록에 올린다. 2: 1 에 더해, 선언을 읽어 판정하는 기계적 변환까지 한다"
                         "(같은 함수의 char 지역 배열에 쓰는 strcpy, strcat, sprintf 를 보안 CRT 함수로. sLLM 을 쓰지 않는다). "
                         "3: 2 에 더해, 기계적 변경 뒤에 남은 항목을 sLLM 의 판단에 맡긴다(고치지 않으면 컴파일되지 않는 것: 없어진 gets, x64 의 SetWindowLong 등. "
-                        "그리고 남은 사용 중단 경고 줄: 보안 CRT, Winsock). 3(기본, 0.16.2) 은 호출이 늘 수 있다. sLLM 주소가 없으면 그 항목은 수동 검토로 간다")
+                        "그리고 남은 사용 중단 경고 줄: 보안 CRT, Winsock). 3(기본, 0.16.2) 은 호출이 늘 수 있다. sLLM 주소가 없으면 그 항목은 수동 검토로 간다. "
+                        "(0.16.16~0.16.21) 어느 단계든 바꾼 뒤 동작이 같다고 확인하지 못한 자동 변경은 하지 않고 사유와 함께 수동 검토로 둔다"
+                        "(호출 대상이 CRT 함수인지 불확실한 strcpy 등, snprintf·C99 수학 매크로, ODBC 드라이버 이름, MSVC 가 컴파일하지 않거나 다른 플랫폼용으로 "
+                        "보이는 전처리 분기 안의 코드 등)")
     r.add_argument("--vs-path", dest="vs_path",
                    help="Visual Studio 설치 폴더 직접 지정(자동 탐지가 틀릴 때). 환경변수 VUPDATE_VS_PATH 도 된다")
     r.add_argument("--sdk-path", dest="sdk_path",
