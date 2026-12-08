@@ -81,6 +81,7 @@
 | `cast` | `existing`(기본) / `add` |
 | `method` | `offset`(기본) / `local_copy` |
 | `cursor` | `keep`(기본) / `replace` |
+| `match` | (0.17.0) `relation`(기본: 버퍼와 구조체의 선언·캐스팅·복사 관계나 `struct` 지정이 있어야 바꿈) / `layout`(위치·길이만 맞아도 바꿈. 사람이 배치를 확인했을 때만). 문서 95 |
 
 ## 8. 확인한 것
 

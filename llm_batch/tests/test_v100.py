@@ -421,6 +421,8 @@ def make_pkg(name):
 
 def request(name, feats):
     p = os.path.join(work, name)
+    # (0.17.0) 이 시험은 배치 일치만으로 구조체를 고르던 동작을 본다(관계 근거를 요구하는 기본은 test_v170). 요청에 match: layout 을 준다
+    feats = [dict(f, match="layout") if f.get("type") == "buffer_fields" and "match" not in f else f for f in feats]
     V.write_bytes(p, json.dumps({"features": feats}, ensure_ascii=False).encode("utf-8"))
     return p
 
@@ -569,8 +571,13 @@ cF, tF = cli("run", "--package", pkg, "--ask", "MES 전문 Data 배열을 TC 별
              "--from-vs", "2010", "--to-vs", "2022", "--no-compile")
 srcF = out_text(os.path.join(work, "F"), "changed", "Src", "MesProc.cpp")
 planF = out_text(os.path.join(work, "F"), "ask_plan.json")
+# (0.17.0) 요청문에서 온 요청은 match 를 줄 수 없어 기본(relation: 관계 근거가 있어야 바꿈)으로 돈다. 같은 기본의 요청 파일 결과와 견준다
+reqR = os.path.join(work, "reqR.json")
+V.write_bytes(reqR, json.dumps({"features": [{"id": "REQ-BUF", "type": "buffer_fields", "match": "relation"}, {"id": "REQ-REC", "type": "record_group"}]}).encode("utf-8"))
+cli("run", "--package", pkg, "--request", reqR, "--out", os.path.join(work, "AR"), *BASE)
+srcAR = out_text(os.path.join(work, "AR"), "changed", "Src", "MesProc.cpp")
 check("요청문(일반 명칭): 배열 의도가 구조 분석으로 넘어가 요청 파일과 같은 결과가 나옴. 모델 호출은 분석 1회와 규칙이 확정하지 못한 자리의 수정 요청(0.10.3)",
-      srcF == srcA and mock.calls >= 2 and "구조 분석으로 처리" in planF and "ASK-1-1-buf" in planF and "코드에서 탐지된 전체" in planF)
+      srcF == srcAR and mock.calls >= 2 and "구조 분석으로 처리" in planF and "ASK-1-1-buf" in planF and "코드에서 탐지된 전체" in planF)
 issF = rows(os.path.join(work, "F"), "SELECT path, line FROM issues WHERE source='request' AND status='manual'")
 check("요청문(일반 명칭): 미처리 기록에 파일과 줄이 남음", issF and all(i["path"] and i["line"] > 0 for i in issF))
 mock.close()
