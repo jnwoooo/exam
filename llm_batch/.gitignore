@@ -6,3 +6,6 @@ build/
 dist/
 *.spec
 relay_calls.jsonl
+# (vupdate 0.16.24) 비밀값(sLLM 키). .env.example 만 커밋한다
+.env
+!.env.example

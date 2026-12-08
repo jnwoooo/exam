@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.16.23"
+VERSION = "0.16.24"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -440,7 +440,10 @@ DEFAULT_SERVER = {
     "llm": {
         "endpoint": "",              # 예: http://localhost:8000/v1  (비우면 sLLM 단계는 수동 검토로 넘긴다)
         "model": "gemma4-31b",
-        "api_key": "",
+        "api_key": "",               # sLLM 키(비밀값). (0.16.24) 파일에 적지 말고 환경변수 VUPDATE_LLM_API_KEY 나 도구 폴더의 .env 로 주는 것을 권한다
+        "api_key_header": "Authorization",   # (0.16.24) 키를 싣는 머리말 이름(예: Authorization, X-API-Key, api-key)
+        "api_key_prefix": "Bearer ",         # (0.16.24) 키 앞에 붙이는 글(Authorization 은 "Bearer ", X-API-Key 등은 "")
+        "extra_headers": {},                 # (0.16.24) 모든 sLLM 요청에 더 싣는 머리말(예: {"X-Tenant": "team1"}). 값은 run.json 에 *** 로 적는다
         "use_system_role": True,
         "max_total_tokens": 24000,   # 요청 1건의 입력+출력 합계 한도
         "max_output_tokens": 3000,
@@ -936,6 +939,69 @@ def _load_request_file(args):
 #   서버 설정   : 토큰 한도, 허용 동시 수, 모델 이름. 서버가 정하는 값이며 py 는 받아 쓰기만 한다
 # ----------------------------------------------------------------------------
 ENV_LLM_ENDPOINT = "VUPDATE_LLM_ENDPOINT"     # sLLM(또는 중계 서버) 주소. --llm-endpoint 를 주지 않았을 때 쓴다
+ENV_LLM_API_KEY = "VUPDATE_LLM_API_KEY"       # (0.16.24) sLLM 키. 서버 설정의 llm.api_key 보다 앞선다(명령줄로는 받지 않는다: 명령 기록에 남는다)
+
+
+def _read_dotenv(path):
+    """(0.16.24) .env 파일(이름=값 줄)을 읽는다. # 로 시작하는 줄과 빈 줄은 건너뛰고, 값의 앞뒤 따옴표는 뗀다. 없거나 못 읽으면 빈 사전"""
+    out = {}
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            for line in f:
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                k = k.strip()
+                if k.lower().startswith("export "):
+                    k = k[7:].strip()
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                    v = v[1:-1]
+                out[k] = v
+    except OSError:
+        return {}
+    return out
+
+
+def resolve_llm_auth(cfg):
+    """(0.16.24) sLLM 키와 머리말 설정을 정해 cfg["llm"] 에 넣는다. 돌려주는 값: 키의 출처 글(키가 없으면 "없음")
+    키의 순서: 환경변수 VUPDATE_LLM_API_KEY -> 도구 폴더의 .env 의 VUPDATE_LLM_API_KEY -> 서버 설정의 llm.api_key.
+    머리말 이름(api_key_header)·앞 글(api_key_prefix)·추가 머리말(extra_headers)은 서버 설정에서 온다. 틀린 값은 입력 오류다."""
+    llm = cfg["llm"]
+    key, src = os.environ.get(ENV_LLM_API_KEY, "").strip(), "환경변수 " + ENV_LLM_API_KEY
+    if not key:
+        key, src = _read_dotenv(os.path.join(app_dir(), ".env")).get(ENV_LLM_API_KEY, "").strip(), "도구 폴더의 .env"
+    if not key:
+        key, src = str(llm.get("api_key") or "").strip(), "서버 설정 llm.api_key"
+    if any(c in key for c in "\r\n"):
+        raise UserInputError("sLLM 키(%s)에 줄바꿈이 있습니다. 키만 한 줄로 적어 주세요" % src)
+    name = str(llm.get("api_key_header") if llm.get("api_key_header") is not None else "Authorization").strip()
+    if not re.match(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$", name):
+        raise UserInputError("서버 설정 llm.api_key_header 는 머리말 이름(영문·숫자·-)이어야 합니다: %r" % name)
+    prefix = llm.get("api_key_prefix")
+    if prefix is not None and (not isinstance(prefix, str) or any(c in prefix for c in "\r\n")):
+        raise UserInputError("서버 설정 llm.api_key_prefix 는 한 줄 글이어야 합니다(예: \"Bearer \" 또는 \"\")")
+    extra = llm.get("extra_headers") or {}
+    if not isinstance(extra, dict):
+        raise UserInputError("서버 설정 llm.extra_headers 는 {\"머리말 이름\": \"값\"} 꼴이어야 합니다")
+    for k, v in extra.items():
+        if not re.match(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$", str(k)) or any(c in str(v) for c in "\r\n"):
+            raise UserInputError("서버 설정 llm.extra_headers 의 항목이 틀렸습니다(이름은 영문·숫자·-, 값은 한 줄): %r" % k)
+    llm["api_key"], llm["api_key_header"] = key, name
+    return src if key else "없음"
+
+
+def llm_auth_text(cfg, src):
+    """(0.16.24) 로그에 적을 키 설정(키 글자는 적지 않는다)"""
+    llm = cfg["llm"]
+    if not llm.get("api_key"):
+        return "sLLM 키: 없음(키가 필요한 서버면 환경변수 %s, 도구 폴더의 .env, 서버 설정 llm.api_key 가운데 하나로 준다)" % ENV_LLM_API_KEY
+    pre = llm.get("api_key_prefix")
+    pre = "Bearer " if pre is None else pre
+    return "sLLM 키: 있음(%d자, 출처 %s). 머리말 %s: %s***%s" % (
+        len(llm["api_key"]), src, llm["api_key_header"], pre,
+        (". 추가 머리말 %s" % ", ".join(sorted(llm.get("extra_headers") or {}))) if llm.get("extra_headers") else "")
 ENV_VS_PATH = "VUPDATE_VS_PATH"               # Visual Studio 설치 폴더. --vs-path 를 주지 않았을 때 쓴다
 ENV_SDK_PATH = "VUPDATE_SDK_PATH"             # Windows SDK 폴더. --sdk-path 를 주지 않았을 때 쓴다
 ENV_SDK_PATH_TYPO = "VUPDATE_SKD_PATH"        # 흔한 오타. 값이 있으면 받아 주되 경고한다
@@ -7523,8 +7589,12 @@ def classify_llm_error(status, body):
 
 def _llm_headers(llm_cfg):
     headers = {"Content-Type": "application/json"}
-    if llm_cfg.get("api_key"):
-        headers["Authorization"] = "Bearer " + llm_cfg["api_key"]
+    for k, v in (llm_cfg.get("extra_headers") or {}).items():   # (0.16.24) 서버 설정의 추가 머리말
+        if str(k).strip() and v is not None and str(v) != "":
+            headers[str(k).strip()] = str(v)
+    if llm_cfg.get("api_key"):                    # (0.16.24) 머리말 이름과 앞 글은 서버 설정(기본 Authorization: Bearer 키)
+        prefix = llm_cfg.get("api_key_prefix")
+        headers[str(llm_cfg.get("api_key_header") or "Authorization")] = ("Bearer " if prefix is None else str(prefix)) + llm_cfg["api_key"]
     if llm_cfg.get("_caller"):                    # 호출자 표시(서버 기록용). 한글이 있을 수 있어 % 부호화한다
         headers["X-Vupdate-Caller"] = urllib.parse.quote(llm_cfg["_caller"], safe="")
     if llm_cfg.get("_run_id"):
@@ -7624,6 +7694,9 @@ def llm_chat(llm_cfg, system, user):
                 time.sleep(wait)
                 continue
             _trace_llm(user, False, ms(), {"kind": kind, "limit": lim, "asked_in": a_in}, wait_no, err="HTTP %s %s %s" % (e.code, e.reason, detail))
+            if e.code in (401, 403):                  # (0.16.24) 키 문제를 알 수 있게 한다
+                detail = ("(sLLM 키가 없거나 거부됨: 환경변수 %s, 도구 폴더의 .env, 서버 설정 llm.api_key 와 머리말 설정 llm.api_key_header·api_key_prefix 를 확인) "
+                          % ENV_LLM_API_KEY) + detail
             return False, "HTTP %s %s %s" % (e.code, e.reason, detail[:300]), ms(), {
                 "kind": kind, "limit": lim, "asked_in": a_in}
         except Exception as e:
@@ -25112,7 +25185,9 @@ def _trace_env(ctx, plan, skip):
         import locale
         safe = {}
         for k, v in (ctx.cfg or {}).items():
-            safe[k] = {kk: ("***" if "key" in kk.lower() and vv else vv) for kk, vv in v.items()} if isinstance(v, dict) else v
+            safe[k] = {kk: ("***" if ("key" in kk.lower() and vv and kk not in ("api_key_header", "api_key_prefix")) else
+                            {hk: "***" for hk in vv} if kk == "extra_headers" and isinstance(vv, dict) else vv)   # (0.16.24) 추가 머리말의 값도 감춘다
+                       for kk, vv in v.items()} if isinstance(v, dict) else v
         LOGM.trace("C00", "판=%s 파이썬=%s 실행파일=%s 플랫폼=%s 인코딩(파일시스템=%s 기본=%s 콘솔=%s) 현재폴더=%s 앱폴더=%s" % (
             VERSION, sys.version.split()[0], "exe" if getattr(sys, "frozen", False) else "py", sys.platform,
             sys.getfilesystemencoding(), locale.getpreferredencoding(False), getattr(sys.stdout, "encoding", ""), os.getcwd(), app_dir()))
@@ -25486,6 +25561,7 @@ def run_llmcheck(llm, skip_over_limit=False):
 
 def cmd_llmcheck(args):
     cfg = load_server_config(getattr(args, "server_config", None))
+    key_src = resolve_llm_auth(cfg)               # (0.16.24) 키: 환경변수 -> .env -> 서버 설정
     llm = cfg["llm"]
     ep = getattr(args, "llm_endpoint", None) or os.environ.get(ENV_LLM_ENDPOINT, "").strip() or llm.get("endpoint")
     if not ep:
@@ -25499,8 +25575,9 @@ def cmd_llmcheck(args):
     llm["_run_id"] = "llmcheck/" + stamp
     LOGT.info("서버 점검 시작: %s (모델 %s, 설정 한도 %d, 출력 상한 %d, 허용 동시 수 %d)"
               % (ep, llm["model"], llm["max_total_tokens"], llm["max_output_tokens"], llm["max_parallel"]))
+    LOGT.info(llm_auth_text(cfg, key_src))        # (0.16.24) 키는 있음·글자 수·출처만 적는다
     rows, tips, alive = run_llmcheck(llm, bool(getattr(args, "skip_over_limit", False)))
-    L = ["# 서버 점검 결과", "", "- 주소: `%s`" % ep, "- 모델: %s" % llm["model"],
+    L = ["# 서버 점검 결과", "", "- 주소: `%s`" % ep, "- 모델: %s" % llm["model"], "- " + llm_auth_text(cfg, key_src),
          "- 설정: 토큰 한도 %d, 출력 상한 %d, 허용 동시 수 %d" % (llm["max_total_tokens"], llm["max_output_tokens"], llm["max_parallel"]),
          "- 시각: %s" % time.strftime("%Y-%m-%d %H:%M:%S"), "", "## 1. 점검 항목", ""]
     L += _table(["항목", "판정", "설명"], rows)
@@ -25605,8 +25682,10 @@ def _make_ctx(args, need_env=True):
 
     # --- 서버 설정 + 실행 옵션 ---
     ctx.cfg = load_server_config(getattr(args, "server_config", None))
+    key_src = resolve_llm_auth(ctx.cfg)           # (0.16.24) 키: 환경변수 -> .env -> 서버 설정
     if rinfo and isinstance(info.get("config"), dict):    # (0.14.0) 재처리: 기준 실행의 설정을 쓴다(모델, 토큰 한도, 한도들). 물음이 같아야 받아 둔 답을 다시 쓴다
         key, ep0 = ctx.cfg["llm"].get("api_key", ""), ctx.cfg["llm"].get("endpoint", "")
+        auth0 = {k: ctx.cfg["llm"].get(k) for k in ("api_key_header", "api_key_prefix", "extra_headers")}   # (0.16.24) 키 머리말 설정도 지금의 값
         base_cfg = json.loads(json.dumps(info["config"]))
         for k, v in base_cfg.items():
             if isinstance(v, dict) and isinstance(ctx.cfg.get(k), dict):
@@ -25614,6 +25693,7 @@ def _make_ctx(args, need_env=True):
             else:
                 ctx.cfg[k] = v
         ctx.cfg["llm"]["api_key"], ctx.cfg["llm"]["endpoint"] = key, ep0     # 비밀값과 주소는 지금의 값(주소는 아래에서 명령줄·환경변수·기준 실행 순)
+        ctx.cfg["llm"].update(auth0)              # (0.16.24) 기준 실행의 run.json 에는 추가 머리말의 값이 *** 로 적혀 있다
     llm = ctx.cfg["llm"]
     ep_arg = getattr(args, "llm_endpoint", None)
     ep_env = os.environ.get(ENV_LLM_ENDPOINT, "").strip()
@@ -25663,6 +25743,8 @@ def _make_ctx(args, need_env=True):
         _retry_prepare(ctx, rinfo)                # 고른 주제를 다시 열고, 코멘트와 막을 실패를 meta 에 적는다. F5 는 요청문을 바꾼다
     safe_cfg = json.loads(json.dumps(ctx.cfg))
     safe_cfg["llm"]["api_key"] = "***" if safe_cfg["llm"].get("api_key") else ""
+    safe_cfg["llm"]["extra_headers"] = {k: "***" for k in (safe_cfg["llm"].get("extra_headers") or {})}   # (0.16.24) 추가 머리말의 값도 비밀값일 수 있다
+    LOGA.info(llm_auth_text(ctx.cfg, key_src))   # (0.16.24) 키는 있음·글자 수·출처만 적는다
     write_text(ctx.p("run.json"), json.dumps({
         "app": APP, "version": VERSION, "package": ctx.package, "env": ctx.env, "request": ctx.request,
         "dry_run": ctx.dry_run, "opts": ctx.opts, "config": safe_cfg,
