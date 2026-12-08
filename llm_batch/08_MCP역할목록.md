@@ -129,7 +129,7 @@ py를 고치지 않고 붙는다.
 | `POST <주소>/chat/completions` | 필수 | `model`, `messages`(system 1건과 user 1건), `temperature` 0, `max_tokens` | `choices[0].message.content`, `choices[0].finish_reason`, `usage.prompt_tokens`, `usage.completion_tokens` |
 | `GET <주소>/models` | 선택 | 없음 | `data[].id`, `data[].max_model_len` |
 
-py가 싣는 머리말: `Content-Type: application/json`, `X-Vupdate-Caller`, `X-Vupdate-Run`, (PC의 `config/server.json`에 `llm.api_key`가 있으면) `Authorization: Bearer <키>`. `<주소>`는 환경변수 `VUPDATE_LLM_ENDPOINT`에 넣는 값이고(예: `http://<서버>/v1`), py가 그 뒤에 `/chat/completions`와 `/models`를 붙인다.
+py가 싣는 머리말: `Content-Type: application/json`, `X-Vupdate-Caller`, `X-Vupdate-Run`, (키가 있으면) `Authorization: Bearer <키>`. (0.17.1) 키는 `config/server.json`의 `llm.api_key`만 보고, 머리말 이름·앞 글은 `llm.api_key_header`·`llm.api_key_prefix`, 더 실을 머리말은 `llm.extra_headers`로 바꾼다(문서 96·97). `<주소>`는 환경변수 `VUPDATE_LLM_ENDPOINT`에 넣는 값이고(예: `http://<서버>/v1`), py가 그 뒤에 `/chat/completions`와 `/models`를 붙인다.
 
 오류로 답할 때의 형식:
 
