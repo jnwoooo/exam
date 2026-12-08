@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.16.22"
+VERSION = "0.16.23"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -501,9 +501,65 @@ DEFAULT_SERVER = {
 }
 
 
-def load_json(path, what):
+def strip_json_comments(text):
+    """(0.16.23) JSON 글에서 // 주석(줄 전체, 값 뒤)을 지우고, 주석으로 뺀 항목 때문에 } ] 바로 앞에 남는 쉼표를 지운다.
+    문자열 안의 // (http:// 등)와 이스케이프한 따옴표는 그대로 둔다. 줄바꿈은 남겨 오류의 줄 번호가 원본과 같다"""
+    out, i, n, in_str = [], 0, len(text), False                # 결과 글자, 위치, 길이, 문자열 안인가
+    while i < n:                                               # 1차: 주석 지우기
+        c = text[i]                                            # 지금 글자
+        if in_str:                                             # 문자열 안
+            out.append(c)                                      # 그대로 둔다
+            if c == "\\" and i + 1 < n:                        # 이스케이프: 다음 글자까지 그대로(\" 로 문자열이 끝나지 않는다)
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if c == '"':                                       # 문자열 끝
+                in_str = False
+            i += 1
+            continue
+        if c == '"':                                           # 문자열 시작
+            in_str = True
+            out.append(c)
+            i += 1
+            continue
+        if c == "/" and text.startswith("//", i):              # 문자열 밖의 // : 줄 끝까지 지운다(줄바꿈은 남긴다)
+            j = text.find("\n", i)                             # 줄 끝
+            i = n if j < 0 else j                              # 줄바꿈 앞까지 건너뛴다
+            continue
+        out.append(c)                                          # 그 밖의 글자
+        i += 1
+    s, res, i, n, in_str = "".join(out), [], 0, len(out), False   # 2차: } ] 앞의 쉼표 지우기
+    while i < n:
+        c = s[i]                                               # 지금 글자
+        if in_str:                                             # 문자열 안은 그대로
+            res.append(c)
+            if c == "\\" and i + 1 < n:                        # 이스케이프
+                res.append(s[i + 1])
+                i += 2
+                continue
+            in_str = c != '"'                                  # 따옴표면 문자열 끝
+            i += 1
+            continue
+        if c == '"':                                           # 문자열 시작
+            in_str = True
+        elif c == ",":                                         # 쉼표 뒤가 공백만 거쳐 } ] 이면 버린다
+            j = i + 1
+            while j < n and s[j] in " \t\r\n":                  # 공백 건너뛰기
+                j += 1
+            if j < n and s[j] in "}]":                         # 닫는 괄호 바로 앞의 쉼표
+                i += 1
+                continue
+        res.append(c)                                          # 남길 글자
+        i += 1
+    return "".join(res)
+
+
+def load_json(path, what, comments=False):
+    """JSON 파일 읽기. comments 면 // 주석을 빼고 읽는다(0.16.23: 서버 설정 server.json)"""
     try:
         with open(path, "r", encoding="utf-8-sig") as f:
+            if comments:                                       # (0.16.23) // 주석을 뺀 글로 읽는다
+                return json.loads(strip_json_comments(f.read()))
             return json.load(f)
     except FileNotFoundError:
         raise UserInputError("%s 파일이 없습니다: %s" % (what, path))
@@ -535,7 +591,7 @@ def load_server_config(path):
     cfg = json.loads(json.dumps(DEFAULT_SERVER))
     cand = path or os.path.join(app_dir(), "config", "server.json")
     if os.path.isfile(cand):
-        cfg = deep_merge(cfg, load_json(cand, "서버 설정"))
+        cfg = deep_merge(cfg, load_json(cand, "서버 설정", comments=True))   # (0.16.23) // 주석 줄·값 뒤 주석은 빼고 읽는다
         LOGC.info("서버 설정 읽음: %s" % cand)
     elif path:
         raise UserInputError("서버 설정 파일이 없습니다: %s" % path)

@@ -16,7 +16,7 @@ REL = os.path.relpath(py, os.path.dirname(os.path.abspath(out))).replace(os.sep,
 NOTE = {
     "sha256_bytes": "바이트의 SHA-256", "read_bytes": "파일을 바이트로 읽기", "write_bytes": "바이트를 파일로 쓰기(폴더 만듦)",
     "write_text": "글을 UTF-8 파일로 쓰기", "md_escape": "마크다운 표 칸에 넣을 글로 바꾸기(| 등)",
-    "load_json": "JSON(주석 허용) 파일 읽기", "deep_merge": "설정 사전을 깊게 합치기",
+    "deep_merge": "설정 사전을 깊게 합치기",
     "load_server_config": "config/server.json 을 읽어 기본값(DEFAULT_SERVER)과 합치기",
     "_parse_vs": "VS 판 글(2008, 17 등)을 VS 연도로", "_env_text": "옵션 값을 환경값 글로",
     "classify": "파일 종류 판별(소스·프로젝트·글·이진)", "_short_lines": "줄 번호 목록을 짧은 글로",
