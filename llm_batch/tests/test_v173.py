@@ -281,7 +281,7 @@ finally:
     bctx.store.close()
     V._SINK.close()
 check("F. sLLM 문맥: 긴 필드 목록을 필드 중간에서 자르지 않고, 줄였으면 '필드 N개 더 있음'을 적음",
-      "… (필드 22개 더 있음: 목록에 없는 위치는 고치지 않는다)" in guide and "szField37[111..114)" in guide)
+      bool(re.search(r"… \(필드 \d+개 더 있음: 목록에 없는 위치는 고치지 않는다\)", guide)) and re.search(r"szField(\d+)\[\d+\.\.\d+\) …", guide) is not None)
 
 check("판 0.17.3 이상", tuple(int(x) for x in V.VERSION.split(".")) >= (0, 17, 3))
 bad = [n for n, ok in checks if not ok]

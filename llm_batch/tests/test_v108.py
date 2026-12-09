@@ -617,7 +617,7 @@ try:
     bn = sx["by_name"]
     up = bn["U_PACK"]
     check("안쪽 정의: pack(1) 안의 구조체에서 안쪽 구조체·열거형·이름 있는 안쪽 타입의 배열까지 위치를 계산함(크기 21)",
-          up["ok"] and up["size"] == 21 and [(x["path"], x["off"], x["size"]) for x in up["nodes"]] ==
+          up["ok"] and up["size"] == 21 and [(x["path"], x["off"], x["size"]) for x in up["nodes"] if "[" not in x["path"]] ==   # (0.17.4) 칸마다 펼친 노드(aRow[k])는 따로 본다
           [("szId", 0, 4), ("stKey", 4, 6), ("stKey.nNo", 4, 4), ("stKey.sKind", 8, 2), ("eKind", 10, 4), ("aRow", 14, 6), ("szTail", 20, 1)])
     ua = bn["U_ANON"]
     check("이름 없는 안쪽 구조체(선언자 없음): 그 멤버가 바깥의 멤버로 들어감", ua["ok"] and ua["size"] == 10

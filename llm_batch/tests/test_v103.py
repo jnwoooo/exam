@@ -293,7 +293,9 @@ check("값으로 채우는 묶음(모두 같은 값): 문장 하나로", "struct
 llm_issues = [e for e in prompts if "pBuf + nPos" in e and "ParseVar" in e]
 check("남은 자리: 규칙이 위치를 확정하지 못한 접근(ParseVar)을 sLLM 에 보내고, 물음에 요청문과 기존 구조체의 필드 표를 넣음",
       m.n_edit >= 1 and llm_issues and "MES_BODY(크기 21): szTc[0..5) szLot[5..15) szQty[15..21)" in llm_issues[0]
-      and "기존 TC 구조체와 필드 접근 기반으로 개선한다" in llm_issues[0] and "새 포인터나 캐스팅을 추가하지 않는다" in llm_issues[0]
+      and "기존 TC 구조체와 필드 접근 기반으로 개선한다" in llm_issues[0]
+      and ("새 포인터나 캐스팅을 추가하지 않는다" in llm_issues[0]   # 0.17.3 까지
+           or "새 포인터 선언, 로컬 구조체 변수와 복사)과 그 밖의 캐스팅은 쓰지 않는다" in llm_issues[0])   # (0.17.4) 허용 방법(겹쳐 보기 → offsetof)을 정해 줌
       and "송수신 경계의 바이트 버퍼는 필요하면 유지" in llm_issues[0])
 check("남은 자리: 집계에 sLLM 수정 요청 2곳이 잡히고, 모델이 그대로 둔 곳은 규칙이 남긴 사유(위치 모름)와 함께 미수정으로 남음",
       "요청 ASK-1-1 [array_to_struct] 집계: " in r["log"] and "sLLM 수정 요청 2(보낸 것 2" in r["log"] and "-> sLLM 에 수정 요청" in r["scan"] and "| 2곳 |" in r["report"]

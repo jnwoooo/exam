@@ -236,7 +236,10 @@ sa = changed(ra, "Src/Proc.cpp")
 check("2. 관계 근거가 없는 버퍼(ParseHold)는 배치가 맞아도 바꾸지 않음",
       "memcpy(name, pBuf + 4, 10);" in func(sa or PROC, "ParseHold", "ParseDecl") and "offsetof" not in func(sa, "ParseHold", "ParseDecl"))
 check("2. 바꾸지 않은 버퍼는 후보와 보류 사유를 수동 검토에 남김",
-      any(i["status"] == "manual" and "ParseHold" in (i["title"] or "") and "보류: 위치·길이가 맞는 구조체 후보 MSG_HDR" in (i["note"] or "") for i in ra["issues"]))
+      any(i["status"] == "manual" and "ParseHold" in (i["title"] or "")
+          and ("보류: 위치·길이가 맞는 구조체 후보 MSG_HDR" in (i["note"] or "")   # 0.17.0~0.17.3 표기
+               or ("보류(관계 근거 없음)" in (i["note"] or "") and "구조체 MSG_HDR" in (i["note"] or "")))   # (0.17.4)
+          for i in ra["issues"]))
 check("2. 선언 관계(char buf[sizeof(MSG_HDR)])가 있으면 offsetof 로 바꿈",
       "offsetof(MSG_HDR, szName)" in func(sa, "ParseDecl", "ParseField"))
 check("2. 필드 단위 복사(pOut->szId 등 같은 위치·크기)가 있으면 offsetof 로 바꿈",
@@ -259,7 +262,8 @@ check("6. 전문 버퍼: 기존 필드 접근 활용(ph) 과 offsetof 치환을 
       row_buf and cells(row_buf)[3].startswith("2") and int(cells(row_buf)[4]) >= 2 and cells(row_buf)[7] == "1" and cells(row_buf)[2] == "0")
 check("6. 병렬 배열 묶음: 구조체 배열화로 셈",
       row_rec and int(re.match(r"\d+", cells(row_rec)[2]).group(0)) >= 1 and "struct BuildListRec" in sa)
-check("6. 보류 대상이 보고서에 후보와 함께 나옴", "ParseHold() 버퍼 pBuf: 후보 MSG_HDR" in sec)
+check("6. 보류 대상이 보고서에 후보와 함께 나옴", "ParseHold() 버퍼 pBuf: 후보 MSG_HDR" in sec   # 0.17.0~0.17.3 표기
+      or ("ParseHold() 버퍼 pBuf: 보류(관계 근거 없음)" in sec and "구조체 MSG_HDR" in sec))   # (0.17.4) 사유와 푸는 방법을 함께 적음
 check("6. 분석 프롬프트: 지역 병렬 배열도 array_to_struct 이고 modify 로 중복해 나누지 않는다는 설명과 예",
       "지역 병렬 배열" in V.ANALYZE_USER and "modify 로 한 번 더 나누지 않는다" in V.ANALYZE_USER and '"type": "array_to_struct", "instruction": "BuildList' in V.ANALYZE_USER)
 
@@ -295,7 +299,9 @@ check("3. 이름 + 제외 조건: ParseDecl 은 바꾸지 않고 ParseField 는 
 re_ = run("e", pkg, request=dict(REQ, common=["변수 이름은 헝가리안 표기를 따른다"]))
 check("3. 읽지 못한 조건: 기계적 변환을 하지 않고(요청 수정 0건) 후보로 남김",
       not [e for e in re_["edits"] if e["origin"] == "request"]
-      and any("보류: 요청 조건(변수 이름은 헝가리안 표기를 따른다)" in (i["note"] or "") for i in re_["issues"] if i["status"] == "manual"))
+      and any(("보류: 요청 조건(변수 이름은 헝가리안 표기를 따른다)" in (i["note"] or "")   # 0.17.0~0.17.3 표기
+               or "보류(조건을 읽지 못함): 요청 조건의 절 '변수 이름은 헝가리안 표기를 따른다'" in (i["note"] or ""))   # (0.17.4)
+              for i in re_["issues"] if i["status"] == "manual"))
 check("3. 보고서에 조건과 읽은 뜻(읽지 못함)이 나옴",
       ("| 변수 이름은 헝가리안 표기를 따른다 | 기계적 변환에 적용할 뜻을 읽지 못함(그 요청의 기계적 변환은 보류) |" in re_["report"]   # 0.17.0~0.17.2 표기
        or "| 변수 이름은 헝가리안 표기를 따른다 | '변수 이름은 헝가리안 표기를 따른다': 읽지 못함 → 그 요청의 기계적 변환은 보류 |" in re_["report"]))   # (0.17.3) 절마다
