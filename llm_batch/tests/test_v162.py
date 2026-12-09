@@ -252,11 +252,16 @@ pkg = os.path.join(work, "PKG162")
 V.write_bytes(os.path.join(pkg, "Src", "A.cpp"), SRC.replace("\n", "\r\n").encode("cp949"))
 
 
+GATE_OFF = os.path.join(work, "server_gate_off.json")          # (0.17.2) 이 시험은 sLLM 주소 없이 --compat-llm 3 으로 돈다: 연결 확인을 끈 서버 설정
+with open(GATE_OFF, "w", encoding="utf-8") as f:
+    json.dump({"limits": {"llm_gate": False}}, f)
+
+
 def run(scope, *extra):
     """한 범위로 돌리고 결과를 읽는다"""
     outb = os.path.join(work, "runs_" + scope)
     code, text = cli("run", "--package", pkg, "--from-vs", "2008", "--to-vs", "2022", "--to-cpp", "c++17", "--platform", "x64",
-                     "--no-compile", "--scope", scope, *extra, out=outb)
+                     "--no-compile", "--scope", scope, "--server-config", GATE_OFF, *extra, out=outb)
     runs = sorted(os.path.join(b, d) for b, ds, _f in os.walk(outb) for d in ds if re.match(r"^\d{8}_\d{6}", d))
     base = runs[-1] if runs else ""
 

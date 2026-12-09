@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.17.1"
+VERSION = "0.17.2"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -498,6 +498,8 @@ DEFAULT_SERVER = {
         "build_error_files": 3000,   # (0.16.4) 원본 컴파일 오류를 모으는 번역 단위 수의 상한(--compat-llm 3 이고 컴파일러가 있을 때). 0 이면 하지 않는다.
                                      # (0.16.22) 기본 300 -> 3000. 실행마다 --build-error-files N 으로 바꿀 수 있다(명령줄이 앞선다)
         "lib_check": 60,             # (0.16.4) dumpbin 으로 점검하는 .lib 수의 상한(Windows). 0 이면 하지 않는다
+        "llm_gate": True,            # (0.17.2) --compat-llm 3 이면 단계를 돌기 전에 sLLM 연결을 확인하고 닿지 않으면 멈춘다.
+                                     # false 면 확인하지 않는다(0.17.1 까지: 주소가 없거나 닿지 않으면 sLLM 대상은 수동 검토·대기로 간다)
         "sx_match": "relation",      # (0.17.0) 전문 버퍼에 기존 구조체를 대응시키는 근거. relation: 버퍼와 구조체의 선언·캐스팅·복사 관계(또는 요청의
                                      # struct, 요청문이 이름을 적은 구조체)가 있어야 바꾼다. layout: 위치·길이만 맞아도 바꾼다(0.16.23 까지의 동작). 요청의 match 가 앞선다
         "deprecation_scan": True,    # (0.16.1) Windows 에서 컴파일러로 CRT·SDK 헤더를 전처리해 사용 중단 목록을 모은다(설정 안내의 탐지에 더함). out/deprecation_scan.md
@@ -7618,6 +7620,42 @@ def llm_probe(llm_cfg):
     except Exception as e:
         LOGL.debug("서버 모델 목록 조회를 건너뜁니다: %s" % e)
         return None, []
+
+
+LLM_PING_USER = "연결 확인: OK 라고만 답하세요."               # (0.17.2) 연결 확인용 짧은 채팅의 물음(수정 요청과 구별한다)
+
+
+def llm_connect_check(llm_cfg):
+    """(0.17.2) sLLM 에 실제로 닿는지 짧게 확인한다. 돌려주는 값: (닿음, 설명 글)
+    1) 모델 목록(/models)을 묻는다: 응답이 오면 닿음(설정한 모델이 목록에 없으면 설명에 적는다. 별칭을 쓰는 중계 서버가 있어 멈추지는 않는다).
+       401·403 은 키 거부, 연결 오류·시간 초과·5xx 는 닿지 않음. 501(GET 을 받지 않는 서버)은 서버가 응답했으므로 닿음.
+    2) 404·405(이 주소에 모델 목록이 없음: 주소의 경로가 틀렸을 수 있다)면 출력 몇 토큰짜리 채팅 한 번으로 확인한다."""
+    ep = str(llm_cfg.get("endpoint") or "").rstrip("/")
+    note = ""
+    try:
+        req = urllib.request.Request(ep + "/models", headers=_llm_headers(llm_cfg))
+        with _NO_PROXY_OPENER.open(req, timeout=min(15, int(llm_cfg.get("timeout_sec") or 15))) as r:
+            data = json.loads(r.read().decode("utf-8", "replace") or "{}")
+        ids = [str(x.get("id")) for x in (data.get("data") or []) if isinstance(x, dict) and x.get("id")]
+        if not ids or llm_cfg.get("model") in ids:
+            return True, "모델 목록 응답(%s)" % ("모델 %s 있음" % llm_cfg.get("model") if ids else "목록 비어 있음")
+        return True, "모델 목록 응답. 단 설정한 모델(%s)이 목록에 없음(서버 목록: %s). 이름이 틀리면 호출이 실패한다" % (llm_cfg.get("model"), ", ".join(ids[:5]))
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            return False, "HTTP %d: sLLM 키가 없거나 거부됨(server.json 의 llm.api_key, llm.api_key_header·api_key_prefix 확인)" % e.code
+        if e.code == 501:
+            return True, "서버 응답(HTTP 501: 모델 목록 요청을 받지 않는 서버)"
+        if e.code not in (404, 405):
+            return False, "모델 목록 요청이 HTTP %d %s 로 실패" % (e.code, e.reason)
+        note = "이 주소에 모델 목록이 없음(HTTP %d). " % e.code
+    except Exception as e:                                     # 연결 거부, 이름 풀이 실패, 시간 초과 등
+        reason = getattr(e, "reason", None) or e
+        return False, "서버에 닿지 않음(%s: %s)" % (type(e).__name__, str(reason)[:200])
+    ping = dict(llm_cfg, max_output_tokens=8, timeout_sec=min(60, int(llm_cfg.get("timeout_sec") or 60)))
+    ok, body, _ms, _info = llm_chat(ping, "연결 확인", LLM_PING_USER)
+    if ok:
+        return True, note + "짧은 채팅 응답 받음"
+    return False, note + "짧은 채팅 실패: " + " ".join(str(body).split())[:300]
 
 
 def llm_chat(llm_cfg, system, user):
@@ -25632,6 +25670,32 @@ def _trace_summary(ctx, why):
     return "\n".join(L) + "\n"
 
 
+def _llm_gate(ctx, plan, skip=()):
+    """(0.17.2) --compat-llm 3 이고 sLLM 을 쓰는 실행이면 단계를 돌기 전에 sLLM 연결을 확인한다. 돌려주는 값: 실패 설명(통과·대상 아님이면 빈 글)
+    대상 아님: --no-llm, --dry-run(탐지만, sLLM 을 부르지 않음), 계획에 S5·S6 이 없는 실행, --compat-llm 2 이하, 서버 설정 limits.llm_gate: false.
+    주소가 없으면 실패(설정 누락). 결과는 로그와 meta(llm_gate)에 남긴다."""
+    if compat_level(ctx) < 3 or ctx.opts.get("no_llm") or ctx.dry_run or not [s for s in ("S5", "S6") if s in plan and s not in skip]:
+        return ""
+    if not ctx.cfg["limits"].get("llm_gate", True):            # 서버 설정 limits.llm_gate: false 면 확인하지 않는다
+        LOGM.info("sLLM 연결 확인을 건너뜁니다(서버 설정 limits.llm_gate: false)")
+        return ""
+    llm = ctx.cfg["llm"]
+    if not str(llm.get("endpoint") or "").strip():
+        why = "sLLM 주소가 없음(--llm-endpoint, 환경변수 %s, server.json 의 llm.endpoint 가운데 하나로 준다)" % ENV_LLM_ENDPOINT
+        ctx.store.set_meta("llm_gate", {"ok": False, "why": why})
+        return why
+    t0 = time.time()
+    ok, why = llm_connect_check(llm)
+    if not ok:                                                 # 잠깐 끊긴 것일 수 있어 3초 뒤 한 번 더
+        time.sleep(3)
+        ok, why = llm_connect_check(llm)
+    ctx.store.set_meta("llm_gate", {"ok": ok, "why": why, "endpoint": llm.get("endpoint"), "sec": round(time.time() - t0, 1)})
+    if ok:
+        LOGM.info("sLLM 연결 확인: %s (%s, %.1f초)" % (llm.get("endpoint"), why, time.time() - t0))
+        return ""
+    return "%s — %s" % (llm.get("endpoint"), why)
+
+
 def run_pipeline(ctx, plan):
     """S0~S9 를 차례로 돈다. 단계 하나가 끝날 때마다 meta(stages_done)에 적는다(끝난 실행인지를 --retry 가 본다).
     (0.14.0) 재처리 실행(ctx.retry)은 기준 실행의 S0~S4 결과(스냅샷, 탐지, 규칙 수정, 도구)를 그대로 쓰고 S5 부터 돈다.
@@ -25655,6 +25719,14 @@ def run_pipeline(ctx, plan):
     st.set_meta("failed_stage", "")
     t_all = time.time()
     _trace_env(ctx, plan, skip)
+    gate = _llm_gate(ctx, plan, skip)                          # (0.17.2) --compat-llm 3: sLLM 에 닿는지 단계를 돌기 전에 확인한다
+    if gate:
+        LOGM.error("sLLM 연결 확인 실패: %s" % gate)
+        LOGM.error("작업을 시작하지 않고 멈춥니다(--compat-llm 3 은 sLLM 을 씁니다). 서버·주소·키를 확인한 뒤(vupdate llmcheck 로 점검) 다시 실행하거나, "
+                   "sLLM 없이 돌리려면 --compat-llm 2 이하 또는 --no-llm 을 줍니다")
+        st.set_meta("failed_stage", "sLLM 연결 확인")
+        _trace_finish(ctx, "sLLM 연결 확인 실패")
+        return EXIT_FAIL
     for sid in plan:
         if sid in skip:
             continue
@@ -26601,7 +26673,7 @@ def _selftest_v050(work, check):
     write_bytes(os.path.join(pkg, "Legacy", "Keep.cpp"), "\r\n".join(old[:3] + ["}", ""]).encode("cp949"))
     exc = os.path.join(work, "exceptions.json")
     write_text(exc, json.dumps({"rules_off": ["R-T3-GETVERSIONEX"], "skip": [{"path": "Legacy/*", "rules": ["R-T2-MAKE-PAIR"]}]}))
-    ctx = _make_ctx(_selftest_ns(work, pkg, "", exceptions=exc, disable_rule=["R-T3-OSVER-GLOBALS"]))
+    ctx = _make_ctx(_selftest_ns(work, pkg, "", exceptions=exc, disable_rule=["R-T3-OSVER-GLOBALS"], no_llm=True))   # (0.17.2) sLLM 없이 도는 시험(주소 없음이면 연결 확인에서 멈춘다)
     _selftest_llm_defaults(ctx)
     try:
         run_pipeline(ctx, [s for s, _n in STAGES])
@@ -26704,7 +26776,7 @@ def _selftest_v040(work, check):
     check("설정 흡수: 키워드 매크로는 코드를 그대로 두고 설정 항목으로 냄",
           "#define for if (0) {} else for" in txt and "_ALLOW_KEYWORD_MACROS" in settings)
     check("공통 요청이 모든 수정 요청과 보고서에 들어감",
-          srv.prompts and all("[공통 요청]" in p and "주석의 문구는 바꾸지 않는다" in p for p in srv.prompts)
+          srv.prompts and all("[공통 요청]" in p and "주석의 문구는 바꾸지 않는다" in p for p in srv.prompts if p != LLM_PING_USER)   # (0.17.2) 연결 확인 물음은 수정 요청이 아니다
           and "주석의 문구는 바꾸지 않는다" in report)
     check("sLLM 이 고치지 않은 지점은 수정됨으로 치지 않고 수동 검토로 보냄",
           "SetWindowLongPtr(h, GWLP_USERDATA, (LONG_PTR)p);" in txt and "gets(buf);" in txt
@@ -27133,7 +27205,9 @@ def build_parser():
                         "규칙이 고치지 못한 것은 수동 검토 목록에 올린다. 2: 1 에 더해, 선언을 읽어 판정하는 기계적 변환까지 한다"
                         "(같은 함수의 char 지역 배열에 쓰는 strcpy, strcat, sprintf 를 보안 CRT 함수로. sLLM 을 쓰지 않는다). "
                         "3: 2 에 더해, 기계적 변경 뒤에 남은 항목을 sLLM 의 판단에 맡긴다(고치지 않으면 컴파일되지 않는 것: 없어진 gets, x64 의 SetWindowLong 등. "
-                        "그리고 남은 사용 중단 경고 줄: 보안 CRT, Winsock). 3(기본, 0.16.2) 은 호출이 늘 수 있다. sLLM 주소가 없으면 그 항목은 수동 검토로 간다. "
+                        "그리고 남은 사용 중단 경고 줄: 보안 CRT, Winsock). 3(기본, 0.16.2) 은 호출이 늘 수 있다. "
+                        "(0.17.2) 3 이면 단계를 돌기 전에 sLLM 에 닿는지(주소, 키, 모델 목록 또는 짧은 채팅) 확인하고, 닿지 않으면 작업을 시작하지 않고 멈춘다(종료 코드 2). "
+                        "--no-llm, --dry-run 은 확인하지 않는다. "
                         "(0.16.16~0.16.21) 어느 단계든 바꾼 뒤 동작이 같다고 확인하지 못한 자동 변경은 하지 않고 사유와 함께 수동 검토로 둔다"
                         "(호출 대상이 CRT 함수인지 불확실한 strcpy 등, snprintf·C99 수학 매크로, ODBC 드라이버 이름, MSVC 가 컴파일하지 않거나 다른 플랫폼용으로 "
                         "보이는 전처리 분기 안의 코드 등)")

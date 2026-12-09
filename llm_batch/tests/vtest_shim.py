@@ -40,6 +40,7 @@ except ImportError:
 def _legacy(ctx, args):
     ctx.cfg["limits"]["build_error_files"] = 0                  # (0.16.4) 옛 시험은 원본 컴파일 오류의 sLLM 처리(B안) 없이 돈다(test_v164 가 본다)
     ctx.cfg["limits"]["sx_match"] = "layout"                   # (0.17.0) 옛 시험은 배치 일치만으로 구조체를 고르던 동작으로 돈다(관계 근거 요구는 test_v170 가 본다)
+    ctx.cfg["limits"]["llm_gate"] = False                       # (0.17.2) 옛 시험은 sLLM 주소 없이 돌며 sLLM 대상을 수동 검토로 보내던 동작을 본다(연결 확인은 test_v172 가 본다)
     if getattr(args, "compat_llm", None) is None and not getattr(args, "retry", None):   # (0.16.2) 옛 시험은 옛 기본(--compat-llm 1)으로
         ctx.opts["compat_llm"] = 1
         ctx.env["compat"] = 1
