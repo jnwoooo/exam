@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.17.5"
+VERSION = "0.17.6"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -491,6 +491,7 @@ DEFAULT_SERVER = {
         "tally_log_notes": 8,        # 집계: run.log 에 적는 미수정·오류 비고의 수(단계마다, 의도마다. 전체는 보고서와 out/ask_trace.md 에 있다)
         "decl_change_check": True,   # 선언을 없앴는데 다른 줄에서 쓰이거나, 이미 있는 이름을 다시 선언한 수정을 기각한다
         "unused_decl_check": True,   # (0.17.5) 새로 선언하고 어디에서도 쓰지 않는 변수(기본 타입·포인터·구조체)를 넣은 수정을 기각한다
+        "revert_ineffective": True,  # (0.17.6) 빌드 오류를 고친 수정이 효과가 없으면(같은 오류가 같은 자리에 남음) 되돌린다. 되돌려 새 오류가 생기면 둔다
         "size_arg_check": True,      # 새로 쓴 sizeof(이름) 의 이름이 포인터로 확정되면 기각한다
         "rule_candidate_min": 3,     # 보고서의 규칙 후보: sLLM 이 같은 수정을 이 횟수 이상 했을 때 알린다
         "chunk_head_lines": 25,      # 뒤 조각에 참고로 붙이는 함수 앞부분 줄 수
@@ -9841,7 +9842,10 @@ def build_error_recheck(ctx):
     for (f_, c_, mk_, t_), lns in tulocs.items():
         loc_idx.setdefault((f_, c_, t_), []).extend((ln, mk_) for ln in lns)
     left, notdone, marked, noted = [], [], set(), set()
-    for tu, items in by_tu.items():
+    sure_ids, tu_cnt, tus_of = set(), {}, {}                  # (0.17.6) 같은 자리에 같은 오류가 남았다고 줄 글로 확정한 이슈, 번역 단위의 진단 수, 이슈 -> 번역 단위
+
+    def cl_tu(tu):
+        """번역 단위 하나를 결과본으로 컴파일한다. (돌았는가, 진단, 사유)"""
         src = os.path.join(merged, *tu.split("/"))
         temp = not os.path.isfile(src)
         ran, diags, why = False, [], ""
@@ -9863,6 +9867,20 @@ def build_error_recheck(ctx):
                     os.remove(src)
                 except OSError:
                     pass
+        return ran, diags, why
+
+    def dg_count(tu, diags):
+        """진단을 (파일, 코드) 로 센다(되돌린 뒤 새 오류가 생겼는지 견줄 때)"""
+        src = os.path.join(merged, *tu.split("/"))
+        return collections.Counter((_pkg_rel_merged(ctx, dg["file"], os.path.dirname(src), merged, real) or dg["file"], dg["code"]) for dg in diags)
+
+    for tu, items in by_tu.items():
+        src = os.path.join(merged, *tu.split("/"))
+        ran, diags, why = cl_tu(tu)
+        if ran:
+            tu_cnt[tu] = dg_count(tu, diags)
+            for r, _e in items:
+                tus_of.setdefault(r["id"], set()).add(tu)
         if not ran:                                            # (0.16.6) 재확인하지 못함을 남긴다. (0.16.7) 번역 단위마다(이슈에 한 번씩)
             short = " ".join(str(why).split())[:80]
             for r, e in items:
@@ -9898,6 +9916,7 @@ def build_error_recheck(ctx):
                     if ln not in sure_lines and not unexplained:
                         continue
                     if ln in sure_lines:
+                        sure_ids.update(r["id"] for r in rs)  # (0.17.6) 되돌릴 수 있는 이슈(자리로 확정)
                         why2 = "고친 뒤에도%s 같은 오류(%s)가 이 자리에 남음(메시지가 바뀌었어도 같은 자리·같은 코드면 남은 것으로 본다)" % (where, code)
                     else:
                         why2 = ("%s 같은 오류(%s) %d건이 원본의 어느 자리에서 온 것인지 가리지 못함. 확인 필요" % (where.strip(), code, unexplained)).strip()
@@ -9965,6 +9984,8 @@ def build_error_recheck(ctx):
             where = "" if len(by_tu) == 1 else " 번역 단위 %s 에서" % tu
             why2 = ("고친 뒤에도%s 같은 오류(%s)가 남음" % (where, code0)) if pick is sure else \
                 ("%s 같은 오류(%s) %d곳 가운데 %d곳이 남았는데 어느 곳인지 가리지 못함. 모두 확인 필요" % (where.strip() or "", code0, len(its), extra)).strip()
+            if pick is sure:                                   # (0.17.6) 고치기 전 줄 글이 그대로 남은 곳: 되돌릴 수 있다
+                sure_ids.update(r["id"] for r, _e in sure)
             for r, e in pick:
                 if r["id"] in marked:
                     continue                                   # 다른 번역 단위에서 이미 수동으로 돌렸다
@@ -9973,8 +9994,16 @@ def build_error_recheck(ctx):
                             (why2 + ". 고친 글은 새 오류가 없어 그대로 두었다", r["id"]))
                 left.append((r["path"], r["line"], e["code"]))
     ctx.store.commit()
+    reverted, kept = [], []
+    if sure_ids and ctx.cfg["limits"].get("revert_ineffective", True):
+        reverted, kept = _revert_ineffective(ctx, sure_ids, tus_of, tu_cnt, cl_tu, dg_count)
     p = ctx.p("out", "build_errors.md")
     add = ""
+    if reverted:                                               # (0.17.6) 효과 없는 수정을 되돌린 것
+        LOG8.warn("고친 뒤에도 같은 오류가 같은 자리에 남은 수정 %d건을 되돌림(효과 없음)" % len(reverted))
+        add += "\n## 효과 없어 되돌린 수정(같은 오류가 같은 자리에 남음)\n\n" + "\n".join(_table(["파일", "수정 레코드", "이슈", "되돌린 글(앞부분)"], reverted)) + "\n"
+    if kept:
+        add += "\n## 효과가 없지만 그대로 둔 수정\n\n" + "\n".join(_table(["파일", "수정 레코드", "사유"], kept)) + "\n"
     if left:
         LOG8.warn("원본 컴파일 오류 가운데 고친 뒤에도 남은 것(또는 가리지 못한 것) %d건(수동 검토로)" % len(left))
         add += "\n## 고친 뒤에도 남은 오류(수동 검토)\n\n" + "\n".join(_table(["파일", "줄", "코드"], left)) + "\n"
@@ -9984,9 +10013,76 @@ def build_error_recheck(ctx):
     if add:
         old = read_bytes(p).decode("utf-8") if os.path.isfile(p) else ""
         write_text(p, old + add)
-    ctx.store.set_meta("build_errors_recheck", {"left": len(left), "not_rechecked": len(notdone)})
+    ctx.store.set_meta("build_errors_recheck", {"left": len(left), "not_rechecked": len(notdone), "reverted": len(reverted), "kept_ineffective": len(kept)})
     ctx.build_err_left = left
     return []
+
+
+def _revert_ineffective(ctx, sure_ids, tus_of, tu_cnt, cl_tu, dg_count):
+    """(0.17.6) 고친 뒤에도 같은 오류가 같은 자리에 남은 이슈(sure_ids)만 고친 수정을 되돌린다.
+    수정이 덮은 이슈(고치기 전 줄 글이 수정 전 글에 든 이슈. 찾지 못하면 그 수정의 이슈 모두)가 모두 sure_ids 일 때만 되돌린다(다른 이슈도 고친 수정은 둔다).
+    되돌린 결과본으로 그 번역 단위들을 다시 컴파일해, (파일, 코드)마다 진단이 늘지 않을 때만 확정한다. 늘면 모두 원래대로 두고 사유를 적는다.
+    돌려주는 값: (되돌린 [(파일, 수정 id, 이슈 id들, 글)], 그대로 둔 [(파일, 수정 id, 사유)])"""
+    st = ctx.store
+    rows = st.q("SELECT id, path, status, before, issue_ids FROM edits WHERE status IN (%s)" % ",".join("?" * len(_LIVE)), _LIVE)
+    cand, kept = [], []
+    for r in rows:
+        iids = [int(x) for x in str(r["issue_ids"] or "").split(",") if x.strip().isdigit()]
+        if not iids or not (set(iids) & sure_ids):
+            continue
+        try:                                                   # 이 수정이 덮은 이슈: 고치기 전 줄 글이 수정 전 글에 든 것
+            lines = get_doc(ctx, r["path"]).text.split("\n")
+            bef = " ".join((r["before"] or "").split())
+            cov = [x["id"] for x in st.q("SELECT id, line FROM issues WHERE id IN (%s)" % ",".join(str(i) for i in iids))
+                   if 0 < (x["line"] or 0) <= len(lines) and lines[x["line"] - 1].strip() and " ".join(lines[x["line"] - 1].split()) in bef] or iids
+        except Exception:
+            cov = iids
+        if set(cov) <= sure_ids:
+            cand.append((r, cov))
+        else:
+            kept.append((r["path"], r["id"], "일부만 효과: 같은 수정이 다른 이슈(%s)도 고쳐 되돌리지 않음" % ", ".join(str(i) for i in sorted(set(cov) - sure_ids))))
+    if not cand:
+        return [], kept
+    paths = sorted({r["path"] for r, _c in cand})
+    tus = sorted({tu for _r, cov in cand for i in cov for tu in tus_of.get(i, ())})
+    for r, _c in cand:
+        st.x("UPDATE edits SET status='rejected', note=? WHERE id=?", ("효과 없음: 고친 뒤에도 같은 오류가 같은 자리에 남아 되돌림", r["id"]))
+
+    def rebuild():
+        for rel in paths:
+            d, text, _bad = build_merged(ctx, rel)
+            changed = write_merged(ctx, rel, d, text)
+            if not changed:
+                st.x("UPDATE files SET status='변경없음' WHERE path=? AND status IN ('변경됨','부분수정')", (rel,))
+    rebuild()
+    worse = []
+    for tu in tus:                                             # 되돌린 결과본으로 다시 컴파일: 진단이 늘면 되돌리지 않는다
+        ran, diags, why = cl_tu(tu)
+        if not ran:
+            worse.append("%s 를 다시 컴파일하지 못함(%s)" % (tu, " ".join(str(why).split())[:60]))
+            continue
+        now, before = dg_count(tu, diags), tu_cnt.get(tu, collections.Counter())
+        more = ["%s %s" % k for k, n in now.items() if n > before.get(k, 0)]
+        if more:
+            worse.append("%s 에서 새 오류(%s)" % (tu, ", ".join(more[:3])))
+    if worse:                                                  # 원래대로: 수정을 살리고 결과본을 다시 만든다
+        for r, _c in cand:
+            st.x("UPDATE edits SET status=?, note=NULL WHERE id=?", (r["status"], r["id"]))
+        rebuild()
+        st.x("UPDATE files SET status='변경됨' WHERE path IN (%s) AND status='변경없음'" % ",".join("?" * len(paths)), paths)
+        st.commit()
+        why = "; ".join(worse)[:200]
+        return [], kept + [(r["path"], r["id"], "되돌리면 %s. 효과는 없지만 그대로 둠" % why) for r, _c in cand]
+    out = []
+    for r, cov in cand:
+        for i in cov:
+            cur = st.q("SELECT note FROM issues WHERE id=?", (i,))
+            note0 = (cur[0]["note"] if cur else "") or ""
+            st.x("UPDATE issues SET note=? WHERE id=?", ((note0.replace(". 고친 글은 새 오류가 없어 그대로 두었다", "")
+                                                          + ". 효과 없는 수정(레코드 %d)을 되돌림(원래 코드)" % r["id"])[:600], i))
+        out.append((r["path"], r["id"], ", ".join(str(i) for i in cov), " ".join((r["before"] or "").split())[:60]))
+    st.commit()
+    return out, kept
 
 
 def _orig_to_merged_ranges(ctx, rel, merged):
@@ -11664,6 +11760,7 @@ class _SxFn:
         self.rows, self.why, self.overlays, self.stride, self.bufs = [], {}, [], {}, {}
         self.ints, self.assigned, self._decls, self.dead = set(), {}, {}, set()
         self.multi_decl = {}                                   # (0.17.4) 이 함수에서 따로 두 번 이상 선언한 같은 이름: {이름: [선언 줄]}
+        self.pick = {}                                         # (0.17.6) 같은 이름을 선언별로 나눠 볼 때 고른 선언: {이름: 함수 안 선언의 순번(0부터)}
         self.is_c = d.rel.lower().endswith(".c")              # C 파일에는 참조 인자가 없다(함수가 인자를 바꾸지 못한다. 매크로는 바꿀 수 있다)
         head = self.s[blk["head"]:blk["open"]]
         op = head.find("(")
@@ -11682,7 +11779,9 @@ class _SxFn:
             return self._decls[name]
         info, out = find_decl(self.s, self.blk["close"] - 1, name), None
         seen = self._inner_decls(name, info)                   # (0.17.4) 블록 안에서 따로 선언한 같은 이름(함수 끝에서 거꾸로 찾으면 닫힌 블록 안이라 보이지 않는다)
-        if len(seen) > 1:                                      # 선언이 둘 이상: 이름 하나로 묶어 분석하지 않는다(부르는 쪽이 보류한다)
+        if len(seen) > 1 and name in self.pick and self.pick[name] < len(seen):   # (0.17.6) 선언별로 나눠 보는 분석: 고른 선언을 쓴다
+            info = seen[sorted(seen)[self.pick[name]]]
+        elif len(seen) > 1:                                    # 선언이 둘 이상: 이름 하나로 묶어 분석하지 않는다(부르는 쪽이 나눠 보거나 보류한다)
             self.multi_decl[name] = [_decl_line(self.d, self.s, p) for p in sorted(seen)]   # (0.17.5) 선언이 있는 줄(앞 문장의 줄이 아니라)
             info = None
         elif seen and not (info and info["kind"] in ("local", "param")):
@@ -11696,6 +11795,14 @@ class _SxFn:
                     out.update(type=p["type"], ptr=x["ptr"], dims=x["dims"])
         self._decls[name] = out
         return out
+
+    def decl_ordinal(self, name, pos):
+        """(0.17.6) pos 에서 보이는 name 의 선언이 이 함수의 몇 번째 선언인가(0부터). 이 함수의 지역 선언이 아니면 None"""
+        x = find_decl(self.s, pos, name)
+        if not x or x["kind"] not in ("local", "param"):
+            return None
+        order = sorted(self._inner_decls(name, find_decl(self.s, self.blk["close"] - 1, name)))
+        return order.index(x["pos"]) if x["pos"] in order else None
 
     def _inner_decls(self, name, info):
         """(0.17.4) 이 함수에서 name 의 선언 위치들 {위치: 선언 정보}. 선언자처럼 보이는 자리(많아야 40곳)마다 그 문장 뒤에서 보이는 선언을 찾는다."""
@@ -13238,9 +13345,12 @@ def _sx_offset_verify(ctx, f, buf, plan):
     if len(same2) != len(same):
         return "바꾼 결과에서 함수를 다시 찾지 못함"
     fn2 = _SxFn(ctx, d2, same2[k], fn.sx)
+    fn2.pick = dict(getattr(fn, "pick", {}) or {})            # (0.17.6) 선언별로 나눈 버퍼면 같은 선언을 골라 다시 읽는다
     fn2.run(blocks2)
     old = [r for r in fn.rows if r["buf"] == buf]
     new = [r for r in fn2.rows if r["buf"] == buf]
+    if buf in fn2.pick:                                        # 고른 선언이 보이는 접근만 견준다
+        new = [r for r in new if fn2.decl_ordinal(buf, r["pos"]) == fn2.pick[buf]]
     sig = lambda r: (r["dir"], r["off"], r["len"], r["call"])
     if len(old) != len(new):
         return "다시 읽은 접근 수가 다름(%d -> %d)" % (len(old), len(new))
@@ -13728,6 +13838,28 @@ def _sx_field_table(rows):
 
 
 # ---- 요청 하나를 처리한다
+def _sx_units(ctx, f, fn, buf):
+    """(0.17.6) 버퍼 하나를 처리할 단위들 [(f, fn, 선언 표기)]. 보통은 그대로 하나다.
+    같은 이름이 이 함수에서 따로 여러 번 선언됐으면(fn.multi_decl) 접근마다 보이는 선언으로 나눠, 선언마다 그 선언을 고른 분석(fn.pick)을 다시 돌린다.
+    어느 선언인지 정하지 못한 접근이 하나라도 있으면 나누지 않고 그대로 하나를 돌려준다(부르는 쪽이 보류한다)."""
+    if buf not in fn.multi_decl:
+        return [(f, fn, "")]
+    rows = [r for r in fn.rows if r["buf"] == buf]
+    ords = [fn.decl_ordinal(buf, r["pos"]) for r in rows]
+    if not rows or any(o is None for o in ords):
+        return [(f, fn, "")]
+    out = []
+    blocks = fn.d.get_blocks()
+    for k in sorted(set(ords)):
+        g = _SxFn(ctx, fn.d, fn.blk, fn.sx)
+        g.pick = {buf: k}
+        g.run(blocks)
+        g.rows = [r for r in g.rows if r["buf"] != buf or g.decl_ordinal(buf, r["pos"]) == k]
+        g.multi_decl.pop(buf, None)
+        out.append((dict(f, fn=g, plans={}), g, "(%d줄 선언)" % fn.multi_decl[buf][k] if k < len(fn.multi_decl[buf]) else ""))
+    return out
+
+
 def _sx_hit(targets, rel, func, names):
     """요청의 targets 에 해당하는가. targets 가 비면 전부다. 파일 패턴(Src/Net/*), 함수 이름, 버퍼·배열·구조체 이름을 받는다."""
     if not targets:
@@ -13887,199 +14019,211 @@ def _sx_request(ctx, ft, files):
             for o in fn.overlays:
                 bump("base", "이미 구조체 필드로 접근(유지)", o["uses"])
             f["plans"] = f.get("plans") or {}
-            for buf in sorted(fn.bufs):
-                if not _sx_hit(targets, f["rel"], f["func"], [buf] + [o["type"] for o in fn.overlays]):
-                    continue
-                cw = _cond_target_why(cond, f["rel"], f["func"], [buf] + [o["type"] for o in fn.overlays if o["buf"] == buf])   # (0.17.0) 공통 조건으로 후보를 가른다
-                if not cw and cond["keep_struct"]:          # (0.17.3) 선언 타입과 필드를 확인한 버퍼만 '이미 구조체'다(분석상 member 에는 선언을 찾지 못한 버퍼도 있다)
-                    own_e, own_n = _sx_owner_field(fn, buf)
-                    if own_e is not None:
-                        cw = "요청 조건: 이미 구조체 %s 의 필드 %s 인 버퍼는 바꾸지 않음" % (own_e["names"][-1], own_n["path"])
-                if not cw and buf in fn.multi_decl:            # (0.17.4) 블록마다 따로 선언한 같은 이름: 하나로 묶어 분석하면 크기·위치가 섞인다
-                    cw = ("보류(같은 이름의 다른 버퍼): %s 가 이 함수에서 따로 %d번 선언됨(줄 %s). 선언마다 크기와 쓰임이 달라 하나로 분석하지 않음"
-                          "(바꾸지 않고 sLLM 에도 보내지 않음. 이름을 달리하거나 선언별로 사람이 확인)"
-                          % (buf, len(fn.multi_decl[buf]), ", ".join(str(x) for x in fn.multi_decl[buf][:6])))
-                    stat.setdefault("hold", []).append("%s %s() 버퍼 %s: %s" % (f["rel"], f["func"], buf, cw))
-                if not cw:                                     # (0.17.3) SQL 문을 조립하는 문자열 버퍼는 전문이 아니다(구조체 대응·sLLM 대상에서 뺀다)
-                    sql_ev = _sx_sql_buffer(fn, buf)
-                    if sql_ev:
-                        cw = "SQL 문을 조립하는 버퍼(전문 아님. 근거 %s)" % sql_ev
-                if cw:
-                    bump("left", cw.split("(")[0])
-                    stat["where"].append("%s %s() 버퍼 %s: %s" % (f["rel"], f["func"], buf, cw))
-                    if cw.startswith("보류(같은 이름의 다른 버퍼)"):   # (0.17.5) 사람이 볼 것이라 수동 검토 목록에도 올린다(조건으로 뺀 것·SQL 버퍼는 올리지 않는다)
-                        rs = [r for r in fn.rows if r["buf"] == buf]
-                        if rs:
-                            manual(f["rel"], rs[0]["a"], rs[0]["line"], "요청사항: 전문 버퍼 %s 의 위치 접근 %d곳을 바꾸지 않음(%s 함수)" % (buf, len(rs), f["func"]),
-                                   " ".join(d.text[slice(*d.line_span(rs[0]["line"]))].split())[:100],
-                                   "%s. 해당 줄 %s" % (cw, ", ".join(str(r["line"]) for r in rs[:12]) + (" 외" if len(rs) > 12 else "")))
-                    continue
-                plan = _sx_plan_buffer_safe(ctx, f, buf, opts, _sx_view(ctx, sx, f["rel"]))
-                if cond["unknown"] and plan["edits"]:          # (0.17.0) 읽지 못한 조건이 있다: 기계적 변환을 하지 않고 후보로 남긴다
-                    why_u = ("보류(조건을 읽지 못함): 요청 조건의 절 '%s' 의 뜻을 도구가 정하지 못해 기계적 변환을 하지 않음. 대응한 구조체 %s 는 후보로 남김. "
-                             "그 절을 코드 이름 + 제외/만 꼴로 쓰거나 빼면 바꾼다" % (" / ".join(cond["unknown"])[:160], plan["struct"] or "-"))
-                    for r in plan["rows"]:
-                        if r["out"] == "변환":
-                            r["out"], r["mode"] = why_u, ""
-                    plan.update(edits=[], hold=True, why=why_u, cands=[plan["struct"]] + [c for c in plan["cands"] if c != plan["struct"]] if plan["struct"] else plan["cands"])
-                    plan["struct"] = ""
-                if cond["comment"] and plan["edits"]:          # (0.17.0) 주석을 건드리는 수정은 뺀다(한 덩어리로 넣는 계획이면 전부)
-                    cs_ = comment_spans(fn.d.text)
-                    hit_c = [x for x in plan["edits"] if any(max(x[0], a) < min(x[1], b) for a, b in cs_)]
-                    if hit_c:
-                        drop = plan["edits"] if plan["atomic"] else hit_c
-                        spans_c = {(x[0], x[1]) for x in drop}
-                        for r in plan["rows"]:
-                            if r["out"] == "변환" and ((r["a"], r["b"]) in spans_c or plan["atomic"]):
-                                r["out"], r["mode"] = "요청 조건(주석은 바꾸지 않음)에 걸려 바꾸지 않음", ""
-                        plan["edits"] = [x for x in plan["edits"] if x not in drop]
-                f["plans"][buf] = plan
-                d = fn.d
-                bump("target", "문장", len(plan["rows"]))
-                edits = plan["edits"]
-                if any(x[3] == "offset" for x in edits) and apply_on:   # (0.11.0) 바꾼 결과를 다시 읽어 접근표가 같은지 보고, offsetof 에 쓸 stddef.h 를 챙긴다
-                    try:
-                        bad_v = _sx_offset_verify(ctx, f, buf, plan)
-                    except Exception as ex:
-                        bad_v = "다시 읽다 오류(%s)" % type(ex).__name__
-                    if not bad_v and any("offsetof" in x[2] for x in edits) and not inc_done.get(f["rel"]):
-                        if _sx_stddef_seen(ctx, f["rel"]):
-                            inc_done[f["rel"]] = "seen"
-                        else:
-                            ip = _sx_include_at(d, fn.blk["head"])
-                            clash = _std_name_clash(ctx, f["rel"], "stddef.h")
-                            if clash:
-                                bad_v = "offsetof 를 쓰려면 stddef.h 가 필요한데, 이 파일(또는 include 하는 패키지 헤더)이 직접 정의한 %s 와 겹칠 수 있어 넣지 않음" % ", ".join(clash)
-                            elif ip is None or not free(f["rel"], ip, ip):
-                                bad_v = "offsetof 를 쓰려면 stddef.h 가 필요한데 include 를 넣을 자리를 찾지 못함(#if 밖의 #include 줄이 없음)"
-                            else:
-                                put(f["rel"], d, ip, ip, "#include <stddef.h>\n", "요청사항: offsetof 를 쓰려고 stddef.h 를 include",
-                                    "offsetof 치환: stddef.h 를 include(offsetof 가 정의된 표준 헤더)", "보조(include 추가)")
-                                inc_done[f["rel"]] = "added"
-                    if bad_v:
-                        for r in plan["rows"]:
-                            if r["out"] == "변환" and r["mode"] == "offset":
-                                r["out"], r["mode"] = "바꾼 결과를 다시 읽은 검사에서 걸려 바꾸지 않음: " + bad_v, ""
-                        edits = [x for x in edits if x[3] != "offset"]
-                    else:
-                        lc = layout.setdefault(f["rel"], [])
-                        for c in plan.get("checks") or []:
-                            if c not in lc:
-                                lc.append(c)
-                if apply_on and edits and plan["atomic"] and not all(free(f["rel"], a, b) for a, b, _n, _w, _m in edits[:2 if plan["mode"] == "local_copy" else 1]):
-                    for r in plan["rows"]:
-                        if r["out"] == "변환":
-                            r["out"], r["mode"] = "다른 수정과 범위가 겹쳐 선언을 넣지 못함", ""
-                    edits = []
-                title = "요청사항: 전문 버퍼 %s 의 위치 접근을 필드 접근으로(%s)" % (buf, _SX_MODE.get(plan["mode"], ""))
-                by_span = {(r["a"], r["b"]): r for r in plan["rows"]}
-                by_span.update(plan.get("edit_row") or {})    # offsetof 치환은 행의 일부(숫자)만 바꾼다
-                counted = set()
-                for a, b, new, _w, memo in edits:
-                    r = by_span.get((a, b)) if a != b else None
-                    if not apply_on:
-                        if r is not None:
-                            r["out"], r["mode"] = "대응 확인(요청의 apply 가 꺼져 있어 바꾸지 않음)", ""
-                        continue
-                    if not free(f["rel"], a, b):
-                        if r is not None:
-                            r["out"], r["mode"] = "다른 수정과 범위가 겹쳐 바꾸지 못함", ""
-                        continue
-                    put(f["rel"], d, a, b, new, title, memo, _SX_OUTCOME.get(_w, "기존 필드 접근 활용"))
-                    if r is not None and id(r) not in counted:
-                        counted.add(id(r))
-                        bump("done", _SX_MODE[r.get("mode") or plan["mode"]])
-                left = [r for r in plan["rows"] if r["out"] != "변환" and r["st"] != "whole" and not r.get("outside") and not r.get("kept_field")]
-                for r in plan["rows"]:
-                    if r["st"] == "whole":
-                        bump("left", "버퍼 전체를 다루는 문장(그대로 둠)")
-                    elif r.get("kept_field"):                  # (0.17.0) 이미 구조체의 필드인 버퍼: 그대로 두는 것이 맞다(수동 검토에 올리지 않는다)
-                        bump("left", "이미 구조체의 필드인 버퍼(그대로 둠)")
-                    elif r.get("outside") and r["out"] != "변환":
-                        bump("left", "헤더 밖(페이로드)의 접근(그대로 둠)")
-                if plan.get("hold"):                           # (0.17.0) 배치만 맞고 관계 근거가 없는 후보: 보류(수동 검토에 후보와 함께 남긴다)
-                    stat.setdefault("hold", []).append("%s:%d %s() 버퍼 %s: %s" % (f["rel"], plan["rows"][0]["line"], f["func"], buf, plan.get("why") or ("후보 " + ", ".join(plan["cands"][:4]))))   # (0.17.4) 사유와 푸는 방법을 그대로 적는다
-                weak = fn.bufs.get(buf, {}).get("weak") and not plan["struct"] and not plan.get("hold")
-                for r in left:
-                    bump("left", re.sub(r"\d+", "N", re.split(r"[:(.]", r["out"])[0].strip()) or "그 밖")
-                fixed_llm = [r for r in left if r.get("llm_fix")] if llm_on else []
-                for r in fixed_llm:                            # (0.11.0) 대응 확인, 규칙이 식의 꼴을 고쳐 쓰지 못함: 정해 준 offsetof 꼴로 sLLM 에 맡긴다
-                    la, lb = d.line_span(r["line"])
-                    x = dict(r["llm_fix"], kind="fix", rid=ft["id"] + "-FIX", buf=buf, func=fn.blk["name"], line=r["line"],
-                             off=r["off"][1], len=r["len"], text=" ".join(d.text[la:lb].split()))
-                    cur = st.x(sql_i, (f["rel"], r["a"], r["b"], r["line"], "request", x["rid"], "T3", 1, _SX_LLM_FIX_TITLE, d.text[la:lb].strip()[:160], None, 1,
-                                       "open", ("대응 확인: %s.%s(위치 %d, 길이 %s). 규칙이 식의 꼴을 고쳐 쓰지 못해 정해 준 offsetof 꼴로 sLLM 에 맡김(줄 제한·접근표 대조·배치 검사)"
-                                                % (x["names"], x["path"], x["off"], x["len"]))[:300]))
-                    x["iid"] = cur.lastrowid
-                    llm_meta.setdefault(f["rel"], []).append(x)
-                    r["out"] += " -> 정해 준 꼴로 sLLM 에 수정 요청"
-                if fixed_llm:
-                    stat["llm"] += len(fixed_llm)
-                    stat["where"].append("%s:%d %s() 버퍼 %s: 대응 확인한 접근 %d곳을 정해 준 offsetof 꼴로 sLLM 에 수정 요청(줄 %s)" % (
-                        f["rel"], fixed_llm[0]["line"], f["func"], buf, len(fixed_llm), ", ".join(str(r["line"]) for r in fixed_llm[:12])))
-                    left = [r for r in left if r not in fixed_llm]
-                sent = [r for r in left if r["st"] in ("nopos", "nolen")] if llm_on else []
-                if sent and plan.get("hold"):                  # (0.17.4) 관계 근거가 없거나 조건을 읽지 못해 보류한 버퍼: 모델이 위치만 맞춰 연결하게 두지 않는다
-                    for r in sent:
-                        r["out"] += " (보류한 버퍼라 sLLM 에 보내지 않음)"
-                    stat["where"].append("%s:%d %s() 버퍼 %s: 보류한 버퍼라 위치 모름·길이 모름 %d곳을 sLLM 에 보내지 않음" % (
-                        f["rel"], sent[0]["line"], f["func"], buf, len(sent)))
-                    bump("left", "보류한 버퍼라 sLLM 에 보내지 않음", len(sent))
-                    sent = []
-                if sent:
-                    anon = []
-                    sxv = _sx_view(ctx, sx, f["rel"])
-                    try:
-                        if plan["struct"] and plan["struct"] in sxv["by_name"]:   # (0.17.4) 관계 근거로 정한 구조체가 있으면 그것만 준다(위치만 맞는 다른 구조체를 섞지 않는다)
-                            cands = [sxv["by_name"][plan["struct"]]]
-                        else:
-                            cands = _sx_llm_cands(ctx, ft, d.struct[fn.blk["head"]:fn.blk["close"]], sxv, anon)
-                    except Exception as e:
-                        LOG5.warn("%s %s(): sLLM 에 줄 구조체 후보를 고르다 실패했습니다(%s: %s). 이 함수의 남은 자리는 보내지 않습니다"
-                                  % (f["rel"], f["func"], type(e).__name__, e))
-                        cands = []
-                    for e in anon:
-                        _sx_anon_log(sx, "%s:%d %s() 버퍼 %s" % (f["rel"], sent[0]["line"], f["func"], buf), e, "sLLM 에 줄 구조체 후보")
-                    if anon:
-                        stat["where"].append("%s:%d %s() 버퍼 %s: 이름 없는 구조체 %s 를 sLLM 에 줄 구조체 후보에서 뺌(이름으로 가리킬 수 없음)" % (
-                            f["rel"], sent[0]["line"], f["func"], buf, ", ".join(_sx_anon_text(e) for e in anon[:3]) + (" 외" if len(anon) > 3 else "")))
-                    if not cands:
-                        tail = (" 필드 이름이 맞는 구조체는 있으나 이름이 없다: %s. 이름을 붙이면 대상이 된다" % ", ".join(_sx_anon_text(e) for e in anon[:2])) if anon \
-                            else " 요청 파일의 struct 로 지정한다"
-                        for r in sent:
-                            r["out"] += " (필드 표를 줄 기존 구조체 후보가 없어 sLLM 에 보내지 않음.%s)" % tail
-                        sent = []
-                    else:
-                        ft["_llm_structs"] = [n for n in OrderedDict.fromkeys((ft.get("_llm_structs") or []) + [e["names"][-1] for e in cands])][:12]
-                        by_file = ft.setdefault("_llm_by_file", {})      # (0.10.8) 파일마다 따로 적어 둔다(같은 이름의 정의가 파일마다 다를 수 있다)
-                        by_file[f["rel"]] = [n for n in OrderedDict.fromkeys(by_file.get(f["rel"], []) + [e["names"][-1] for e in cands])][:12]
-                for r in sent:
-                    la, lb = d.line_span(r["line"])
-                    cur = st.x(sql_i, (f["rel"], r["a"], r["b"], r["line"], "request", ft["id"], "T3", 1, _SX_LLM_TITLE, d.text[la:lb].strip()[:160], None, 1,
-                                       "open", ("규칙이 확정하지 못해 sLLM 의 판단에 맡김(검토 필요): " + r["out"])[:300]))
-                    gen = {"kind": "gen", "iid": cur.lastrowid, "buf": buf, "func": fn.blk["name"], "line": r["line"], "rid": ft["id"],
-                           "text": " ".join(d.text[la:lb].split()), "struct": plan["struct"] or ""}
-                    gen.update(_sx_llm_ref(fn, r, buf))                # (0.17.4) 앞선 계산(커서 시작·누적)과 도구가 아는 위치·길이를 참고로 준다
-                    llm_meta.setdefault(f["rel"], []).append(gen)
-                    r["out"] += " -> sLLM 에 수정 요청"
-                if sent:
-                    stat["llm"] += len(sent)
-                    stat["where"].append("%s:%d %s() 버퍼 %s: sLLM 에 수정 요청 %d곳(줄 %s)" % (
-                        f["rel"], sent[0]["line"], f["func"], buf, len(sent), ", ".join(str(r["line"]) for r in sent[:12]) + (" 외" if len(sent) > 12 else "")))
-                    left = [r for r in left if r not in sent]
-                if left and weak:                              # (0.11.0) 요소 읽기로만 대상이 된 버퍼에 맞는 구조체가 없다: 텍스트 버퍼일 수 있어 수동 검토에 올리지 않는다(struct_scan.md 에는 남는다)
-                    bump("left", "맞는 구조체가 없는 약한 후보(텍스트 버퍼일 수 있음. 수동 검토에 올리지 않음)", 0)
-                    left = []
-                if left:
-                    why = OrderedDict()
-                    for r in left:
-                        why.setdefault(re.split(r"[:(.]", r["out"])[0].strip(), []).append(r["line"])
-                    summary = "; ".join("%s %d곳(줄 %s)" % (k, len(v), ", ".join(str(x) for x in v[:12]) + (" 외" if len(v) > 12 else "")) for k, v in why.items())
-                    if plan.get("hold"):                       # (0.17.0) 후보와 보류 사유를 그대로 남긴다(사유를 첫 낱말로 줄이지 않는다)
-                        summary = "%s. 해당 줄 %s" % (plan["why"], ", ".join(str(r["line"]) for r in left[:12]) + (" 외" if len(left) > 12 else ""))
-                    manual(f["rel"], left[0]["a"], left[0]["line"], "요청사항: 전문 버퍼 %s 의 위치 접근 %d곳을 바꾸지 않음(%s 함수)" % (buf, len(left), f["func"]),
-                           left[0]["out"], summary + (plan.get("hint") or ""))
-                    stat["where"].append("%s:%d %s() 버퍼 %s: %s" % (f["rel"], left[0]["line"], f["func"], buf, summary))
+            f0, fn0 = f, fn                                    # (0.17.6) 같은 이름을 선언별로 나누면 단위마다 f, fn 이 바뀐다
+            for buf in sorted(fn0.bufs):
+              units = _sx_units(ctx, f0, fn0, buf)
+              for f, fn, dlab in units:
+                  if not _sx_hit(targets, f["rel"], f["func"], [buf] + [o["type"] for o in fn.overlays]):
+                      continue
+                  cw = _cond_target_why(cond, f["rel"], f["func"], [buf] + [o["type"] for o in fn.overlays if o["buf"] == buf])   # (0.17.0) 공통 조건으로 후보를 가른다
+                  if not cw and cond["keep_struct"]:          # (0.17.3) 선언 타입과 필드를 확인한 버퍼만 '이미 구조체'다(분석상 member 에는 선언을 찾지 못한 버퍼도 있다)
+                      own_e, own_n = _sx_owner_field(fn, buf)
+                      if own_e is not None:
+                          cw = "요청 조건: 이미 구조체 %s 의 필드 %s 인 버퍼는 바꾸지 않음" % (own_e["names"][-1], own_n["path"])
+                  if not cw and buf in fn.multi_decl:            # (0.17.4) 블록마다 따로 선언한 같은 이름: 하나로 묶어 분석하면 크기·위치가 섞인다
+                      cw = ("보류(같은 이름의 다른 버퍼): %s 가 이 함수에서 따로 %d번 선언됨(줄 %s). 어느 선언을 쓰는지 정하지 못한 접근이 있어(매크로 안, #ifdef 로 갈린 선언 등) "
+                            "선언별로 나누지 못함(바꾸지 않고 sLLM 에도 보내지 않음. 이름을 달리하거나 선언별로 사람이 확인)"
+                            % (buf, len(fn.multi_decl[buf]), ", ".join(str(x) for x in fn.multi_decl[buf][:6])))
+                      stat.setdefault("hold", []).append("%s %s() 버퍼 %s: %s" % (f["rel"], f["func"], buf + dlab, cw))
+                  if not cw:                                     # (0.17.3) SQL 문을 조립하는 문자열 버퍼는 전문이 아니다(구조체 대응·sLLM 대상에서 뺀다)
+                      sql_ev = _sx_sql_buffer(fn, buf)
+                      if sql_ev:
+                          cw = "SQL 문을 조립하는 버퍼(전문 아님. 근거 %s)" % sql_ev
+                  if cw:
+                      bump("left", cw.split("(")[0])
+                      stat["where"].append("%s %s() 버퍼 %s: %s" % (f["rel"], f["func"], buf + dlab, cw))
+                      if cw.startswith("보류(같은 이름의 다른 버퍼)"):   # (0.17.5) 사람이 볼 것이라 수동 검토 목록에도 올린다(조건으로 뺀 것·SQL 버퍼는 올리지 않는다)
+                          rs = [r for r in fn.rows if r["buf"] == buf]
+                          if rs:
+                              manual(f["rel"], rs[0]["a"], rs[0]["line"], "요청사항: 전문 버퍼 %s 의 위치 접근 %d곳을 바꾸지 않음(%s 함수)" % (buf + dlab, len(rs), f["func"]),
+                                     " ".join(fn.d.text[slice(*fn.d.line_span(rs[0]["line"]))].split())[:100],
+                                     "%s. 해당 줄 %s" % (cw, ", ".join(str(r["line"]) for r in rs[:12]) + (" 외" if len(rs) > 12 else "")))
+                      continue
+                  plan = _sx_plan_buffer_safe(ctx, f, buf, opts, _sx_view(ctx, sx, f["rel"]))
+                  if cond["unknown"] and plan["edits"]:          # (0.17.0) 읽지 못한 조건이 있다: 기계적 변환을 하지 않고 후보로 남긴다
+                      why_u = ("보류(조건을 읽지 못함): 요청 조건의 절 '%s' 의 뜻을 도구가 정하지 못해 기계적 변환을 하지 않음. 대응한 구조체 %s 는 후보로 남김. "
+                               "그 절을 코드 이름 + 제외/만 꼴로 쓰거나 빼면 바꾼다" % (" / ".join(cond["unknown"])[:160], plan["struct"] or "-"))
+                      for r in plan["rows"]:
+                          if r["out"] == "변환":
+                              r["out"], r["mode"] = why_u, ""
+                      plan.update(edits=[], hold=True, why=why_u, cands=[plan["struct"]] + [c for c in plan["cands"] if c != plan["struct"]] if plan["struct"] else plan["cands"])
+                      plan["struct"] = ""
+                  if cond["comment"] and plan["edits"]:          # (0.17.0) 주석을 건드리는 수정은 뺀다(한 덩어리로 넣는 계획이면 전부)
+                      cs_ = comment_spans(fn.d.text)
+                      hit_c = [x for x in plan["edits"] if any(max(x[0], a) < min(x[1], b) for a, b in cs_)]
+                      if hit_c:
+                          drop = plan["edits"] if plan["atomic"] else hit_c
+                          spans_c = {(x[0], x[1]) for x in drop}
+                          for r in plan["rows"]:
+                              if r["out"] == "변환" and ((r["a"], r["b"]) in spans_c or plan["atomic"]):
+                                  r["out"], r["mode"] = "요청 조건(주석은 바꾸지 않음)에 걸려 바꾸지 않음", ""
+                          plan["edits"] = [x for x in plan["edits"] if x not in drop]
+                  f["plans"][buf] = plan
+                  d = fn.d
+                  bump("target", "문장", len(plan["rows"]))
+                  edits = plan["edits"]
+                  if any(x[3] == "offset" for x in edits) and apply_on:   # (0.11.0) 바꾼 결과를 다시 읽어 접근표가 같은지 보고, offsetof 에 쓸 stddef.h 를 챙긴다
+                      try:
+                          bad_v = _sx_offset_verify(ctx, f, buf, plan)
+                      except Exception as ex:
+                          bad_v = "다시 읽다 오류(%s)" % type(ex).__name__
+                      if not bad_v and any("offsetof" in x[2] for x in edits) and not inc_done.get(f["rel"]):
+                          if _sx_stddef_seen(ctx, f["rel"]):
+                              inc_done[f["rel"]] = "seen"
+                          else:
+                              ip = _sx_include_at(d, fn.blk["head"])
+                              clash = _std_name_clash(ctx, f["rel"], "stddef.h")
+                              if clash:
+                                  bad_v = "offsetof 를 쓰려면 stddef.h 가 필요한데, 이 파일(또는 include 하는 패키지 헤더)이 직접 정의한 %s 와 겹칠 수 있어 넣지 않음" % ", ".join(clash)
+                              elif ip is None or not free(f["rel"], ip, ip):
+                                  bad_v = "offsetof 를 쓰려면 stddef.h 가 필요한데 include 를 넣을 자리를 찾지 못함(#if 밖의 #include 줄이 없음)"
+                              else:
+                                  put(f["rel"], d, ip, ip, "#include <stddef.h>\n", "요청사항: offsetof 를 쓰려고 stddef.h 를 include",
+                                      "offsetof 치환: stddef.h 를 include(offsetof 가 정의된 표준 헤더)", "보조(include 추가)")
+                                  inc_done[f["rel"]] = "added"
+                      if bad_v:
+                          for r in plan["rows"]:
+                              if r["out"] == "변환" and r["mode"] == "offset":
+                                  r["out"], r["mode"] = "바꾼 결과를 다시 읽은 검사에서 걸려 바꾸지 않음: " + bad_v, ""
+                          edits = [x for x in edits if x[3] != "offset"]
+                      else:
+                          lc = layout.setdefault(f["rel"], [])
+                          for c in plan.get("checks") or []:
+                              if c not in lc:
+                                  lc.append(c)
+                  if apply_on and edits and plan["atomic"] and not all(free(f["rel"], a, b) for a, b, _n, _w, _m in edits[:2 if plan["mode"] == "local_copy" else 1]):
+                      for r in plan["rows"]:
+                          if r["out"] == "변환":
+                              r["out"], r["mode"] = "다른 수정과 범위가 겹쳐 선언을 넣지 못함", ""
+                      edits = []
+                  title = "요청사항: 전문 버퍼 %s 의 위치 접근을 필드 접근으로(%s)" % (buf, _SX_MODE.get(plan["mode"], ""))
+                  by_span = {(r["a"], r["b"]): r for r in plan["rows"]}
+                  by_span.update(plan.get("edit_row") or {})    # offsetof 치환은 행의 일부(숫자)만 바꾼다
+                  counted = set()
+                  for a, b, new, _w, memo in edits:
+                      r = by_span.get((a, b)) if a != b else None
+                      if not apply_on:
+                          if r is not None:
+                              r["out"], r["mode"] = "대응 확인(요청의 apply 가 꺼져 있어 바꾸지 않음)", ""
+                          continue
+                      if not free(f["rel"], a, b):
+                          if r is not None:
+                              r["out"], r["mode"] = "다른 수정과 범위가 겹쳐 바꾸지 못함", ""
+                          continue
+                      put(f["rel"], d, a, b, new, title, memo, _SX_OUTCOME.get(_w, "기존 필드 접근 활용"))
+                      if r is not None and id(r) not in counted:
+                          counted.add(id(r))
+                          bump("done", _SX_MODE[r.get("mode") or plan["mode"]])
+                  left = [r for r in plan["rows"] if r["out"] != "변환" and r["st"] != "whole" and not r.get("outside") and not r.get("kept_field")]
+                  for r in plan["rows"]:
+                      if r["st"] == "whole":
+                          bump("left", "버퍼 전체를 다루는 문장(그대로 둠)")
+                      elif r.get("kept_field"):                  # (0.17.0) 이미 구조체의 필드인 버퍼: 그대로 두는 것이 맞다(수동 검토에 올리지 않는다)
+                          bump("left", "이미 구조체의 필드인 버퍼(그대로 둠)")
+                      elif r.get("outside") and r["out"] != "변환":
+                          bump("left", "헤더 밖(페이로드)의 접근(그대로 둠)")
+                  if plan.get("hold"):                           # (0.17.0) 배치만 맞고 관계 근거가 없는 후보: 보류(수동 검토에 후보와 함께 남긴다)
+                      stat.setdefault("hold", []).append("%s:%d %s() 버퍼 %s: %s" % (f["rel"], plan["rows"][0]["line"], f["func"], buf + dlab, plan.get("why") or ("후보 " + ", ".join(plan["cands"][:4]))))   # (0.17.4) 사유와 푸는 방법을 그대로 적는다
+                  weak = fn.bufs.get(buf, {}).get("weak") and not plan["struct"] and not plan.get("hold")
+                  for r in left:
+                      bump("left", re.sub(r"\d+", "N", re.split(r"[:(.]", r["out"])[0].strip()) or "그 밖")
+                  fixed_llm = [r for r in left if r.get("llm_fix")] if llm_on else []
+                  for r in fixed_llm:                            # (0.11.0) 대응 확인, 규칙이 식의 꼴을 고쳐 쓰지 못함: 정해 준 offsetof 꼴로 sLLM 에 맡긴다
+                      la, lb = d.line_span(r["line"])
+                      x = dict(r["llm_fix"], kind="fix", rid=ft["id"] + "-FIX", buf=buf, func=fn.blk["name"], line=r["line"],
+                               off=r["off"][1], len=r["len"], text=" ".join(d.text[la:lb].split()))
+                      cur = st.x(sql_i, (f["rel"], r["a"], r["b"], r["line"], "request", x["rid"], "T3", 1, _SX_LLM_FIX_TITLE, d.text[la:lb].strip()[:160], None, 1,
+                                         "open", ("대응 확인: %s.%s(위치 %d, 길이 %s). 규칙이 식의 꼴을 고쳐 쓰지 못해 정해 준 offsetof 꼴로 sLLM 에 맡김(줄 제한·접근표 대조·배치 검사)"
+                                                  % (x["names"], x["path"], x["off"], x["len"]))[:300]))
+                      x["iid"] = cur.lastrowid
+                      llm_meta.setdefault(f["rel"], []).append(x)
+                      r["out"] += " -> 정해 준 꼴로 sLLM 에 수정 요청"
+                  if fixed_llm:
+                      stat["llm"] += len(fixed_llm)
+                      stat["where"].append("%s:%d %s() 버퍼 %s: 대응 확인한 접근 %d곳을 정해 준 offsetof 꼴로 sLLM 에 수정 요청(줄 %s)" % (
+                          f["rel"], fixed_llm[0]["line"], f["func"], buf + dlab, len(fixed_llm), ", ".join(str(r["line"]) for r in fixed_llm[:12])))
+                      left = [r for r in left if r not in fixed_llm]
+                  sent = [r for r in left if r["st"] in ("nopos", "nolen")] if llm_on else []
+                  if sent and dlab:                              # (0.17.6) 선언별로 나눈 버퍼: 답의 접근표 검사가 선언을 나눠 읽지 못해 sLLM 에 보내지 않는다
+                      for r in sent:
+                          r["out"] += " (선언별로 나눈 버퍼라 sLLM 에 보내지 않음)"
+                      sent = []
+                  if sent and plan.get("hold"):                  # (0.17.4) 관계 근거가 없거나 조건을 읽지 못해 보류한 버퍼: 모델이 위치만 맞춰 연결하게 두지 않는다
+                      for r in sent:
+                          r["out"] += " (보류한 버퍼라 sLLM 에 보내지 않음)"
+                      stat["where"].append("%s:%d %s() 버퍼 %s: 보류한 버퍼라 위치 모름·길이 모름 %d곳을 sLLM 에 보내지 않음" % (
+                          f["rel"], sent[0]["line"], f["func"], buf + dlab, len(sent)))
+                      bump("left", "보류한 버퍼라 sLLM 에 보내지 않음", len(sent))
+                      sent = []
+                  if sent:
+                      anon = []
+                      sxv = _sx_view(ctx, sx, f["rel"])
+                      try:
+                          if plan["struct"] and plan["struct"] in sxv["by_name"]:   # (0.17.4) 관계 근거로 정한 구조체가 있으면 그것만 준다(위치만 맞는 다른 구조체를 섞지 않는다)
+                              cands = [sxv["by_name"][plan["struct"]]]
+                          else:
+                              cands = _sx_llm_cands(ctx, ft, d.struct[fn.blk["head"]:fn.blk["close"]], sxv, anon)
+                      except Exception as e:
+                          LOG5.warn("%s %s(): sLLM 에 줄 구조체 후보를 고르다 실패했습니다(%s: %s). 이 함수의 남은 자리는 보내지 않습니다"
+                                    % (f["rel"], f["func"], type(e).__name__, e))
+                          cands = []
+                      for e in anon:
+                          _sx_anon_log(sx, "%s:%d %s() 버퍼 %s" % (f["rel"], sent[0]["line"], f["func"], buf), e, "sLLM 에 줄 구조체 후보")
+                      if anon:
+                          stat["where"].append("%s:%d %s() 버퍼 %s: 이름 없는 구조체 %s 를 sLLM 에 줄 구조체 후보에서 뺌(이름으로 가리킬 수 없음)" % (
+                              f["rel"], sent[0]["line"], f["func"], buf + dlab, ", ".join(_sx_anon_text(e) for e in anon[:3]) + (" 외" if len(anon) > 3 else "")))
+                      if not cands:
+                          tail = (" 필드 이름이 맞는 구조체는 있으나 이름이 없다: %s. 이름을 붙이면 대상이 된다" % ", ".join(_sx_anon_text(e) for e in anon[:2])) if anon \
+                              else " 요청 파일의 struct 로 지정한다"
+                          for r in sent:
+                              r["out"] += " (필드 표를 줄 기존 구조체 후보가 없어 sLLM 에 보내지 않음.%s)" % tail
+                          sent = []
+                      else:
+                          ft["_llm_structs"] = [n for n in OrderedDict.fromkeys((ft.get("_llm_structs") or []) + [e["names"][-1] for e in cands])][:12]
+                          by_file = ft.setdefault("_llm_by_file", {})      # (0.10.8) 파일마다 따로 적어 둔다(같은 이름의 정의가 파일마다 다를 수 있다)
+                          by_file[f["rel"]] = [n for n in OrderedDict.fromkeys(by_file.get(f["rel"], []) + [e["names"][-1] for e in cands])][:12]
+                  for r in sent:
+                      la, lb = d.line_span(r["line"])
+                      cur = st.x(sql_i, (f["rel"], r["a"], r["b"], r["line"], "request", ft["id"], "T3", 1, _SX_LLM_TITLE, d.text[la:lb].strip()[:160], None, 1,
+                                         "open", ("규칙이 확정하지 못해 sLLM 의 판단에 맡김(검토 필요): " + r["out"])[:300]))
+                      gen = {"kind": "gen", "iid": cur.lastrowid, "buf": buf, "func": fn.blk["name"], "line": r["line"], "rid": ft["id"],
+                             "text": " ".join(d.text[la:lb].split()), "struct": plan["struct"] or ""}
+                      gen.update(_sx_llm_ref(fn, r, buf))                # (0.17.4) 앞선 계산(커서 시작·누적)과 도구가 아는 위치·길이를 참고로 준다
+                      llm_meta.setdefault(f["rel"], []).append(gen)
+                      r["out"] += " -> sLLM 에 수정 요청"
+                  if sent:
+                      stat["llm"] += len(sent)
+                      stat["where"].append("%s:%d %s() 버퍼 %s: sLLM 에 수정 요청 %d곳(줄 %s)" % (
+                          f["rel"], sent[0]["line"], f["func"], buf + dlab, len(sent), ", ".join(str(r["line"]) for r in sent[:12]) + (" 외" if len(sent) > 12 else "")))
+                      left = [r for r in left if r not in sent]
+                  if left and weak:                              # (0.11.0) 요소 읽기로만 대상이 된 버퍼에 맞는 구조체가 없다: 텍스트 버퍼일 수 있어 수동 검토에 올리지 않는다(struct_scan.md 에는 남는다)
+                      bump("left", "맞는 구조체가 없는 약한 후보(텍스트 버퍼일 수 있음. 수동 검토에 올리지 않음)", 0)
+                      left = []
+                  if left:
+                      why = OrderedDict()
+                      for r in left:
+                          why.setdefault(re.split(r"[:(.]", r["out"])[0].strip(), []).append(r["line"])
+                      summary = "; ".join("%s %d곳(줄 %s)" % (k, len(v), ", ".join(str(x) for x in v[:12]) + (" 외" if len(v) > 12 else "")) for k, v in why.items())
+                      if plan.get("hold"):                       # (0.17.0) 후보와 보류 사유를 그대로 남긴다(사유를 첫 낱말로 줄이지 않는다)
+                          summary = "%s. 해당 줄 %s" % (plan["why"], ", ".join(str(r["line"]) for r in left[:12]) + (" 외" if len(left) > 12 else ""))
+                      manual(f["rel"], left[0]["a"], left[0]["line"], "요청사항: 전문 버퍼 %s 의 위치 접근 %d곳을 바꾸지 않음(%s 함수)" % (buf + dlab, len(left), f["func"]),
+                             left[0]["out"], summary + (plan.get("hint") or ""))
+                      stat["where"].append("%s:%d %s() 버퍼 %s: %s" % (f["rel"], left[0]["line"], f["func"], buf + dlab, summary))
+              if len(units) > 1:                                  # (0.17.6) 나눈 결과를 함수 단위 기록에 모은다(구조 분석 보고서가 선언별로 적는다)
+                  fn0.rows = [r for r in fn0.rows if r["buf"] != buf] + [r for _f, g, _l in units for r in g.rows if r["buf"] == buf]
+                  f0.setdefault("split", {})[buf] = [(lab, (uf.get("plans") or {}).get(buf)) for uf, _g, lab in units]
+                  f0["plans"][buf] = next((p_ for _l, p_ in f0["split"][buf] if p_ is not None), None)
+            f, fn = f0, fn0
         st.set_meta("sx_layout_checks", layout)               # 검증 단계가 컴파일로 배치를 확인한다(_layout_probe)
         st.set_meta("sx_llm_fix", llm_meta)                   # sLLM 에 맡긴 접근: 지침(_sx_fix_guidance)과 답의 검사(_sx_llm_check)가 쓴다
     else:
@@ -14232,10 +14376,13 @@ def _sx_write_scan(ctx):
                 continue
             n += 1
             plan = (f.get("plans") or {}).get(buf)
-            L += ["", "### %s:%d %s() 의 버퍼 `%s` (%s)" % (f["rel"], f["line"], f["func"], buf, {"param": "함수 인자", "local": "지역 배열", "global": "전역",
+            L += ["", "### %s:%d %s() 의 버퍼 `%s` (%s)" % (f["rel"], f["line"], f["func"], buf, "지역 배열(같은 이름, 선언별로 나눔)" if (f.get("split") or {}).get(buf) else {"param": "함수 인자", "local": "지역 배열", "global": "전역",
                                                                                           "member": ("구조체 필드(%s, 선언 타입 확인)" % _sx_owner_field(fn, buf)[0]["names"][-1]
                                                                                                      if _sx_owner_field(fn, buf)[0] is not None else "멤버로 보임(선언을 찾지 못함)")}[fn.bufs[buf]["kind"]]), ""]
-            if plan is not None:
+            for lab, sp in (f.get("split") or {}).get(buf, []):   # (0.17.6) 같은 이름을 선언별로 나눠 처리한 결과
+                L.append("- 선언별 %s: %s%s%s" % (lab, _SX_MODE.get((sp or {}).get("mode"), "바꾸지 않음"),
+                                                (" / 구조체 `%s`" % sp["struct"]) if sp and sp["struct"] else "", (" / 사유: %s" % sp["why"]) if sp and sp["why"] else ""))
+            if plan is not None and not (f.get("split") or {}).get(buf):
                 L.append("- 처리: %s%s" % (_SX_MODE.get(plan["mode"], "바꾸지 않음"), (" / 구조체 `%s`" % plan["struct"]) if plan["struct"] else ""))
                 if plan["why"]:
                     L.append("- 사유: %s%s" % (plan["why"], plan.get("hint") or ""))

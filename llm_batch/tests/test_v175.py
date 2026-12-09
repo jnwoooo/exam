@@ -252,8 +252,11 @@ mr = outf(ra, "manual_review.md")
 sec = mr.split("## 보류: 구조 변환의 근거나 조건이 부족해", 1)[-1].split("\n## ", 1)[0] if "## 보류: 구조 변환의 근거나 조건이 부족해" in mr else ""
 check("E. 관계 근거 없음 보류(ParseHold)가 구조 변환 보류 절에 나옴(안전성 보류 절이 아님)",
       "ParseHold" in sec and "요청문에 구조체 이름(MSG_HDR)을 적거나" in sec and "## 보류: 안전성을 증명하지 못해" not in mr)
-check("E. 같은 이름 버퍼 보류(ParseTwo pBuff)도 수동 검토 목록에 나옴", "ParseTwo" in sec and "보류(같은 이름의 다른 버퍼)" in sec)
-check("E. 같은 이름 버퍼의 선언 줄이 실제 선언 줄(37, 44)", "따로 2번 선언됨(줄 37, 44)" in sec)
+V176 = tuple(int(x) for x in V.VERSION.split(".")) >= (0, 17, 6)   # 0.17.6 부터는 선언별로 나눠 처리한다(근거 없는 쪽만 남는다)
+check("E. 같은 이름 버퍼(ParseTwo pBuff)의 남은 접근도 수동 검토 목록에 나옴",
+      ("ParseTwo" in sec and "보류(같은 이름의 다른 버퍼)" in sec) if not V176 else ("pBuff(44줄 선언)" in mr and "ParseTwo" in mr))
+check("E. 같은 이름 버퍼의 선언 줄이 실제 선언 줄(37, 44)",
+      ("따로 2번 선언됨(줄 37, 44)" in sec) if not V176 else ("선언별 (37줄 선언)" in ra["scan"] and "선언별 (44줄 선언)" in ra["scan"]))
 check("E. 재처리 목록에 구조 변환 보류가 빠진 까닭과 볼 곳을 적음", "구조 변환 보류" in outf(ra, "retry_list.md") and "manual_review.md" in outf(ra, "retry_list.md"))
 
 # ---------------------------------------------------------------- B. 참고 자료의 선언 줄

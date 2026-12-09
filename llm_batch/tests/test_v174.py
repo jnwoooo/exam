@@ -303,8 +303,10 @@ check("F. 칸을 쓴 offsetof 를 분석기가 다시 읽음(경로에 [k])",
       (V._SX_OFFSETOF_RX.search("x + offsetof(LIST_MSG, item[2].szCd)") or re.match("", "")).group(2 if V._SX_OFFSETOF_RX.search("x + offsetof(LIST_MSG, item[2].szCd)") else 0) == "item[2].szCd")
 
 # ---------------------------------------------------------------- G. 같은 이름 버퍼
-check("G. 블록마다 따로 선언한 pBuff 는 하나로 분석하지 않고 보류(바꾸지 않음)",
-      "offsetof" not in fb(sa, "ParseTwo") and "보류(같은 이름의 다른 버퍼): pBuff 가 이 함수에서 따로 2번 선언됨" in ra["report"])
+V176 = tuple(int(x) for x in V.VERSION.split(".")) >= (0, 17, 6)   # 0.17.6 부터는 선언별로 나눠 처리한다
+check("G. 블록마다 따로 선언한 pBuff 는 하나로 섞어 분석하지 않음(0.17.4~0.17.5 보류, 0.17.6 부터 선언별)",
+      ("offsetof" not in fb(sa, "ParseTwo") and "보류(같은 이름의 다른 버퍼): pBuff 가 이 함수에서 따로 2번 선언됨" in ra["report"]) if not V176 else
+      (fb(sa, "ParseTwo").count("offsetof(MSG_HDR, szName)") == 1 and "memcpy(name, pBuff + 30, 10);" in fb(sa, "ParseTwo")))
 check("G. 블록 안 선언이 하나뿐인 rb 는 그 선언(sizeof)으로 근거를 찾아 바꿈",
       "offsetof(MSG_HDR, szName)" in fb(sa, "ParseInner"))
 

@@ -112,7 +112,9 @@ try:
         ctx.store.close()
         V._SINK.close()
     check("1: 이웃한 4줄(sLLM 이 고쳤으나 오류가 남음)과 5줄(T1 이 itoa -> _itoa 로 풂)이 함께 바뀌어도, 남은 오류를 5줄의 것으로 돌리지 않고 4줄 이슈를 수동 검토로",
-          "int a = zz + 0;" in merged and "_itoa(1, b, 10);" in merged and any(r["line"] == 5 and r["status"] == "fixed" for r in t1)
+          (("int a = zz + 0;" in merged) if tuple(int(x) for x in V.VERSION.split(".")) < (0, 17, 6)   # 0.17.5 까지: 효과 없는 고침을 둠
+           else ("int a = zz;" in merged and "zz + 0" not in merged))                                # (0.17.6) 효과 없는 고침은 되돌림(T1 수정은 그대로)
+          and "_itoa(1, b, 10);" in merged and any(r["line"] == 5 and r["status"] == "fixed" for r in t1)
           and len(rows) == 1 and rows[0]["line"] == 4 and rows[0]["status"] == "manual" and "남음" in (rows[0]["note"] or ""))
 finally:
     V.find_tools, V.smoke_test_compiler, V.get_vs_env, V.run_cl_syntax, V.cl_banner = keep

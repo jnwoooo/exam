@@ -38,6 +38,7 @@
     "known_names": [],
     "decl_change_check": true,
     "unused_decl_check": true,
+    "revert_ineffective": true,
     "size_arg_check": true,
     "ask_check_over": 8,
     "conflict_rejudge": true,
