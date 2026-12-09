@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.17.4"
+VERSION = "0.17.5"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -490,6 +490,7 @@ DEFAULT_SERVER = {
         "ask_log_chars": 6000,       # 요청문: 의미 분석의 답 원문을 run.log 에 적을 때의 글자 수 상한(넘으면 자르고 원문 파일을 알려 준다. 0 이면 적지 않는다)
         "tally_log_notes": 8,        # 집계: run.log 에 적는 미수정·오류 비고의 수(단계마다, 의도마다. 전체는 보고서와 out/ask_trace.md 에 있다)
         "decl_change_check": True,   # 선언을 없앴는데 다른 줄에서 쓰이거나, 이미 있는 이름을 다시 선언한 수정을 기각한다
+        "unused_decl_check": True,   # (0.17.5) 새로 선언하고 어디에서도 쓰지 않는 변수(기본 타입·포인터·구조체)를 넣은 수정을 기각한다
         "size_arg_check": True,      # 새로 쓴 sizeof(이름) 의 이름이 포인터로 확정되면 기각한다
         "rule_candidate_min": 3,     # 보고서의 규칙 후보: sLLM 이 같은 수정을 이 횟수 이상 했을 때 알린다
         "chunk_head_lines": 25,      # 뒤 조각에 참고로 붙이는 함수 앞부분 줄 수
@@ -11291,6 +11292,40 @@ def _sx_members(d, b):
     return mem, bad
 
 
+def _prod(xs):
+    """(0.17.5) 정수들의 곱(빈 목록은 1)"""
+    n = 1
+    for x in xs:
+        n *= x
+    return n
+
+
+def _sx_shape_size(shapes, k):
+    """(0.17.5) 멤버 배열의 모양 {(바탕 크기, (차원...))} 에서 첨자 k 개를 붙인 칸의 크기. 모양이 하나가 아니거나 차원이 모자라면 None"""
+    if not shapes or len(shapes) != 1:
+        return None
+    base, dims = next(iter(shapes))
+    return base * _prod(dims[k:]) if k <= len(dims) else None
+
+
+def _sx_path_size(e, path, consts):
+    """(0.17.5) 구조체 e 의 필드 경로 path(칸 첨자 포함 가능)의 크기. 칸마다 펼친 노드 → 첨자를 [0] 으로 → 끝 첨자를 차원으로 나눔 순서로 찾는다"""
+    by = {x["path"]: x for x in e["nodes"]}
+    if path in by:
+        return by[path]["size"]
+    p0 = re.sub(r"\[[^\[\]]*\]", "[0]", path)                  # 칸의 크기는 첨자와 관계없다(item[i].szCd == item[0].szCd)
+    if p0 in by:
+        return by[p0]["size"]
+    m = re.match(r"^(.*?)((?:\[[^\[\]]*\])+)$", p0)
+    if m:
+        x = by.get(m.group(1)) or by.get(re.sub(r"\[0\]", "", m.group(1)))
+        if x is not None and x.get("dimv"):
+            k = m.group(2).count("[")
+            if k <= len(x["dimv"]) and all(v for v in x["dimv"]):
+                return x["size"] // _prod(x["dimv"][:k])
+    return None
+
+
 _SX_EXPAND_MAX = 64                                            # (0.17.4) 칸마다 펼치는 배열의 칸 수 상한(넘으면 칸 크기와 칸 수만 적는다)
 
 
@@ -11355,7 +11390,8 @@ def _sx_layout_mem(ctx, sx, mem, kind, rel, consts, depth):
         if m["name"]:
             nodes.append({"path": m["name"], "off": at, "size": base * n, "array": bool(m["dims"]), "ndims": len(m["dims"]),
                           "char": sub_nodes is None and base == 1, "leaf": sub_nodes is None or bool(m["dims"]) or not sub_nodes,
-                          "elem": (base * n // _sx_first_dim(m["dims"], consts)) if m["dims"] else base, "count": _sx_first_dim(m["dims"], consts) if m["dims"] else 1})   # (0.17.4) 배열 한 칸의 크기와 칸 수
+                          "elem": (base * n // _sx_first_dim(m["dims"], consts)) if m["dims"] else base, "count": _sx_first_dim(m["dims"], consts) if m["dims"] else 1,   # (0.17.4) 배열 한 칸의 크기와 칸 수
+                          "dimv": [const_value(x, consts) for x in m["dims"]]})                                    # (0.17.5) 차원마다의 칸 수(sizeof(필드[2]) 계산)
             if sub_nodes and not m["dims"]:
                 nodes += [dict(x, path=m["name"] + "." + x["path"], off=at + x["off"]) for x in sub_nodes]
             elif m["dims"] and (sub_nodes or (len(m["dims"]) == 2 and base == 1)):   # (0.17.4) 구조체 배열과 2차원 char 배열은 칸마다 펼친다(배열[2].필드의 위치를 구한다)
@@ -11522,7 +11558,8 @@ def _sx_structs(ctx):
     multi_ids = {id(c) for v in multi.values() for c in v}
     # list 는 파일을 정하지 않고 쓰는 목록이다: 같은 이름이 여러 곳에 있는 정의는 넣지 않는다(어느 것이 보이는지 모른다). all 은 전부다
     sx = {"by_name": by_name, "list": [e for e in items if id(e) not in multi_ids], "all": items, "_multi_ids": multi_ids, "msizes": msizes, "dup": set(multi), "ptrs": {}, "macros": set(), "defs": defs, "multi": multi,
-          "ptr_pairs": [], "_res": {}, "_views": {}, "_anon_logged": set()}
+          "ptr_pairs": [], "_res": {}, "_views": {}, "_anon_logged": set(), "mshape": {}}
+    sx_mshape = sx["mshape"]                                   # (0.17.5) 멤버 배열의 모양 {이름: {(바탕 크기, (차원...))}}
     for e in items:
         _sx_layout(e, ctx, sx, consts)
     for e in items:
@@ -11539,6 +11576,8 @@ def _sx_structs(ctx):
                 n = None if (n is None or v is None or v <= 0) else n * v
             if base is not None and n is not None:
                 msizes.setdefault(m["name"], set()).add(base * n)
+                if m["dims"]:                                  # (0.17.5) 멤버 배열의 모양: sizeof(m_ac[2]) 를 구한다
+                    sx_mshape.setdefault(m["name"], set()).add((base, tuple(const_value(x, consts) for x in m["dims"])))
     ptrs = sx["ptrs"]
     for e in items:                                            # 포인터 별명 -> 구조체 이름. 따로 적은 typedef NAME* LPNAME; 도 읽는다
         for n in e["ptr_names"]:
@@ -11644,7 +11683,7 @@ class _SxFn:
         info, out = find_decl(self.s, self.blk["close"] - 1, name), None
         seen = self._inner_decls(name, info)                   # (0.17.4) 블록 안에서 따로 선언한 같은 이름(함수 끝에서 거꾸로 찾으면 닫힌 블록 안이라 보이지 않는다)
         if len(seen) > 1:                                      # 선언이 둘 이상: 이름 하나로 묶어 분석하지 않는다(부르는 쪽이 보류한다)
-            self.multi_decl[name] = [self.d.line_of(p) for p in sorted(seen)]
+            self.multi_decl[name] = [_decl_line(self.d, self.s, p) for p in sorted(seen)]   # (0.17.5) 선언이 있는 줄(앞 문장의 줄이 아니라)
             info = None
         elif seen and not (info and info["kind"] in ("local", "param")):
             info = seen[min(seen)]                             # 선언이 블록 안에 하나뿐: 그 선언을 쓴다(선언을 못 찾은 멤버로 보지 않는다)
@@ -11736,18 +11775,40 @@ class _SxFn:
             return next(iter(sizes)) if sizes and len(sizes) == 1 else None
         if re.match(r"^[A-Za-z_ ]+$", t) and _sx_base_size(t) is not None:
             return _sx_base_size(t)
-        t = re.sub(r"^([A-Za-z_]\w*)\s*(?:\[[^\[\]]*\]\s*)+(?=(?:->|\.))", r"\1", t)     # 구조체 배열의 요소: arr[i].필드 -> arr.필드
-        m = re.match(r"^([A-Za-z_]\w*)\s*(?:->|\.)\s*([A-Za-z_][\w.\s>-]*)$", t)
+        m = re.match(r"^([A-Za-z_]\w*)\s*((?:\[[^\[\]]*\]\s*)+)$", t)    # (0.17.5) 배열 한 칸: sizeof(ac[2]), sizeof(ac[i][j])
         if m:
-            path = re.sub(r"\s*(?:->|\.)\s*", ".", m.group(2).strip())
+            return self.elem_size(m.group(1), m.group(2).count("["))
+        t = re.sub(r"^([A-Za-z_]\w*)\s*(?:\[[^\[\]]*\]\s*)+(?=(?:->|\.))", r"\1", t)     # 구조체 배열의 요소: arr[i].필드 -> arr.필드
+        m = re.match(r"^([A-Za-z_]\w*)\s*(?:->|\.)\s*([A-Za-z_][\w.\s>\[\]-]*)$", t)
+        if m:
+            path = re.sub(r"\s+", "", re.sub(r"\s*(?:->|\.)\s*", ".", m.group(2).strip()))
             e = self.decl_struct(m.group(1))
             if e is not None and e["ok"]:
-                for x in e["nodes"]:
-                    if x["path"] == path:
-                        return x["size"]
-            sizes = self.sx["msizes"].get(path.split(".")[-1])
+                v = _sx_path_size(e, path, self.consts)        # (0.17.5) 필드 경로에 배열 칸이 있어도(x.ab[2], x.item[i].szCd) 크기를 구한다
+                if v is not None:
+                    return v
+            last = re.sub(r"\[[^\[\]]*\]", "", path.split(".")[-1])
+            if "[" in path.split(".")[-1]:                     # 멤버 배열의 칸: 이름이 같은 멤버의 모양이 하나일 때만
+                return _sx_shape_size(self.sx.get("mshape", {}).get(last), path.split(".")[-1].count("["))
+            sizes = self.sx["msizes"].get(last)
             return next(iter(sizes)) if sizes and len(sizes) == 1 else None
         return None
+
+    def elem_size(self, name, k):
+        """(0.17.5) 배열 name 의 첨자 k 개를 붙인 칸의 바이트 수(sizeof(ac[2]) 는 한 줄, sizeof(ac[2][3]) 은 한 글자). 모르면 None"""
+        dc = self.decl_of(name)
+        if dc is not None:
+            if dc["ptr"] or not dc["dims"] or k > len(dc["dims"]):
+                return None
+            base = _sx_base_size(dc["type"])
+            if base is None:
+                e = self.decl_struct(name)
+                base = e["size"] if (e is not None and e["ok"]) else None
+            dims = [const_value(x, self.consts) for x in dc["dims"]]
+            if base is None or any(v is None or v <= 0 for v in dims):
+                return None
+            return base * _prod(dims[k:])
+        return _sx_shape_size(self.sx.get("mshape", {}).get(name), k)   # 클래스 멤버·구조체 필드로 본다(모양이 하나일 때만)
 
     def ev(self, expr, env):
         """정수 식의 값. None(모름) 또는 (기준, 정수)"""
@@ -13689,6 +13750,8 @@ _COND_BUF = re.compile(r"버퍼|buffer|전문", re.I)
 _COND_STRUCT = re.compile(r"(?:이미|기존)\s*(?:의\s*)?구조체(?:인|로\s*된|로\s*접근하는|의\s*필드)?")
 _COND_SPLIT = re.compile(r"\s*(?:[,;，、]|\.\s+|\s그리고\s|\s및\s|(?<=[않하두되말])고\s+|(?<=[않하두되])며\s+|(?<=[않하두되])면서\s+)\s*")   # (0.17.3) 조건의 절 나누기
 _COND_GOAL = re.compile(r"구조체(?:를|로|의|와)?\s*(?:\S+\s+)?(?:사용|쓴다|쓰고|쓰도록|활용|바꾼다|바꾸|변환|접근)")      # (0.17.3) 변환의 목적과 같은 절
+_COND_REPORT = re.compile(r"기재|보고|적어|남겨|남기|알려|정리해|설명|기록|명시|표시해|문맥\S*\s*(?:을|를)?\s*(?:요청|달라|주|제공)|추가\s*(?:문맥|맥락|정보)")   # (0.17.5) 보고·문맥 요청 지시
+_COND_NOEDIT = re.compile(r"(?:수정|변경|바꾸|고치|변환|적용)\S*\s*(?:하지|지)?\s*(?:말|않|금지)|만\s*(?:보고|알려|정리|기재|적)")        # 수정 금지·보고만: 진짜 제한이라 보고 지시로 보지 않는다
 _COND_EVID = re.compile(r"근거|임의로|추측|불확실|확실하지\s*않|확인되지\s*않|확인하지\s*못")             # (0.17.4) 근거 원칙을 말하는 절
 _COND_EVID_ACT = re.compile(r"말[라고아자]?|않|금지|보류|만\s|만$|만을|만\b")                                  # (0.17.4) 그 절의 뜻: 하지 말라·보류·~만
 _IO_CALLS = ("send", "recv", "sendto", "recvfrom", "WSASend", "WSARecv", "WSASendTo", "WSARecvFrom", "ReadFile", "WriteFile",
@@ -13706,7 +13769,7 @@ def _req_conditions(ctx):
     cached = getattr(ctx, "_req_cond", None)
     if cached is not None and cached[0] == key:
         return cached[1]
-    out = {"excl": [], "only": [], "comment": False, "io": False, "keep_struct": False, "evidence": False, "no_cast": False, "existing_only": False, "no_local": False, "unknown": [], "seen": []}
+    out = {"excl": [], "only": [], "comment": False, "io": False, "keep_struct": False, "evidence": False, "no_cast": False, "existing_only": False, "no_local": False, "report": [], "unknown": [], "seen": []}
     known = _code_names(ctx)
     for c in [str(x).strip() for x in (ctx.request.get("common") or []) if str(x).strip()]:
         means, miss = [], []                                   # (0.17.3) 절마다 읽는다. 한 절이라도 읽지 못하면 그 절을 unknown 으로 남긴다
@@ -13739,6 +13802,9 @@ def _req_conditions(ctx):
             if re.search(r"캐스팅|캐스트|\bcast", cl, re.I) and re.search(r"말|않|금지", cl):   # (0.17.4) 캐스팅을 더하지 말라: sLLM 지침에서도 캐스팅을 허용하지 않는다
                 out["no_cast"] = True
                 got.append("캐스팅을 새로 넣지 않는다")
+            if not got and _COND_REPORT.search(cl) and not _COND_NOEDIT.search(cl):   # (0.17.5) "미처리 사유를 기재해 달라", "필요한 문맥을 요청할 것" 류
+                out["report"].append(cl)                       # 변환을 막지 않는다. 보류·미처리 사유는 보고서와 수동 검토 목록에 늘 남긴다
+                got.append("보고 지시: 보류·미처리 사유와 필요한 문맥을 보고서와 수동 검토 목록에 남긴다(변환에 영향 없음. 도구는 실행 중에 묻지 않는다)")
             if not got and _COND_EVID.search(cl) and _COND_EVID_ACT.search(cl):   # (0.17.4) "근거가 부족하면 임의로 구조체를 만들지 말라" 류: 도구의 기본 규칙과 같다
                 out["evidence"] = True                         # 근거(관계·지정)가 확인된 대상만 바꾸고 부족한 대상만 보류한다. 요청 전체를 막지 않는다
                 got.append("근거가 확인된 대상만 바꾸고 부족한 대상은 보류(도구의 기본 규칙과 같음)")
@@ -13841,6 +13907,12 @@ def _sx_request(ctx, ft, files):
                 if cw:
                     bump("left", cw.split("(")[0])
                     stat["where"].append("%s %s() 버퍼 %s: %s" % (f["rel"], f["func"], buf, cw))
+                    if cw.startswith("보류(같은 이름의 다른 버퍼)"):   # (0.17.5) 사람이 볼 것이라 수동 검토 목록에도 올린다(조건으로 뺀 것·SQL 버퍼는 올리지 않는다)
+                        rs = [r for r in fn.rows if r["buf"] == buf]
+                        if rs:
+                            manual(f["rel"], rs[0]["a"], rs[0]["line"], "요청사항: 전문 버퍼 %s 의 위치 접근 %d곳을 바꾸지 않음(%s 함수)" % (buf, len(rs), f["func"]),
+                                   " ".join(d.text[slice(*d.line_span(rs[0]["line"]))].split())[:100],
+                                   "%s. 해당 줄 %s" % (cw, ", ".join(str(r["line"]) for r in rs[:12]) + (" 외" if len(rs) > 12 else "")))
                     continue
                 plan = _sx_plan_buffer_safe(ctx, f, buf, opts, _sx_view(ctx, sx, f["rel"]))
                 if cond["unknown"] and plan["edits"]:          # (0.17.0) 읽지 못한 조건이 있다: 기계적 변환을 하지 않고 후보로 남긴다
@@ -17041,29 +17113,38 @@ def _sx_anon_log(sx, where, e, why):
               % (where, _sx_anon_text(e), why))
 
 
+def _decl_line(d, s, pos):
+    """(0.17.5) find_decl 이 돌려준 선언 위치의 줄. 그 위치는 앞 문장의 ';' 바로 뒤라 공백을 건너뛰어야 선언이 있는 줄이 된다"""
+    while pos < len(s) and s[pos].isspace():
+        pos += 1
+    return d.line_of(pos)
+
+
 def _sx_llm_ref(fn, r, buf):
     """(0.17.4) sLLM 에 맡기는 접근 하나의 참고 자료: {"known": 도구가 아는 위치·길이, "ref": [(줄, 글)] 앞선 계산(버퍼 선언, 커서를 정하고 올린 문장)}.
     참고 줄은 고치는 범위가 아니다(답의 검사가 맡긴 줄 밖의 수정을 받지 않는다)."""
     d, s = fn.d, fn.s
     expr = s[r["a"]:r["b"]]
     names = [n for n in OrderedDict.fromkeys(re.findall(r"(?<![\w$])[A-Za-z_]\w*", expr)) if n != buf and n not in _CPP_WORDS][:6]
-    lines = set()
+    want = {}                                                  # (0.17.5) 줄 -> 그 줄에 있어야 하는 이름(선언 줄이 맞는지 이름으로 확인한다)
     dc = find_decl(s, r["pos"], buf)
     if dc and dc["kind"] == "local":
-        lines.add(d.line_of(dc["pos"]))
+        want[_decl_line(d, s, dc["pos"])] = buf
     lo = fn.blk["open"]
     for n in names:                                            # 위치 식에 쓴 변수를 정하고 바꾼 문장(=, +=, -=, ++, --)
         rx = re.compile(r"(?<![\w$.>])%s\s*(?:[-+*/]?=(?!=)|\+\+|--)|(?:\+\+|--)\s*%s(?![\w$])" % (re.escape(n), re.escape(n)))
         hits = [m.start() for m in rx.finditer(s, lo, r["pos"])]
         dn = find_decl(s, r["pos"], n)
         if dn and dn["kind"] == "local":
-            hits.append(dn["pos"])
+            want.setdefault(_decl_line(d, s, dn["pos"]), n)
         for p in sorted(hits)[-6:]:
-            lines.add(d.line_of(p))
-    lines.discard(r["line"])
+            want.setdefault(d.line_of(p), n)
+    want.pop(r["line"], None)
     ref = []
-    for ln in sorted(lines)[-10:]:
+    for ln in sorted(want)[-10:]:
         la, lb = d.line_span(ln)
+        if not re.search(r"(?<![\w$])%s(?![\w$])" % re.escape(want[ln]), s[la:lb]):   # 줄에 그 이름이 없으면 넣지 않는다(엉뚱한 줄을 참고로 주지 않는다)
+            continue
         ref.append((ln, " ".join(d.text[la:lb].split())[:140]))
     known = []
     if r["off"] is not None:
@@ -22437,6 +22518,25 @@ _SIZE_OF_RE = re.compile(r"\b(?:sizeof|_countof|ARRAYSIZE|_ARRAYSIZE)\s*\(\s*([A
 _GRADE_TAG = {1: "범위① 함수 안", 2: "범위② 파일 안(static)", 3: "범위③ 파일 밖에 영향"}
 
 
+_PLAIN_TYPES = {"char", "unsigned", "signed", "short", "int", "long", "float", "double", "bool", "BOOL", "BYTE", "WORD", "DWORD", "UINT", "INT",
+                "LONG", "ULONG", "USHORT", "UCHAR", "CHAR", "TCHAR", "WCHAR", "wchar_t", "size_t", "SIZE_T", "LPSTR", "LPCSTR", "LPTSTR", "LPCTSTR",
+                "LPWSTR", "LPCWSTR", "LPBYTE", "PBYTE", "LPVOID", "PVOID", "INT_PTR", "UINT_PTR", "LONG_PTR", "DWORD_PTR", "__int64", "struct", "const", "static"}
+
+
+def _unused_new_decl(code, n):
+    """(0.17.5) 수정한 글(마스킹)에서 n 을 선언만 하고 쓰지 않는가. 기본 타입·포인터·구조체 변수만 본다
+    (클래스 객체는 만들고 지우는 것 자체가 일일 수 있어(CWaitCursor, CSingleLock) 보지 않는다)"""
+    hits = list(re.finditer(r"(?<![\w$])%s(?![\w$])" % re.escape(n), code))
+    if len(hits) != 1:
+        return False
+    head = code[:hits[0].start()]
+    stmt = re.split(r"[;{}(,]", head)[-1]                      # 선언 문장의 타입 부분
+    words = re.findall(r"[A-Za-z_]\w*", stmt)
+    if not words:
+        return False
+    return "*" in stmt or all(w in _PLAIN_TYPES or w.isupper() for w in words)   # 기본 타입, 포인터, 대문자 typedef(구조체 별명)
+
+
 def _decl_names(code):
     """마스킹한 코드 조각에서 선언된 이름을 뽑는다. 돌려주는 값: {이름: 이름 뒤의 [..] 글자}
     문장 단위(; { } 로 나눔)로 선언 정규식(decl_regex)을 맞춰 본다. for 의 머리 안 선언은 보지 않는다."""
@@ -22556,6 +22656,9 @@ def _edit_checks(ctx, t, edits):
                 if r and r["kind"] in ("local", "param"):
                     reasons.append("새로 선언한 이름 %s 은(는) 이 함수에 이미 선언돼 있다(%s). 있는 변수를 쓰거나 다른 이름을 쓴다"
                                    % (n, " ".join(r["text"].split())[:60]))
+                elif lim.get("unused_decl_check", True) and _unused_new_decl(na, n) \
+                        and not re.search(r"(?<![\w$])%s(?![\w$])" % re.escape(n), struct1[e["end"]:fb["close"]]):
+                    reasons.append("새로 선언한 이름 %s 을(를) 어디에서도 쓰지 않는다(쓰지 않는 변수는 넣지 않는다. 오류를 고치는 데 필요 없으면 NO_CHANGE)" % n)   # (0.17.5)
         if lim.get("size_arg_check", True):
             fresh = collections.Counter(_SIZE_OF_RE.findall(na)) - collections.Counter(_SIZE_OF_RE.findall(nb))
             for n in sorted(fresh):
@@ -24768,15 +24871,22 @@ def s9_report(ctx):
     # --- 수동 검토 목록 ---
     manual_all = st.q("SELECT * FROM issues WHERE status IN ('manual','open') AND tier!='T0' ORDER BY path, line")
     holds = [r for r in manual_all if (r["note"] or "").startswith(("보류(", "sLLM 수정 실패: 보류("))]
-    manual = [r for r in manual_all if r not in holds]
+    sholds = [r for r in holds if r["source"] == "request"]   # (0.17.5) 구조 변환(요청)의 보류는 안전성(보안 CRT) 보류와 따로 적는다
+    holds = [r for r in holds if r not in sholds]
+    manual = [r for r in manual_all if r not in holds and r not in sholds]
     others = [r for r in manual if (r["note"] or "").startswith(_OTHER_FIX)]   # (0.15.5) 최종 결과에서 다른 수정이 고친 것으로 보이는 줄
     manual = [r for r in manual if r not in others]
-    L = ["# 수동 검토 목록", "", "자동으로 고치지 못했거나 사람이 확인해야 하는 항목이다. 총 %d건(아래 표 %d건, 보류 %d건, 다른 수정으로 처리된 것으로 보이는 곳 %d건)."
-         % (len(manual_all), len(manual), len(holds), len(others)), ""]
+    L = ["# 수동 검토 목록", "", "자동으로 고치지 못했거나 사람이 확인해야 하는 항목이다. 총 %d건(아래 표 %d건, 구조 변환 보류 %d건, 안전성 보류 %d건, 다른 수정으로 처리된 것으로 보이는 곳 %d건)."
+         % (len(manual_all), len(manual), len(sholds), len(holds), len(others)), ""]
     if manual:
         L += _table(["파일", "줄", "규칙/요청", "내용", "탐지된 코드", "사유"],
                     [(r["path"] or "-", r["line"], r["rule_id"], r["title"], (r["detail"] or "")[:100],
                       r["note"] or ("미처리" if r["status"] == "open" else "")) for r in manual])
+    if sholds:                                                 # (0.17.5) 구조 변환의 근거·조건이 부족해 그대로 둔 곳: 사유 끝에 푸는 방법이 있다
+        L += ["", "## 보류: 구조 변환의 근거나 조건이 부족해 원래 코드를 그대로 둔 곳(%d건)" % len(sholds), "",
+              "사유에 푸는 방법이 있다(예: 요청문에 구조체 이름을 적는다, 읽지 못한 조건 절을 고친다). 재처리 목록(retry_list.md)으로 다시 보내도 결과가 같다. "
+              "요청을 고쳐 다시 실행한다.", ""]
+        L += _table(["파일", "줄", "규칙/요청", "내용", "사유와 푸는 방법"], [(r["path"] or "-", r["line"], r["rule_id"], r["title"], r["note"]) for r in sholds])
     if holds:                                                  # (0.14.3) 바꿔도 동작이 같다고 증명하지 못해 원래 코드를 그대로 둔 줄
         L += ["", "## 보류: 안전성을 증명하지 못해 원래 코드를 그대로 둔 줄(%d건)" % len(holds), "",
               "바꾸려면 쓸 내용의 최대 길이와 NUL 이 배열에 들어간다는 근거(입력의 최대 길이, 값의 범위)가 필요하다. 근거가 있으면 사람이 고친다. "
@@ -25178,7 +25288,15 @@ def _retry_list_text(ctx, topics):
          "- `- diff 함께:` 를 `예` 로 하면 그 조각에서 이미 바꾼 줄(전→후)도 참고로 함께 보낸다. `아니오`(기본)는 고친 뒤의 코드만 보낸다. F5 에는 쓰지 않는다.",
          "- 그다음: `vupdate run --retry \"%s\"`. 결과는 새 실행 폴더에 나온다. 다음 재처리는 그 새 폴더로 한다(밀어내기). "
          "끝난 실행은 snapshot, work 를 지우므로, 재처리는 원본 패키지에서 스냅샷을 다시 만든다. 원본이 이 실행 뒤에 바뀌었으면 재처리할 수 없다." % ctx.run_dir,
-         "- 구분: " + ", ".join("%s %s" % kv for kv in RETRY_CATS.items()), ""]
+         "- 구분: " + ", ".join("%s %s" % kv for kv in RETRY_CATS.items())]
+    try:                                                       # (0.17.5) 구조 변환 보류는 이 목록에 없다: 다시 보내도 결과가 같고 요청을 고쳐야 풀린다
+        nh = ctx.store.q("SELECT COUNT(*) AS n FROM issues WHERE source='request' AND status IN ('manual','open') AND note LIKE '보류(%'")[0]["n"]
+    except Exception:
+        nh = 0
+    if nh:
+        L.append("- 구조 변환 보류 %d건은 이 목록에 넣지 않는다(다시 보내도 결과가 같다). manual_review.md 의 '구조 변환의 근거나 조건이 부족해' 절에 사유와 푸는 방법이 있다. "
+                 "요청을 고쳐 새로 실행한다." % nh)
+    L.append("")
     if not topics:
         L += ["다시 처리할 실패가 없다.", ""]
     for t in topics:

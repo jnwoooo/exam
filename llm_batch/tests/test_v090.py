@@ -384,7 +384,8 @@ def chk_responder(user):
 
 cfg1 = os.path.join(work, "one_target.json")
 with open(cfg1, "w", encoding="utf-8") as fh:
-    json.dump({"limits": {"task_max_targets": 1, "cluster_gap_lines": 0}}, fh)
+    json.dump({"limits": {"task_max_targets": 1, "cluster_gap_lines": 0,
+                          "unused_decl_check": False}}, fh)   # (0.17.5) 이 조각의 'size_t got' 은 쓰지 않는 변수라 기본이면 기각된다. 중복 선언 검사를 보려고 끈다
 m = Mock(chk_responder)
 code, text = cli(*BASEC, "--package", pkg, "--llm-endpoint", m.url, "--server-config", cfg1, "--out", os.path.join(work, "c1"))
 m.close()
@@ -396,6 +397,16 @@ check("선언 변화: 이미 있는 이름을 다시 선언한 수정은 기각"
 check("선언 변화: 선언을 없앴는데 그 이름을 쓰는 수정은 기각", "char data[16];" in src and "gets(data);" in src and "선언을 없앤 이름 data" in manual)
 check("중복 선언: 같은 블록에 같은 이름을 선언한 두 수정 가운데 뒤 것을 뺌",
       src.count("size_t got = 0;") == 1 and "fgets(a1, sizeof(a1), stdin);" in src and "gets(a2);" in src and "중복 선언" in manual)
+cfg1u = os.path.join(work, "one_target_unused.json")       # (0.17.5) 기본(unused_decl_check 켬): 쓰지 않는 새 변수를 넣은 수정은 기각
+with open(cfg1u, "w", encoding="utf-8") as fh:
+    json.dump({"limits": {"task_max_targets": 1, "cluster_gap_lines": 0}}, fh)
+m = Mock(chk_responder)
+cli(*BASEC, "--package", pkg, "--llm-endpoint", m.url, "--server-config", cfg1u, "--out", os.path.join(work, "c1u"))
+m.close()
+src_u, manual_u = out_of(os.path.join(work, "c1u"), "changed", "Src", "Read.cpp"), out_of(os.path.join(work, "c1u"), "manual_review.md")
+if tuple(int(x) for x in V.VERSION.split(".")) >= (0, 17, 5):
+    check("쓰지 않는 새 변수(0.17.5): 'size_t got = 0;' 처럼 선언만 하고 쓰지 않는 변수를 넣은 수정은 기각(원문 유지)",
+          "size_t got = 0;" not in src_u and "gets(a1);" in src_u and "새로 선언한 이름 got 을(를) 어디에서도 쓰지 않는다" in manual_u)
 cfg2 = os.path.join(work, "reject_new.json")
 with open(cfg2, "w", encoding="utf-8") as fh:
     json.dump({"limits": {"task_max_targets": 1, "cluster_gap_lines": 0, "new_name_check": "reject"}}, fh)
