@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.17.2"
+VERSION = "0.17.3"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -13235,6 +13235,36 @@ def _sx_buf_rx(buf):
     return r"\s*".join(re.escape(x) for x in re.split(r"\s*(->|\.)\s*", buf) if x)
 
 
+_SX_STR_CALLS = ("sprintf", "_stprintf", "swprintf", "wsprintf", "wsprintfA", "wsprintfW", "_snprintf", "_snprintf_s", "sprintf_s", "_stprintf_s",
+                 "_sntprintf", "_sntprintf_s", "strcat", "strcat_s", "_tcscat", "_tcscat_s", "lstrcat", "strncat", "strncat_s", "strcpy", "strcpy_s",
+                 "_tcscpy", "_tcscpy_s", "lstrcpy", "strncpy", "strncpy_s")
+_SQL_RX = re.compile(r"\bSELECT\b[\s\S]*\bFROM\b|\bINSERT\s+INTO\b|\bUPDATE\s+\w+\s+SET\b|\bDELETE\s+FROM\b|\bWHERE\b|\bVALUES\s*\(|\bORDER\s+BY\b|\bGROUP\s+BY\b"
+                     r"|\bMERGE\s+INTO\b|\bEXEC(?:UTE)?\s+\w", re.I)
+
+
+def _sx_sql_buffer(fn, buf):
+    """(0.17.3) 버퍼가 SQL 문을 조립하는 문자열 버퍼인가. 돌려주는 값: 근거 글(아니면 빈 글)
+    문자열 함수(sprintf, strcat, strcpy 류)의 첫 인자가 이 버퍼(위치를 더한 것 포함)이고, 다른 인자의 문자열 리터럴이 SQL 문(SELECT … FROM, INSERT INTO,
+    UPDATE … SET, DELETE FROM, WHERE, VALUES( …)이면 SQL 버퍼다. SQL 버퍼는 전문이 아니므로 구조체 대응·sLLM 대상에서 뺀다."""
+    a, z = fn.blk["head"], fn.blk["close"]
+    s, raw = fn.s, fn.d.text
+    b = _sx_buf_rx(buf)
+    first = re.compile(r"^\s*(?:\(\s*[A-Za-z_][\w\s]*\*?\s*\)\s*)?&?\s*\(?\s*%s(?![\w])" % b)
+    for m in re.finditer(r"\b(%s)\s*\(" % "|".join(_SX_STR_CALLS), s[a:z]):
+        op = a + m.end() - 1
+        cl = _match_fwd(s, op, "(", ")", 20000)
+        if cl < 0:
+            continue
+        spans = _sx_split(s, op + 1, cl)
+        if not spans or not first.match(s[spans[0][0]:spans[0][1]]):
+            continue
+        for x, y in spans[1:]:
+            for lit in re.findall(r'"((?:[^"\\\n]|\\.)*)"', raw[x:y]):
+                if _SQL_RX.search(lit):
+                    return "%s(%s, \"%s\")" % (m.group(1), buf, " ".join(lit.split())[:60])
+    return ""
+
+
 def _sx_owner_field(fn, buf):
     """(0.17.0) 버퍼가 '변수->필드', '변수.필드' 꼴이고 그 변수의 선언 타입이 아는 구조체이며 그 구조체에 그 필드가 있으면 (구조체 항목, 필드 노드).
     아니면 (None, None). 이런 버퍼는 이미 구조체의 필드다. 위치·길이가 맞는다고 다른 구조체에 연결하면 뜻이 틀린다."""
@@ -13608,6 +13638,8 @@ _COND_COMMENT = re.compile(r"주석|comment", re.I)
 _COND_IO = re.compile(r"송수신|송신|수신|통신|소켓|socket|\bsend\b|\brecv\b", re.I)
 _COND_BUF = re.compile(r"버퍼|buffer|전문", re.I)
 _COND_STRUCT = re.compile(r"(?:이미|기존)\s*(?:의\s*)?구조체(?:인|로\s*된|로\s*접근하는|의\s*필드)?")
+_COND_SPLIT = re.compile(r"\s*(?:[,;，、]|\.\s+|\s그리고\s|\s및\s|(?<=[않하두되])고\s+|(?<=[않하두되])며\s+|(?<=[않하두되])면서\s+)\s*")   # (0.17.3) 조건의 절 나누기
+_COND_GOAL = re.compile(r"구조체(?:를|로|의|와)?\s*(?:\S+\s+)?(?:사용|쓴다|쓰고|쓰도록|활용|바꾼다|바꾸|변환|접근)")      # (0.17.3) 변환의 목적과 같은 절
 _IO_CALLS = ("send", "recv", "sendto", "recvfrom", "WSASend", "WSARecv", "WSASendTo", "WSARecvFrom", "ReadFile", "WriteFile",
              "fread", "fwrite", "_read", "_write", "read", "write", "DeviceIoControl", "TransmitFile")
 
@@ -13626,26 +13658,35 @@ def _req_conditions(ctx):
     out = {"excl": [], "only": [], "comment": False, "io": False, "keep_struct": False, "unknown": [], "seen": []}
     known = _code_names(ctx)
     for c in [str(x).strip() for x in (ctx.request.get("common") or []) if str(x).strip()]:
-        names = [n for n in OrderedDict.fromkeys(re.findall(r"[A-Za-z_]\w*", c)) if n in known and n not in _CPP_WORDS]
-        got = []
-        if _COND_COMMENT.search(c):
-            out["comment"] = True
-            got.append("주석을 바꾸는 수정은 뺀다")
-        if _COND_IO.search(c) and _COND_BUF.search(c):
-            out["io"] = True
-            got.append("송수신 호출에 넘기는 배열의 선언은 바꾸지 않는다")
-        if _COND_STRUCT.search(c) and _COND_EXCL.search(c):
-            out["keep_struct"] = True
-            got.append("이미 구조체의 필드로 접근하는 버퍼는 바꾸지 않는다")
-        if names and _COND_ONLY.search(c):
-            out["only"] += [n for n in names if n not in out["only"]]
-            got.append("대상을 %s 로 한정" % ", ".join(names[:6]))
-        elif names and _COND_EXCL.search(c):
-            out["excl"] += [n for n in names if n not in out["excl"]]
-            got.append("대상에서 %s 를 뺀다" % ", ".join(names[:6]))
-        if not got:
-            out["unknown"].append(c)
-        out["seen"].append((c, "; ".join(got) or "기계적 변환에 적용할 뜻을 읽지 못함(그 요청의 기계적 변환은 보류)"))
+        means, miss = [], []                                   # (0.17.3) 절마다 읽는다. 한 절이라도 읽지 못하면 그 절을 unknown 으로 남긴다
+        for cl in [x.strip(" .") for x in _COND_SPLIT.split(c) if x and x.strip(" .")]:
+            names = [n for n in OrderedDict.fromkeys(re.findall(r"[A-Za-z_]\w*", cl)) if n in known and n not in _CPP_WORDS]
+            got = []
+            if _COND_COMMENT.search(cl):
+                out["comment"] = True
+                got.append("주석을 바꾸는 수정은 뺀다")
+            if _COND_IO.search(cl) and _COND_BUF.search(cl):
+                out["io"] = True
+                got.append("송수신 호출에 넘기는 배열의 선언은 바꾸지 않는다")
+            if _COND_STRUCT.search(cl) and _COND_EXCL.search(cl):
+                out["keep_struct"] = True
+                got.append("이미 구조체의 필드인(선언 타입을 확인한) 버퍼는 바꾸지 않는다")
+            if names and _COND_ONLY.search(cl):
+                out["only"] += [n for n in names if n not in out["only"]]
+                got.append("대상을 %s 로 한정" % ", ".join(names[:6]))
+            elif names and _COND_EXCL.search(cl):
+                out["excl"] += [n for n in names if n not in out["excl"]]
+                got.append("대상에서 %s 를 뺀다" % ", ".join(names[:6]))
+            if not got and _COND_GOAL.search(cl) and not _COND_EXCL.search(cl):
+                got.append("변환의 목적(구조체 사용)과 같음")
+            if got:
+                means.append("'%s': %s" % (cl, "; ".join(got)))
+            else:
+                miss.append(cl)
+        if miss:
+            out["unknown"].append(c if len(miss) == 1 and miss[0] == c.strip(" .") else "%s (읽지 못한 절: %s)" % (c, " / ".join(miss)))
+        out["seen"].append((c, " / ".join(means + ["'%s': 읽지 못함" % m for m in miss])
+                            + (" → 그 요청의 기계적 변환은 보류" if miss else "")))
     ctx._req_cond = (key, out)
     return out
 
@@ -13662,6 +13703,8 @@ def _cond_target_why(cond, rel, func, names):
 def _sx_request(ctx, ft, files):
     """구조 분석 요청 하나(buffer_fields 또는 record_group)를 처리한다. 돌려주는 값: 변경 계약 dict(보고서에 실린다)
     확인된 것은 수정 레코드(검토 표시)로, 바꾸지 못한 것은 사유와 위치를 적은 수동 검토 이슈로 남긴다."""
+    if ft.get("_files"):                                       # (0.17.3) 요청문 의도의 파일 범위(그 밖의 함수는 보지 않는다)
+        files = _scope_files(files, ft["_files"])
     st, kind = ctx.store, ft["type"]
     res, sx = _sx_scan(ctx, files), _sx_structs(ctx)
     apply_on = ft.get("apply", True) is not False
@@ -13719,8 +13762,14 @@ def _sx_request(ctx, ft, files):
                 if not _sx_hit(targets, f["rel"], f["func"], [buf] + [o["type"] for o in fn.overlays]):
                     continue
                 cw = _cond_target_why(cond, f["rel"], f["func"], [buf] + [o["type"] for o in fn.overlays if o["buf"] == buf])   # (0.17.0) 공통 조건으로 후보를 가른다
-                if not cw and cond["keep_struct"] and (fn.bufs[buf]["kind"] == "member" or any(o["buf"] == buf for o in fn.overlays)):
-                    cw = "요청 조건: 이미 구조체의 필드로 접근하는 버퍼는 바꾸지 않음"
+                if not cw and cond["keep_struct"]:          # (0.17.3) 선언 타입과 필드를 확인한 버퍼만 '이미 구조체'다(분석상 member 에는 선언을 찾지 못한 버퍼도 있다)
+                    own_e, own_n = _sx_owner_field(fn, buf)
+                    if own_e is not None:
+                        cw = "요청 조건: 이미 구조체 %s 의 필드 %s 인 버퍼는 바꾸지 않음" % (own_e["names"][-1], own_n["path"])
+                if not cw:                                     # (0.17.3) SQL 문을 조립하는 문자열 버퍼는 전문이 아니다(구조체 대응·sLLM 대상에서 뺀다)
+                    sql_ev = _sx_sql_buffer(fn, buf)
+                    if sql_ev:
+                        cw = "SQL 문을 조립하는 버퍼(전문 아님. 근거 %s)" % sql_ev
                 if cw:
                     bump("left", cw.split("(")[0])
                     stat["where"].append("%s %s() 버퍼 %s: %s" % (f["rel"], f["func"], buf, cw))
@@ -14027,7 +14076,8 @@ def _sx_write_scan(ctx):
             n += 1
             plan = (f.get("plans") or {}).get(buf)
             L += ["", "### %s:%d %s() 의 버퍼 `%s` (%s)" % (f["rel"], f["line"], f["func"], buf, {"param": "함수 인자", "local": "지역 배열", "global": "전역",
-                                                                                          "member": "멤버로 보임"}[fn.bufs[buf]["kind"]]), ""]
+                                                                                          "member": ("구조체 필드(%s, 선언 타입 확인)" % _sx_owner_field(fn, buf)[0]["names"][-1]
+                                                                                                     if _sx_owner_field(fn, buf)[0] is not None else "멤버로 보임(선언을 찾지 못함)")}[fn.bufs[buf]["kind"]]), ""]
             if plan is not None:
                 L.append("- 처리: %s%s" % (_SX_MODE.get(plan["mode"], "바꾸지 않음"), (" / 구조체 `%s`" % plan["struct"]) if plan["struct"] else ""))
                 if plan["why"]:
@@ -14642,6 +14692,10 @@ def _array_request(ctx, ft):
     apply_ok, reasons = _array_gate(ft, plan, policy)
     if total != classified:                                    # 일어나면 안 되는 일. 어긋나면 적용하지 않는다
         apply_ok, reasons = False, reasons + ["분류한 수(%d)가 이름이 나온 수(%d)와 다름" % (classified, total)]
+    if ft.get("_files"):                                       # (0.17.3) 의도의 파일 범위 밖에서도 쓰이는 배열은 바꾸지 않는다(한 배열은 전부 바꾸거나 하나도 안 바꾼다)
+        outside = sorted({x["rel"] for x in plan["sites"] if x.get("rel") and not _scope_files([x["rel"]], ft["_files"])})
+        if outside:
+            apply_ok, reasons = False, reasons + ["요청의 파일 범위(%s) 밖에서도 쓰임: %s" % (", ".join(ft["_files"]), ", ".join(outside[:5]))]
     cond = _req_conditions(ctx)                                # (0.17.0) 공통 조건을 수정 레코드를 만들기 전에 적용한다
     prim = next((c for c in plan.get("decls") or [] if c.get("primary")), None) or {}
     cw = _cond_target_why(cond, prim.get("rel", ""), (prim.get("func") or (0, 0, ""))[2] if prim.get("func") else "", [ft["target"]])
@@ -15242,9 +15296,24 @@ def _ask_unresolved(ctx, rid, title, text, why, path="", line=0):
                 "VALUES(?,0,0,?,'request',?,'T3',0,?,?,0,'manual',?)", (path or "", int(line or 0), rid, title, text[:300], why[:600]))
 
 
+def _scope_files(files, pats):
+    """(0.17.3) 요청의 파일 범위(pats: 경로·패턴·파일 이름)에 드는 파일만. 패턴이 없으면 그대로"""
+    pats = [str(p).strip().replace("\\", "/").lower() for p in (pats or []) if str(p).strip()]
+    if not pats:
+        return list(files)
+    out = []
+    for rel in files:
+        r = rel.lower()
+        if any(fnmatch.fnmatch(r, p) or fnmatch.fnmatch(r, "*/" + p) or r.startswith(p.rstrip("*").rstrip("/") + "/") or os.path.basename(r) == p
+               for p in pats):
+            out.append(rel)
+    return out
+
+
 def _analyze_asks(ctx, files):
     """요청문(--ask)을 분석해 ctx.request 의 asks(대상을 찾을 의도), features(배열 요청),
     common(조건)에 넣는다. S5 의 처음에 부른다. 돌려주는 값: (변경 계약 요약 목록, 계획 기록 목록)"""
+    files_param = files                                        # (0.17.3) 받은 파일 목록(의도마다 범위를 좁혔다가 되돌린다)
     st, req, lim = ctx.store, ctx.request, ctx.cfg["limits"]
     req["features"] = [f for f in req.get("features") or [] if not f.get("_auto")]
     req["common"] = list(req["common_base"] if req.get("common_base") is not None else (req.get("common") or []))
@@ -15279,6 +15348,7 @@ def _analyze_asks(ctx, files):
             continue
         LOG5.info("요청 %s: 의도 %d개로 나눔(%s)" % (ask["id"], len(intents), ", ".join(i["type"] for i in intents)))
         for k, it in enumerate(intents, 1):
+            files = files_param                        # (0.17.3) 구조 변환이 의도의 파일 범위로 좁힌 목록을 다음 의도로 넘기지 않는다
             iid, typ = "%s-%d" % (ask["id"], k), it["type"]
             ok_names = [n for n in it["names"] if n in known]
             lost, widened, wide_set = [n for n in it["names"] if n not in known], OrderedDict(), set()
@@ -15318,6 +15388,15 @@ def _analyze_asks(ctx, files):
                 # 순서: (1) 이름이 구조 분석의 대상(전문 버퍼, 지역 병렬 배열, 그 함수)이면 구조 분석으로 (2) 배열 선언이 있고 열·요소를
                 #       필드로 삼을 수 있으면 옛 변환기로 (3) 어느 쪽도 아닌 이름은 코드의 위치와 함께 적는다.
                 #       이름으로 대상을 하나도 정하지 못하면(일반 명칭만 받았으면) 구조 분석이 탐지한 전체를 대상으로 한다.
+                scope = [p for p in (it.get("files") or []) if p]   # (0.17.3) 의도의 파일 범위를 구조 변환에도 건다
+                files = _scope_files(files_param, scope)
+                if scope and not files:
+                    files = files_param
+                    r["result"] = "파일 범위 %s 에 맞는 파일이 없어 구조 변환을 하지 않음(범위를 넓히지 않는다)" % ", ".join(scope)
+                    LOG5.warn("요청 %s: %s" % (iid, r["result"]))
+                    _ask_unresolved(ctx, iid, "파일 범위에 맞는 파일이 없음", it["instruction"], r["result"])
+                    note(iid, "요청문(구조 변환)", "요청문: %s / %s" % (it["instruction"], r["result"]))
+                    continue
                 res = _sx_scan(ctx, files)
                 sx_known = _sx_names(res)
                 made, sx_names, failed, hints = [], [], [], []
@@ -15325,7 +15404,13 @@ def _analyze_asks(ctx, files):
                     st_names = set(_sx_structs(ctx)["by_name"])
                 except Exception:
                     st_names = set()
+                guessed = [n for n in ok_names if n not in wide_set and not re.search(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % re.escape(n), ask["text"], re.I)]
+                if guessed:                                    # (0.17.3) 요청 원문에 적히지 않은 이름(모델이 추측): 사용자가 가리킨 대상이 아니므로 대상·근거로 쓰지 않는다
+                    r["names_guessed"] = guessed
+                    LOG5.warn("요청 %s: 요청 원문에 없는 이름 %s 은(는) 모델이 추측한 것이라 구조 변환의 대상으로 삼지 않습니다" % (iid, ", ".join(guessed)))
                 for j, n in enumerate(ok_names):
+                    if n in guessed:
+                        continue
                     if n in st_names:                          # (0.17.0) 요청문이 이름을 적은 기존 구조체: 대상이 아니라 대응의 근거(명시적 지정)로 쓴다
                         hints.append(n)
                         continue
@@ -15345,6 +15430,8 @@ def _analyze_asks(ctx, files):
                     if ft is None:
                         failed.append((n, why2) + _name_where(ctx, files, n))
                         continue
+                    if scope:
+                        ft["_files"] = list(scope)             # (0.17.3) 배열 요청도 의도의 파일 범위를 지킨다(범위 밖에서도 쓰이면 바꾸지 않는다)
                     req["features"].append(ft)
                     auto_feats.append(ft)
                     made.append("%s(필드 %s)" % (n, ", ".join(list(ft["mapping"].values())[:12])))
@@ -15360,7 +15447,7 @@ def _analyze_asks(ctx, files):
                 if sx_names or (not made and not tables and has_sx):
                     for suffix, t in (("-buf", "buffer_fields"), ("-rec", "record_group")):
                         ft = {"id": iid + suffix, "type": t, "targets": list(sx_names), "_auto": True, "_text": it["instruction"],
-                              "_struct_hint": list(hints)}
+                              "_struct_hint": list(hints), "_files": list(scope)}   # (0.17.3) 의도의 파일 범위
                         req["features"].append(ft)
                         auto_feats.append(ft)
                     r["result"] += ("구조 분석으로 처리(전문 버퍼의 필드 접근 %s-buf, 지역 병렬 배열의 묶음 %s-rec). 대상: %s. "
@@ -15937,6 +16024,8 @@ def _ask_trace_report_lines(ctx):
                 names += " (넓혀 찾음: %s)" % ", ".join(r["names_widened"])
             if r.get("names_dropped"):
                 names += ("; " if names else "") + "코드에 없어 버림: " + ", ".join(r["names_dropped"])
+            if r.get("names_guessed"):                         # (0.17.3)
+                names += ("; " if names else "") + "원문에 없어(모델 추측) 대상으로 삼지 않음: " + ", ".join(r["names_guessed"])
             if r.get("words"):
                 names += ("; " if names else "") + "낱말: " + ", ".join(r["words"])
             extra = "".join(" / %s %d" % (lab, t[k]) for k, lab in (("llm_keep", "sLLM 이 고칠 필요가 없다고 본 곳"), ("merged", "다른 수정에 포함")) if t[k])
@@ -15989,6 +16078,8 @@ def _write_ask_trace(ctx, final=False):
         for r in its:
             t = _ask_tally(ctx, r["id"])
             L += ["", "### %s [%s]" % (r["id"], r["type"]), "", "- 지시: %s" % r["instruction"], "- 처리 경로와 결과: %s" % (r.get("result") or "-")]
+            if r.get("names_guessed"):                         # (0.17.3)
+                L.append("- 원문에 없어(모델 추측) 대상으로 삼지 않은 이름: %s" % ", ".join(r["names_guessed"]))
             L += ["- 넓혀 찾은 이름(--ask-match %s): %s -> %s" % (r.get("match_level", "?"), k, v) for k, v in (r.get("names_widened") or {}).items()]
             L += ["- 알아 둘 것: " + w for w in r.get("warnings") or []]
             for c in r.get("check") or []:
@@ -17034,8 +17125,17 @@ def _sx_llm_guidance(ctx, ft, near_text, rel=None):
     if not cands:                                           # 조각에는 이름이 없다: 요청을 만들 때 함수에서 고른 후보를 쓴다
         picked = ((ft.get("_llm_by_file") or {}).get(rel) if rel else None) or ft.get("_llm_structs") or []
         cands = [sx["by_name"][n] for n in picked if n in sx["by_name"] and sx["by_name"][n].get("ok")][:4]
-    tables = "; ".join("%s(크기 %d%s): %s" % (e["names"][-1], e["size"], (", 정의 %s" % e["rel"]) if e["names"][-1] in sx["dup"] else "", " ".join(
-        "%s[%d..%d)" % (x["path"], x["off"], x["off"] + x["size"]) for x in e["nodes"] if x.get("leaf"))[:700]) for e in cands)
+    def _leafs(e):                                          # (0.17.3) 필드 목록을 글자 수로 자르지 않고 필드 단위로 줄이며, 줄였으면 줄였다고 적는다
+        items = ["%s[%d..%d)" % (x["path"], x["off"], x["off"] + x["size"]) for x in e["nodes"] if x.get("leaf")]
+        out_, n_ = [], 0
+        for it_ in items:
+            if n_ + len(it_) + 1 > 700 and out_:
+                return " ".join(out_) + " … (필드 %d개 더 있음: 목록에 없는 위치는 고치지 않는다)" % (len(items) - len(out_))
+            out_.append(it_)
+            n_ += len(it_) + 1
+        return " ".join(out_)
+    tables = "; ".join("%s(크기 %d%s): %s" % (e["names"][-1], e["size"], (", 정의 %s" % e["rel"]) if e["names"][-1] in sx["dup"] else "", _leafs(e))
+                       for e in cands)
     how = ("이 조각에 그 구조체를 겹쳐 보는 포인터나 구조체 변수가 이미 있으면 그것의 필드를 쓴다. 없으면 ((구조체*)버퍼)->필드 꼴로 쓴다(버퍼가 const 면 const 구조체*)."
            if ft.get("cast") == "add" else
            "이 조각에 그 구조체를 겹쳐 보는 포인터나 구조체 변수가 이미 있으면 그것의 필드를 쓴다. 없으면 그 줄은 고치지 않는다(새 포인터나 캐스팅을 추가하지 않는다).")

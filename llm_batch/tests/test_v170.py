@@ -297,11 +297,13 @@ check("3. 읽지 못한 조건: 기계적 변환을 하지 않고(요청 수정 
       not [e for e in re_["edits"] if e["origin"] == "request"]
       and any("보류: 요청 조건(변수 이름은 헝가리안 표기를 따른다)" in (i["note"] or "") for i in re_["issues"] if i["status"] == "manual"))
 check("3. 보고서에 조건과 읽은 뜻(읽지 못함)이 나옴",
-      "| 변수 이름은 헝가리안 표기를 따른다 | 기계적 변환에 적용할 뜻을 읽지 못함(그 요청의 기계적 변환은 보류) |" in re_["report"])
+      ("| 변수 이름은 헝가리안 표기를 따른다 | 기계적 변환에 적용할 뜻을 읽지 못함(그 요청의 기계적 변환은 보류) |" in re_["report"]   # 0.17.0~0.17.2 표기
+       or "| 변수 이름은 헝가리안 표기를 따른다 | '변수 이름은 헝가리안 표기를 따른다': 읽지 못함 → 그 요청의 기계적 변환은 보류 |" in re_["report"]))   # (0.17.3) 절마다
 rf = run("f", pkg, request=dict(REQ, common=["주석은 바꾸지 않는다"]))
 check("3. 주석 조건은 읽어서 적용(주석을 건드리지 않는 변환은 그대로 함)",
       "offsetof(MSG_HDR, szName)" in func(changed(rf, "Src/Proc.cpp"), "ParseDecl", "ParseField")
-      and "| 주석은 바꾸지 않는다 | 주석을 바꾸는 수정은 뺀다 |" in rf["report"])
+      and ("| 주석은 바꾸지 않는다 | 주석을 바꾸는 수정은 뺀다 |" in rf["report"]
+           or "| 주석은 바꾸지 않는다 | '주석은 바꾸지 않는다': 주석을 바꾸는 수정은 뺀다 |" in rf["report"]))   # (0.17.3) 절마다 적는다
 _rc = getattr(V, "_req_conditions", None)                     # 옛 판에는 없다
 cond = {"io": False, "keep_struct": False, "unknown": [1]} if _rc is None else _rc(type("C", (), {"request": {"common": ["송수신 경계의 바이트 버퍼는 필요하면 유지하고 내부 처리에서 구조체를 사용한다",
                                                                   "이미 구조체로 된 버퍼는 그대로 둔다"]}, "_code_names": set(), "store": None})())
