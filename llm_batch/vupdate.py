@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.18.0"
+VERSION = "0.18.1"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -11404,6 +11404,32 @@ def _sx_shape_size(shapes, k):
     return base * _prod(dims[k:]) if k <= len(dims) else None
 
 
+def _sx_node_path(e, path):
+    """(0.18.1) 구조체 e 의 필드 경로(칸 첨자 포함)의 노드. 펼친 노드가 있으면 그것, 없으면 배열 필드의 칸 정의(elem_nodes)로 계산한다.
+    돌려주는 값: 노드 dict({"path", "off", "size", "char", "array", "ndims", "leaf"}) 또는 None. 경로는 'arr[k]' 또는 'arr[k].필드…' 꼴 한 단계만 계산한다."""
+    p_ = "".join(path.split())
+    for x in e["nodes"]:
+        if x["path"] == p_:
+            return x
+    m = re.match(r"^(.*?)\[(\d+)\](?:\.(.+))?$", p_)
+    if not m:
+        return None
+    base = next((x for x in e["nodes"] if x["path"] == m.group(1)), None)
+    if base is None or not base.get("array") or not base.get("elem_nodes") or not base.get("count"):
+        return None
+    k = int(m.group(2))
+    if k >= base["count"]:
+        return None
+    rest = m.group(3) or ""
+    if not rest:                                               # 칸 자체(arr[k]): sizeof(((T*)0)->arr[0]) 은 칸 크기
+        one = base["elem_nodes"][0] if (len(base["elem_nodes"]) == 1 and base["elem_nodes"][0]["path"] == "") else None
+        return dict(one or {"array": False, "ndims": 0, "char": False, "leaf": False}, path=p_, off=base["off"] + k * base["elem"], size=base["elem"])
+    sub = next((x for x in base["elem_nodes"] if x["path"] == rest), None)
+    if sub is None:
+        return None
+    return dict(sub, path=p_, off=base["off"] + k * base["elem"] + sub["off"])
+
+
 def _sx_path_size(e, path, consts):
     """(0.17.5) 구조체 e 의 필드 경로 path(칸 첨자 포함 가능)의 크기. 칸마다 펼친 노드 → 첨자를 [0] 으로 → 끝 첨자를 차원으로 나눔 순서로 찾는다"""
     by = {x["path"]: x for x in e["nodes"]}
@@ -11412,6 +11438,9 @@ def _sx_path_size(e, path, consts):
     p0 = re.sub(r"\[[^\[\]]*\]", "[0]", path)                  # 칸의 크기는 첨자와 관계없다(item[i].szCd == item[0].szCd)
     if p0 in by:
         return by[p0]["size"]
+    x0 = _sx_node_path(e, p0)                                  # (0.18.1) 펼치지 않은 큰 배열의 칸: 칸 정의에서
+    if x0 is not None:
+        return x0["size"]
     m = re.match(r"^(.*?)((?:\[[^\[\]]*\])+)$", p0)
     if m:
         x = by.get(m.group(1)) or by.get(re.sub(r"\[0\]", "", m.group(1)))
@@ -11487,7 +11516,11 @@ def _sx_layout_mem(ctx, sx, mem, kind, rel, consts, depth):
             nodes.append({"path": m["name"], "off": at, "size": base * n, "array": bool(m["dims"]), "ndims": len(m["dims"]),
                           "char": sub_nodes is None and base == 1, "leaf": sub_nodes is None or bool(m["dims"]) or not sub_nodes,
                           "elem": (base * n // _sx_first_dim(m["dims"], consts)) if m["dims"] else base, "count": _sx_first_dim(m["dims"], consts) if m["dims"] else 1,   # (0.17.4) 배열 한 칸의 크기와 칸 수
-                          "dimv": [const_value(x, consts) for x in m["dims"]]})                                    # (0.17.5) 차원마다의 칸 수(sizeof(필드[2]) 계산)
+                          "dimv": [const_value(x, consts) for x in m["dims"]],                                     # (0.17.5) 차원마다의 칸 수(sizeof(필드[2]) 계산)
+                          "elem_nodes": ([dict(x) for x in sub_nodes] if (sub_nodes and len(m["dims"]) == 1) else
+                                         ([{"path": "", "off": 0, "size": base * n // max(1, _sx_first_dim(m["dims"], consts)), "array": True, "ndims": 1,
+                                            "char": True, "leaf": True}] if (m["dims"] and len(m["dims"]) == 2 and base == 1 and not sub_nodes) else None))})
+            # (0.18.1) elem_nodes: 칸 하나의 정의(칸 안의 위치). 칸 수가 펼치기 상한을 넘어도 필요한 칸의 위치를 계산한다
             if sub_nodes and not m["dims"]:
                 nodes += [dict(x, path=m["name"] + "." + x["path"], off=at + x["off"]) for x in sub_nodes]
             elif m["dims"] and (sub_nodes or (len(m["dims"]) == 2 and base == 1)):   # (0.17.4) 구조체 배열과 2차원 char 배열은 칸마다 펼친다(배열[2].필드의 위치를 구한다)
@@ -11758,6 +11791,7 @@ class _SxFn:
         self.log_cases = False                                 # (0.13.0) S5 의 첫 분석만 확인 사례([36])를 남긴다(수정 뒤 다시 읽는 분석은 남기지 않는다)
         self.s, self.consts = d.struct, _sx_consts(ctx)
         self.rows, self.why, self.overlays, self.stride, self.bufs = [], {}, [], {}, {}
+        self.loops = {}                                        # (0.18.1) 반복마다: {태그: {"kw", "line", "entry": 들어올 때 값, "idx": {반복 변수: 증가량}, "steady", "count", "nested"}}
         self.ints, self.assigned, self._decls, self.dead = set(), {}, {}, set()
         self.multi_decl = {}                                   # (0.17.4) 이 함수에서 따로 두 번 이상 선언한 같은 이름: {이름: [선언 줄]}
         self.pick = {}                                         # (0.17.6) 같은 이름을 선언별로 나눠 볼 때 고른 선언: {이름: 함수 안 선언의 순번(0부터)}
@@ -11981,23 +12015,38 @@ class _SxFn:
                 return None
             t = t[:m.start()] + str(v) + t[m.end():]
         t = re.sub(r"\(\s*(?:unsigned\s+)?(?:%s)\s*\)" % "|".join(_SX_INT_TYPES), "", t)
-        names, tag = {}, ""
+        names, tag, tvar = {}, "", None
         for n in set(re.findall(r"(?<!\w)[A-Za-z_]\w*", t)):
             if n in env:
                 v = env[n]
                 if v is None:
                     return None
                 if v[0]:
-                    if tag or re.search(r"[*/]", t) or re.search(r"-\s*%s\b" % re.escape(n), t):
-                        return None
-                    tag = v[0]
+                    if tag:
+                        return None                            # 반복 안의 값이 둘: 모른다
+                    tag, tvar = v[0], n
                 names[n] = v[1]
             elif n in self.consts:
                 names[n] = self.consts[n]
             else:
                 return None
-        val = const_value(t, names)
-        return None if val is None else (tag, val)
+        if not tag:
+            val = const_value(t, names)
+            return None if val is None else ("", val)
+        # (0.18.1) 반복 안의 값 하나에 대한 1차식만 계산한다: 값 = c0 + coef × (그 변수). coef 가 1 이면 지금까지처럼 (태그, 값),
+        # 1 이 아니면 태그에 '@변수*coef' 를 붙인다(인덱스 × 요소 간격: i * sizeof(ITEM)). 음수·0·1차식이 아니면 모른다.
+        cs = []
+        for x in (0, 1, 2):
+            cs.append(const_value(t, dict(names, **{tvar: x})))
+        if any(c is None for c in cs):
+            return None
+        coef = cs[1] - cs[0]
+        if coef <= 0 or cs[2] - cs[0] != 2 * coef:
+            return None
+        if coef != 1 and "@" in tag:
+            return None
+        val = cs[0] + coef * names[tvar]
+        return (tag if coef == 1 else "%s@%s*%d" % (tag, tvar, coef)), val
 
     # ---- 버퍼의 위치를 가리키는 꼴
     def base_at(self, a, b):
@@ -12426,7 +12475,7 @@ class _SxFn:
                         i = k
                     else:
                         a0, b0, nxt0 = self.body_span(cl + 1, end)
-                        head_mods = set()
+                        head_mods, semis = set(), []
                         if kw == "for":
                             semi, depth = -1, 0
                             for q in range(op + 1, cl):
@@ -12435,14 +12484,35 @@ class _SxFn:
                                 elif s[q] in ")]":
                                     depth -= 1
                                 elif s[q] == ";" and depth == 0:
-                                    semi = q
-                                    break
+                                    semis.append(q)
+                            semi = semis[0] if semis else -1
                             if semi > 0:
                                 self.stmt(op + 1, semi, env, tags)
                                 head_mods = self.modified(semi + 1, cl)
-                        mods = self.modified(a0, b0) | head_mods
+                        body_mods = self.modified(a0, b0)
+                        mods = body_mods | head_mods
                         tag = "L%d" % line
-                        if kw != "switch":
+                        if kw != "switch":                     # (0.18.1) 반복에 들어올 때의 값(커서 시작값, 반복 변수의 처음 값)을 남긴다
+                            self.loops[tag] = {"kw": kw, "line": line, "entry": {n: env.get(n) for n in mods if n in env}, "idx": {}, "steady": False,
+                                               "count": None, "nested": any(str(x).startswith("loop:") for x in tags), "body_mods": set(body_mods)}
+                            if kw == "for" and len(semis) == 2:
+                                cond, incr = s[semis[0] + 1:semis[1]], s[semis[1] + 1:cl]
+                                for n in head_mods:            # 반복 변수: 머리의 증가문으로만 바뀌고(몸에서 바꾸지 않음) 증가량이 상수
+                                    if n in body_mods:
+                                        continue
+                                    im = re.match(r"^\s*(?:%s\s*\+\+|\+\+\s*%s|%s\s*\+=\s*([^,;]+?)|%s\s*=\s*%s\s*\+\s*([^,;]+?))\s*$"
+                                                  % ((re.escape(n),) * 5), incr)
+                                    if im:
+                                        stp = const_value((im.group(1) or im.group(2) or "1").strip(), self.consts)
+                                        if stp:
+                                            self.loops[tag]["idx"][n] = stp
+                                            cm = re.match(r"^\s*%s\s*(<=?)\s*([^&|;]+?)\s*$" % re.escape(n), cond)
+                                            if cm:
+                                                lim = const_value(cm.group(2), self.consts)
+                                                ent = env.get(n)
+                                                if lim is not None and ent is not None and not ent[0] and stp > 0:
+                                                    hi = lim + (1 if cm.group(1) == "<=" else 0)
+                                                    self.loops[tag]["count"] = max(0, -(-(hi - ent[1]) // stp))   # 도는 횟수(올림)
                             for n in mods:
                                 if n in env:
                                     env[n] = (tag, 0)
@@ -12451,6 +12521,8 @@ class _SxFn:
                             self.stmt(op + 1, cl, dict(e1), tags + ["loop:%d" % line], access_only=True)
                         self.walk(a0, b0, e1, tags + [("loop:%d" % line) if kw != "switch" else "switch"], sw=dict(env) if kw == "switch" else None)
                         steady = not re.search(r"\b(?:continue|break|goto|return)\b", s[a0:b0])
+                        if tag in self.loops:
+                            self.loops[tag]["steady"] = steady
                         for n in mods:
                             if n not in env:
                                 continue
@@ -13512,6 +13584,70 @@ def _sx_scan(ctx, files):
 
 
 # ---- 전문 버퍼: 확정된 접근을 기존 구조체의 필드에 대응시킨다
+def _sx_loop_norm(fn, r):
+    """(0.18.1) 반복 안의 접근 r 의 주소를 '시작 A + 바퀴 번호 j × 간격 B' 로 나타낸다(j 는 0부터). 돌려주는 값: ((반복 태그, A, B, 변수), "") 또는 (None, 사유)
+    단순 반복만: 겹친 반복이 아니고, 몸에 continue/break/goto/return 이 없고, 들어올 때 값이 정해진 변수 하나(커서 또는 반복 변수)로 정해지는 주소.
+    커서는 바퀴마다 늘어나는 양(stride)이 상수여야 하고, 반복 변수는 머리의 증가문으로만 상수만큼 늘어야 한다."""
+    off = r.get("off")
+    if off is None or not off[0]:
+        return None, "반복 안의 접근이 아님"
+    base, _, rest = off[0].partition("@")
+    L = fn.loops.get(base)
+    if not L:
+        return None, "반복의 정보를 찾지 못함"
+    if L["nested"] or sum(1 for x in r["tags"] if str(x).startswith("loop:")) != 1:
+        return None, "겹친 반복 안의 접근"
+    if not L["steady"]:
+        return None, "반복 몸에 continue/break/goto/return 이 있어 바퀴마다 같은 만큼 나아간다고 볼 수 없음"
+    if any(str(x).startswith("switch") for x in r["tags"]):
+        return None, "switch 안의 접근"
+    if rest:                                                   # 반복 변수 × 상수(i * 30 + 4)
+        var, _, cf = rest.partition("*")
+        coef = int(cf)
+        stp, ent = L["idx"].get(var), L["entry"].get(var)
+        if not stp or ent is None or ent[0]:
+            return None, "반복 변수 %s 의 처음 값이나 증가량을 모름" % var
+        return (base, off[1] + coef * ent[1], coef * stp, var), ""
+    names = [n for n in OrderedDict.fromkeys(re.findall(r"(?<![\w.>])[A-Za-z_]\w*", fn.s[r["a"]:r["b"]])) if n in L["entry"]]
+    if len(names) != 1:
+        return None, "주소 식에 반복 안에서 바뀌는 변수가 %d개" % len(names)
+    n = names[0]
+    ent = L["entry"][n]
+    if ent is None or ent[0]:
+        return None, "커서 %s 의 반복 시작값을 모름" % n
+    stp = L["idx"].get(n) if n in L["idx"] else fn.stride.get((base, n))
+    if not stp:
+        return None, "커서 %s 가 바퀴마다 늘어나는 양이 일정하지 않음" % n
+    return (base, ent[1] + off[1], stp, n), ""
+
+
+def _sx_find_cell(e, A, B, ln, count):
+    """(0.18.1) 구조체 e 안에서 '시작 A, 간격 B, 길이 ln' 으로 바퀴마다 나아가는 접근이 가리키는 배열 필드의 칸과 그 안의 필드.
+    배열 필드의 칸 크기가 B 이고, 첫 바퀴의 칸 e0 부터 도는 횟수 count 만큼의 칸이 배열 안에 있어야 한다(count 를 모르면 증명하지 못함).
+    돌려주는 값: ({"arr", "e0", "sub", "node", "inside"}, "") 또는 (None, 사유)"""
+    why = "간격 %d바이트인 배열 필드가 없음" % B
+    for x in e["nodes"]:
+        if not x.get("array") or not x.get("elem_nodes") or x.get("elem") != B or not (x["off"] <= A < x["off"] + x["size"]):
+            continue
+        if "[" in x["path"]:
+            continue
+        q = A - x["off"]
+        e0, fo = q // B, q % B
+        if count is None:
+            return None, "반복 횟수를 정하지 못해 배열 %s(칸 %d개) 안에 머무는지 증명하지 못함" % (x["path"], x["count"])
+        if e0 + count > x["count"]:
+            return None, "반복 %d번이 배열 %s 의 칸 %d부터 %d개를 넘음" % (count, x["path"], e0, x["count"])
+        ex = [y for y in x["elem_nodes"] if y["leaf"] and y["off"] == fo and y["size"] == ln]
+        if ex:
+            return {"arr": x["path"], "e0": e0, "sub": ex[0]["path"], "node": ex[0], "inside": False, "count": x["count"]}, ""
+        ins = [y for y in x["elem_nodes"] if y["leaf"] and y["off"] == fo and y.get("char") and y.get("ndims", 1) <= 1 and ln < y["size"]]
+        if ins:
+            y = min(ins, key=lambda z: z["size"])
+            return {"arr": x["path"], "e0": e0, "sub": y["path"], "node": y, "inside": True, "count": x["count"]}, ""
+        why = "칸 안의 위치 %d, 길이 %d 에 맞는 필드가 없음(배열 %s)" % (fo, ln, x["path"])
+    return None, why
+
+
 def _sx_node_inside(e, r):
     """(0.18.0) 접근 r 이 구조체 e 의 필드 하나의 시작에서 시작하고 그 필드 안에서 끝나는가(예: spare[100] 의 처음 4바이트 복사).
     맞으면 그 필드(가장 안쪽의 char 배열 또는 바이트 필드), 아니면 None. 위치·길이가 필드와 같은 경우는 _sx_node_for 가 맡는다."""
@@ -13682,7 +13818,7 @@ def _sx_ev_fields(sx, t):
         if e is None or not e.get("ok"):
             return None
         path = "".join(m.group(2).split())
-        return next((x for x in e["nodes"] if x["path"] == path), None)
+        return next((x for x in e["nodes"] if x["path"] == path), None) or _sx_node_path(e, path)   # (0.18.1) offsetof(T, 배열[k].필드): 칸 정의로
     for rx, key in ((_SX_OFFSETOF_RX, "off"), (_SX_FSIZE_RX, "size")):
         while True:
             m = rx.search(t)
@@ -13824,6 +13960,61 @@ def _sx_plan_offset(ctx, f, buf, plan, e, mapped, opts=None):
     for r, node, idx in mapped:
         s0 = d.text
         a, b = r["a"], r["b"]
+        if r.get("loop_cell"):                                 # (0.18.1) 반복 주소: 시작 + 반복 변수 × 칸 크기 + 칸 안의 위치를 offsetof 식으로
+            lc = r["loop_cell"]
+            cellp = "%s[%d]%s" % (lc["arr"], lc["e0"], ("." + lc["sub"]) if lc["sub"] else "")
+            if not cur_ok:
+                r["out"] = ("반복 주소 확인: 바퀴마다 %s 의 칸 %d부터(시작 %d, 간격 %d). 커서·반복 위치는 바꾸지 않는다(요청의 cursor: replace 로 바꿀 수 있음)"
+                            % (lc["arr"], lc["e0"], lc["A"], lc["B"]))
+                continue
+            L = fn.loops[lc["base"]]
+            iv = next((v for v, stp in sorted(L["idx"].items()) if stp == 1 and L["entry"].get(v) == ("", 0) and v not in L["body_mods"]), None)
+            if iv is None:
+                r["out"] = "반복 주소 확인(시작 %d, 간격 %d)했지만 0부터 1씩 늘고 몸에서 바꾸지 않는 반복 변수가 없어 주소식을 만들지 못함" % (lc["A"], lc["B"])
+                continue
+            if r["form"] == "index":
+                op = s0.find("[", a, b)
+                cl = _match_fwd(d.struct, op, "[", "]", 4000) if op >= 0 else -1
+                if op < 0 or cl < 0:
+                    r["out"] = "첨자의 범위를 찾지 못함"
+                    continue
+                p0, p1 = _sx_trim(s0, op + 1, cl)
+            else:
+                depth, plus = 0, -1
+                for i in range(a, b):
+                    ch = d.struct[i]
+                    if ch in "([":
+                        depth += 1
+                    elif ch in ")]":
+                        depth -= 1
+                    elif depth == 0 and ch == "+" and d.struct[i + 1:i + 2] != "+" and d.struct[i - 1:i] != "+":
+                        plus = i
+                        break
+                if plus < 0:
+                    r["out"] = "위치 식을 나누지 못함"
+                    continue
+                p0, p1 = _sx_trim(s0, plus + 1, b)
+            cs = cur_safe(r, s0[p0:p1])
+            if not cs[0]:
+                r["out"] = "반복 주소 확인했지만 바꾸지 않음: " + cs[1]
+                continue
+            edits.append((p0, p1, "offsetof(%s, %s) + (%s) * sizeof(((%s*)0)->%s[0])" % (tname, cellp, iv, tname, lc["arr"]), "offset",
+                          "반복 주소 치환: 버퍼 %s 의 시작 %d + 바퀴 × %d = %s.%s[%d + %s]%s" % (buf, lc["A"], lc["B"], e["names"][-1], lc["arr"], lc["e0"], iv,
+                                                                                 ("." + lc["sub"]) if lc["sub"] else "")))
+            plan.setdefault("edit_row", {})[(p0, p1)] = r
+            ls = r.get("lspan")
+            lk = const_expr(s0[ls[0]:ls[1]]) if ls else ""
+            if ls and lk and not lc["inside"] and const_value(s0[ls[0]:ls[1]].strip().rstrip("uUlL") if lk == "lit" else s0[ls[0]:ls[1]], fn.consts) == node["size"]:
+                lp = "%s[0]%s" % (lc["arr"], ("." + lc["sub"]) if lc["sub"] else "")
+                edits.append((ls[0], ls[1], "sizeof(((%s*)0)->%s)" % (tname, lp), "offset", "반복 주소 치환: 길이 = %s" % lp))
+                plan["edit_row"][(ls[0], ls[1])] = r
+            checks.append([tname, cellp, lc["A"], None, None, None])
+            if (fn.loops[lc["base"]]["count"] or 0) > 1:           # 칸 크기(간격)도 컴파일로 확인: 다음 칸의 위치
+                checks.append([tname, "%s[%d]%s" % (lc["arr"], lc["e0"] + 1, ("." + lc["sub"]) if lc["sub"] else ""), lc["A"] + lc["B"], None, None, None])
+            checks += [c for c in cs[1] if c not in checks]
+            r["out"], r["mode"] = "변환", "offset"
+            r["out_note"] = ((r.get("out_note") + ". ") if r.get("out_note") else "") + "반복 주소: %s[%d + %s] (시작 %d + %s × %d)" % (lc["arr"], lc["e0"], iv, lc["A"], iv, lc["B"])
+            continue
         new_pos, cur_used, pos_macro, len_macro, cur_checks = None, False, None, None, []
         if r["form"].startswith("elem") or r["form"] == "index":
             op = s0.find("[", a, b)
@@ -13930,12 +14121,21 @@ def _sx_offset_verify(ctx, f, buf, plan):
     new = [r for r in fn2.rows if r["buf"] == buf]
     if buf in fn2.pick:                                        # 고른 선언이 보이는 접근만 견준다
         new = [r for r in new if fn2.decl_ordinal(buf, r["pos"]) == fn2.pick[buf]]
-    sig = lambda r: (r["dir"], r["off"], r["len"], r["call"])
+    def pos_sig(fx, r):
+        """(0.18.1) 위치의 비교 값. 반복 안의 접근은 '시작 + 바퀴 × 간격' 으로 바꿔 견준다(원본은 커서, 수정본은 반복 변수 × 칸 크기라 글이 다르다).
+        반복 주소를 증명하지 못하면 원래 값(태그, 상대 위치)을 그대로 쓴다: 바꾸지 않은 접근은 같고, 바꾼 접근은 달라져 검사에 걸린다(건너뛰지 않음)."""
+        if r["off"] is not None and r["off"][0]:
+            nm, _w = _sx_loop_norm(fx, r)
+            if nm is not None:
+                return ("반복", nm[1], nm[2])
+            return (re.sub(r"^L\d+", "L", r["off"][0]), r["off"][1])   # 반복의 줄 번호는 include 를 넣으면 밀린다: 줄 번호는 빼고 견준다
+        return r["off"]
+    sig = lambda fx, r: (r["dir"], pos_sig(fx, r), r["len"], r["call"])
     if len(old) != len(new):
         return "다시 읽은 접근 수가 다름(%d -> %d)" % (len(old), len(new))
     for r0, r1 in zip(old, new):
-        if sig(r0) != sig(r1):
-            return "%d번째 줄의 접근이 다름(위치 %s 길이 %s -> 위치 %s 길이 %s)" % (r0["line"], r0["off"], r0["len"], r1["off"], r1["len"])
+        if sig(fn, r0) != sig(fn2, r1):
+            return "%d번째 줄의 접근이 다름(위치 %s 길이 %s -> 위치 %s 길이 %s)" % (r0["line"], pos_sig(fn, r0), r0["len"], pos_sig(fn2, r1), r1["len"])
     return ""
 
 
@@ -14195,8 +14395,20 @@ def _sx_plan_buffer(ctx, f, buf, opts, sx):
         else:
             r["out"] = ""
             fixed.append(r)
-    if not fixed:
+    loop_rows = []                                             # (0.18.1) 반복 안의 접근: 시작 + 바퀴 × 간격으로 증명되면 다음 단계로
+    for r in rows:
+        if r["st"] == "rel" and r["len"] is not None and r["form"] in ("offset", "index") and not r.get("nul") and "증감" not in r["form"]:
+            nm, why_l = _sx_loop_norm(fn, r)
+            r["lnorm"] = nm
+            if nm is None:
+                r["out"] = "반복 안의 접근. 반복 주소를 증명하지 못함: " + why_l
+            else:
+                r["out"] = "반복 주소: 시작 %d + 바퀴 × %d (커서·반복 변수 %s). 대응할 구조체를 정하지 못함" % (nm[1], nm[2], nm[3])
+                loop_rows.append(r)
+    if not fixed and not loop_rows:
         return plan
+    if not fixed:
+        return _sx_plan_loop_only(ctx, f, buf, plan, opts, sx, loop_rows)
 
     def note_of(r, e, node, idx):
         return "버퍼 %s 의 위치 %d, 길이 %d = %s.%s%s" % (buf, r["off"][1], r["len"], e["names"][-1], node["path"], ("[%d]" % idx) if idx is not None else "")
@@ -14343,11 +14555,19 @@ def _sx_plan_buffer(ctx, f, buf, opts, sx):
                     r["pos_only"] = True
                     r["out_was"] = r["out"]
                     mapped.append((r, node, None))
+    if loop_rows and related and str(opts.get("cast") or "existing") != "add" and str(opts.get("method") or "offset").lower() != "local_copy":
+        mapped += _sx_map_loop(fn, e, loop_rows)               # (0.18.1) 반복 안의 접근: 배열 필드의 칸으로 증명된 것
     if not mapped:
         return plan
     method = str(opts.get("method") or "offset").lower()
     if str(opts.get("cast") or "existing") != "add" and method != "local_copy":
         return _sx_plan_offset(ctx, f, buf, plan, e, mapped, opts)  # (0.11.0) 기본: 숫자 위치·길이를 구조체 이름 기준의 같은 값으로
+    for r, _n, _i in mapped:                                   # 반복 주소는 offsetof 방식으로만 바꾼다
+        if r.get("loop_cell"):
+            r["out"] = "반복 주소 확인(%s[%d + 바퀴]). offsetof 방식이 아니어서 바꾸지 않음" % (r["loop_cell"]["arr"], r["loop_cell"]["e0"])
+    mapped = [x for x in mapped if not x[0].get("loop_cell")]
+    if not mapped:
+        return plan
     # 3) 읽기만 하는 버퍼이고 구조체의 끝까지 읽는다: 로컬 구조체에 한 번 복사해 필드로 읽는다(캐스팅을 넣지 않는다)
     first = min((x[0] for x in mapped), key=lambda r: r["pos"])
     ins = fn.top_stmt(first["pos"])
@@ -14420,6 +14640,70 @@ def _sx_plan_buffer(ctx, f, buf, opts, sx):
     if len(edits) > 1:
         plan.update(mode="cast", edits=edits, atomic=True)
     return plan
+
+
+def _sx_map_loop(fn, e, loop_rows):
+    """(0.18.1) 반복 안의 접근(시작 A + 바퀴 × B 로 증명된 것)을 구조체 e 의 배열 필드 칸으로 대응시킨다. 돌려주는 값: [(행, 필드, None)]"""
+    out = []
+    for r in loop_rows:
+        base, A, B, var = r["lnorm"]
+        cell, why = _sx_find_cell(e, A, B, r["len"], fn.loops[base]["count"])
+        if cell is None:
+            r["out"] = "반복 주소: 시작 %d + 바퀴 × %d. %s" % (A, B, why)
+            continue
+        r["loop_cell"] = dict(cell, base=base, A=A, B=B, var=var)
+        if cell["inside"]:
+            r["pos_only"], r["pos_inside"] = True, True
+            r["out_note"] = "주소만 바꿈: 칸의 필드 %s(%d바이트)의 처음 %d바이트, 길이는 그대로" % (cell["sub"], cell["node"]["size"], r["len"])
+        r["out_was"] = r["out"]
+        out.append((r, cell["node"], None))
+    return out
+
+
+def _sx_plan_loop_only(ctx, f, buf, plan, opts, sx, loop_rows):
+    """(0.18.1) 반복 안의 접근만 있는 버퍼: 관계 근거(또는 요청의 struct)로 구조체를 하나 정하고, 칸으로 증명된 접근만 offsetof 식으로 바꾼다"""
+    fn, d = f["fn"], f["fn"].d
+    forced = opts.get("struct")
+    if isinstance(forced, dict):
+        forced = forced.get(f["func"].split("::")[-1]) or forced.get(f["func"]) or forced.get(buf)
+    e, ev = None, ""
+    if forced:
+        e = sx["by_name"].get(forced)
+        ev = "요청의 struct 지정(%s)" % forced
+        if e is None or not e.get("ok"):
+            plan["why"] = "요청의 구조체 %s 을(를) 쓸 수 없음" % forced
+            return plan
+    else:
+        reach = _inc_reach(ctx, f["rel"])
+        got = []
+        for e2 in sx["list"]:
+            if not e2.get("ok") or not e2.get("names") or e2["rel"] not in reach:
+                continue
+            rel_ev = _sx_relation(fn, sx, buf, e2, [])             # 관계 근거가 먼저다(칸이 맞지 않는 접근은 대응시킬 때 접근마다 사유를 남긴다)
+            if rel_ev:
+                got.append((e2, rel_ev))
+        if len({id(x[0]) for x in got}) != 1:
+            plan["why"] = ("반복 안의 접근만 있고, 버퍼와의 관계 근거가 있는 구조체를 %s" % ("찾지 못함" if not got else "하나로 정하지 못함(%s)" % ", ".join(x[0]["names"][-1] for x in got[:4])))
+            for r in loop_rows:
+                r["out"] = plan["why"]
+            return plan
+        e, ev = got[0]
+    name = e["names"][-1]
+    if not _sx_sees(ctx, f["rel"], e, d, fn.blk["head"]):
+        plan["why"] = "구조체 %s 의 정의(%s)가 이 파일에서 보이는지 확인하지 못함(include 를 찾지 못함)" % (name, e["rel"])
+        for r in loop_rows:
+            r["out"] = plan["why"]
+        return plan
+    plan["struct"], plan["relation"] = name, ev
+    if str(opts.get("cast") or "existing") == "add" or str(opts.get("method") or "offset").lower() == "local_copy":
+        plan["why"] = "반복 주소는 offsetof 방식으로만 바꾼다(요청의 cast: add / method: local_copy)"
+        for r in loop_rows:
+            r["out"] = plan["why"]
+        return plan
+    mapped = _sx_map_loop(fn, e, loop_rows)
+    if not mapped:
+        return plan
+    return _sx_plan_offset(ctx, f, buf, plan, e, mapped, opts)
 
 
 def _sx_plan_buffer_safe(ctx, f, buf, opts, sx):
@@ -14831,6 +15115,13 @@ def _sx_request(ctx, ft, files):
                       manual(f["rel"], left[0]["a"], left[0]["line"], "요청사항: 전문 버퍼 %s 의 위치 접근 %d곳을 바꾸지 않음(%s 함수)" % (buf + dlab, len(left), f["func"]),
                              left[0]["out"], summary + (plan.get("hint") or ""))
                       stat["where"].append("%s:%d %s() 버퍼 %s: %s" % (f["rel"], left[0]["line"], f["func"], buf + dlab, summary))
+              for r in [r for _f, g, _l in units for r in g.rows if r["buf"] == buf]:   # (0.18.1) 접근 집계: 변환(계획) / 정상 유지 / 불일치·보류 / sLLM 에 맡김
+                  o_ = r.get("out") or ""
+                  if not o_:
+                      continue
+                  ck = "sLLM 에 맡김" if ("sLLM" in o_ and ("수정 요청" in o_ or "맡김" in o_)) else _sx_row_cat(o_)
+                  ck = "변환(계획)" if ck == "반영" else ck
+                  stat.setdefault("access", OrderedDict())[ck] = stat.setdefault("access", OrderedDict()).get(ck, 0) + 1
               if len(units) > 1:                                  # (0.17.6) 나눈 결과를 함수 단위 기록에 모은다(구조 분석 보고서가 선언별로 적는다)
                   fn0.rows = [r for r in fn0.rows if r["buf"] != buf] + [r for _f, g, _l in units for r in g.rows if r["buf"] == buf]
                   f0.setdefault("split", {})[buf] = [(lab, (uf.get("plans") or {}).get(buf)) for uf, _g, lab in units]
@@ -15006,7 +15297,7 @@ def _sx_row_cat(out_):
         return "반영"
     if out_.startswith("변환 후보였으나"):
         return "반영 안 됨"
-    if out_.startswith(("버퍼 전체를 다루는 문장", "이미 구조체", "(요청 대상이 아님)")) or "그대로 둠(정상)" in out_:
+    if out_.startswith(("버퍼 전체를 다루는 문장", "이미 구조체", "(요청 대상이 아님)")) or "그대로 둠(정상)" in out_ or "밖의 접근(페이로드" in out_:
         return "정상 유지"
     return "불일치·보류"
 
@@ -15058,10 +15349,11 @@ def _sx_write_scan(ctx, final=False):
                     L.append("- 사유: %s%s" % (plan["why"], plan.get("hint") or ""))
                 if plan["cands"] and not plan["mode"]:
                     L.append("- 배치가 맞는 구조체 후보: %s" % ", ".join("`%s`" % c for c in plan["cands"]))
-            dls = sorted(fn._inner_decls(buf, None)) if fn.bufs[buf]["kind"] in ("local", "param") or buf in fn.multi_decl else []
-            if dls:                                            # (0.17.9) 선언 인식: 이 함수에서 찾은 선언(같은 이름이 여럿이면 모두)
-                L.append("- 선언 인식: %s" % "; ".join("%d줄 `%s`" % (_decl_line(fn.d, fn.s, p_), " ".join(fn.d.code[p_:fn.s.find(";", p_) if fn.s.find(";", p_) > 0 else p_ + 60].split())[:60])
-                                                     for p_ in dls[:6]))
+            dmap = fn._inner_decls(buf, None) if fn.bufs[buf]["kind"] in ("local", "param") or buf in fn.multi_decl else {}
+            if dmap:                                           # (0.17.9) 선언 인식: 이 함수에서 찾은 선언(같은 이름이 여럿이면 모두). 인자는 인자 글
+                L.append("- 선언 인식: %s" % "; ".join(("%d줄 `%s`" % (_decl_line(fn.d, fn.s, p_), " ".join(fn.d.code[p_:fn.s.find(";", p_) if fn.s.find(";", p_) > 0 else p_ + 60].split())[:60]))
+                                                     if dmap[p_]["kind"] == "local" else ("인자 `%s`" % " ".join(str(dmap[p_].get("text") or buf).split())[:60])
+                                                     for p_ in sorted(dmap)[:6]))
             elif fn.bufs[buf]["kind"] == "member":
                 L.append("- 선언 인식: 이 함수 안에서 선언을 찾지 못함(멤버·전역으로 봄)")
             outs = []
@@ -25570,6 +25862,12 @@ def _struct_outcome_lines(ctx):
          "기존 필드 접근 활용: 버퍼의 위치 접근을 기존 구조체의 필드 접근으로 바꿈 / offsetof 치환: 숫자 위치·길이를 구조체 기준의 같은 값으로 바꿈(버퍼 그대로) / "
          "단순 문법 정리: sLLM 수정 가운데 구조체의 필드나 offsetof 를 쓰지 않은 것(구조체로 바뀐 것이 아님). 보류: 후보만 남기고 바꾸지 않은 대상.", ""]
     L += _table(["요청", "대상", "구조체 배열화", "기존 필드 접근 활용", "offsetof 치환", "단순 문법 정리", "보조", "보류(후보만)"], rows)
+    acc = [(c["id"], (c.get("sx") or {}).get("access") or {}) for c in cons if (c.get("sx") or {}).get("access")]
+    if acc:                                                    # (0.18.1) 전문 버퍼 접근의 집계(계획 단계). 최종 반영은 위 표(남은 수정만 센다)
+        L += ["", "전문 버퍼 접근의 집계(계획 단계. 최종 반영은 위 표와 struct_scan.md 의 '반영 / 반영 안 됨'):", ""]
+        L += _table(["요청", "변환(계획)", "정상 유지", "불일치·보류", "sLLM 에 맡김"],
+                    [[cid, str(a.get("변환(계획)", 0)), str(a.get("정상 유지", 0)), str(a.get("불일치·보류", 0) + a.get("반영 안 됨", 0)), str(a.get("sLLM 에 맡김", 0))]
+                     for cid, a in acc])
     if llm_rows:                                           # (0.17.4) sLLM 에 맡긴 것이 몇 건이고 어떻게 끝났는지(반영 0건의 까닭을 보이게)
         L += ["", "sLLM 에 맡긴 접근의 결과(요청마다):", ""] + _table(["요청", "맡김", "반영", "고치지 않음(NO_CHANGE)", "기각", "보류", "처리 안 됨", "기각 사유(많은 순)"], llm_rows)
     if holds:
