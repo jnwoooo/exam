@@ -2,7 +2,7 @@
 
 | 항목 | 내용 |
 |---|---|
-| 대상 | `vupdate.py` (28627 줄) — 최상위 함수 806 개, 클래스 9 개 |
+| 대상 | `vupdate.py` (28695 줄) — 최상위 함수 808 개, 클래스 9 개 |
 | 줄 | 누르면 그 함수의 `def` 줄로 간다(GitHub·VS Code) |
 | 하는 일 | 함수 설명의 첫 문장(판 표시는 뺌) |
 | 쓰는 단계 | 그 단계 함수에서 호출을 따라가 닿는 단계. **굵게** = 단계 함수 자신, 공통 = S 단계 8 개 이상, 명령 = run 밖의 명령(llmcheck·selftest 등)만, 적재 시 = 모듈을 읽을 때(규칙 표·로거), — (호출 없음) = vupdate.py 안에서 부르는 곳이 없음(시험 코드만 쓰는 것 포함. 정리 후보) |
@@ -26,17 +26,17 @@
 - [S2 탐지 — 규칙 스캔](#s12) — 15 개, 9626 줄부터
 - [S3 설정흡수 — 코드 변경 없이 해결할 항목 정리](#s13) — 1 개, 10340 줄부터
 - [S4 규칙적용 — T1/T2 규칙 -> 수정 레코드](#s14) — 1 개, 10371 줄부터
-- [S5 영향분석 — 요청문의 의미 분석, 대상 찾기, 배열·표 -> 구조체, 헤더 의존 관계](#s15) — 169 개, 10405 줄부터
-- [수정 레코드 공용 함수 — S6, S7, S8 이 같이 쓴다](#s16) — 9 개, 17175 줄부터
-- [S6 sLLM수정 — T3 이슈를 조각으로 잘라 sLLM 에 보내고 수정 블록을 검사한다](#s17) — 214 개, 17423 줄부터
-- [S7 병합 — 수정 레코드를 적용해 결과 파일을 만든다](#s18) — 3 개, 24459 줄부터
-- [S8 검증 — 결과 파일 검증과 되돌림](#s19) — 29 개, 24547 줄부터
-- [S9 산출 — diff, 보고서, 매니페스트, 수동 검토 목록](#s20) — 8 개, 25410 줄부터
-- [M10b 재처리 — (0.14.0) 끝난 실행의 실패만 다시 처리한다(--retry)](#s21) — 32 개, 26016 줄부터
-- [M10 실행기 — 단계 순서 실행, 재개, 오류 처리](#s22) — 8 개, 26837 줄부터
-- [M12 부가명령 — 서버 점검(llmcheck)](#s23) — 4 개, 27118 줄부터
-- [M11 명령줄 — run / preflight / status / rules / selftest (llmcheck 는 M12)](#s24) — 20 개, 27332 줄부터
-- [M13 사용 예 — 옵션별 사용 예(vupdate examples)](#s25) — 10 개, 28195 줄부터
+- [S5 영향분석 — 요청문의 의미 분석, 대상 찾기, 배열·표 -> 구조체, 헤더 의존 관계](#s15) — 171 개, 10405 줄부터
+- [수정 레코드 공용 함수 — S6, S7, S8 이 같이 쓴다](#s16) — 9 개, 17243 줄부터
+- [S6 sLLM수정 — T3 이슈를 조각으로 잘라 sLLM 에 보내고 수정 블록을 검사한다](#s17) — 214 개, 17491 줄부터
+- [S7 병합 — 수정 레코드를 적용해 결과 파일을 만든다](#s18) — 3 개, 24527 줄부터
+- [S8 검증 — 결과 파일 검증과 되돌림](#s19) — 29 개, 24615 줄부터
+- [S9 산출 — diff, 보고서, 매니페스트, 수동 검토 목록](#s20) — 8 개, 25478 줄부터
+- [M10b 재처리 — (0.14.0) 끝난 실행의 실패만 다시 처리한다(--retry)](#s21) — 32 개, 26084 줄부터
+- [M10 실행기 — 단계 순서 실행, 재개, 오류 처리](#s22) — 8 개, 26905 줄부터
+- [M12 부가명령 — 서버 점검(llmcheck)](#s23) — 4 개, 27186 줄부터
+- [M11 명령줄 — run / preflight / status / rules / selftest (llmcheck 는 M12)](#s24) — 20 개, 27400 줄부터
+- [M13 사용 예 — 옵션별 사용 예(vupdate examples)](#s25) — 10 개, 28263 줄부터
 
 <a id="s01"></a>
 ## M01 공통 — 상수, 로그, 작은 유틸
@@ -502,503 +502,505 @@
 | [13247](vupdate.py#L13247) | `_sx_plan_group` | 묶음 하나를 '구조체의 배열'로 바꾸는 계획 | S5 |
 | [13428](vupdate.py#L13428) | `_sx_groups` | 함수 하나의 지역 병렬 배열 묶음 | S5 |
 | [13475](vupdate.py#L13475) | `_sx_scan` | 처리 대상 파일의 함수를 분석한다 | S5 |
-| [13515](vupdate.py#L13515) | `_sx_node_for` | 확정 행 r(위치, 길이)에 대응하는 구조체 e 의 필드 | S5 |
-| [13533](vupdate.py#L13533) | `_sx_field_expr` | 필드 접근의 글 | S5 |
-| [13542](vupdate.py#L13542) | `_sx_match` | 확정된 (위치, 길이)들과 배치가 맞는 기존 구조체를 고른다 | S5 |
-| [13582](vupdate.py#L13582) | `_sx_sees` | 파일 rel 의 before 위치에서 구조체 e 가 보이는가 | S5 |
-| [13592](vupdate.py#L13592) | `_sx_recordish` | 멤버 목록이 고정 길이 전문의 구조체로 보이는가: 글자 배열 멤버가 둘 이상이다(안쪽 정의의 것도 센다) | S5 |
-| [13603](vupdate.py#L13603) | `_sx_miss_hint` | 이 파일이 include 하는 구조체 가운데 배치를 확정하지 못해 후보가 되지 못한 것을 알리는 글(없으면 빈 글). '맞는 구조체가 없음'만 적으면, 있는 구조체가 왜 후보가 아니었는지 알… | S5 |
-| [13622](vupdate.py#L13622) | `_sx_body_top` | 함수 본문의 첫 줄에 선언을 넣을 (위치, 들여쓰기) | S5 |
-| [13646](vupdate.py#L13646) | `_sx_ev_fields` | 식 t 안의 offsetof(T, 필드)와 sizeof(((T*)0)->필드)를 구조 분석의 배치 값(숫자)으로 바꾼다 | S5·S6 |
-| [13666](vupdate.py#L13666) | `_sx_type_text` | offsetof 에 쓸 구조체 타입의 글 | S5 |
-| [13683](vupdate.py#L13683) | `_std_name_clash` | 함수 정의도 본다(패키지가 같은 이름의 함수를 직접 정의했으면 겹친다) | S5·S6 |
-| [13693](vupdate.py#L13693) | `_std_name_clash0` | 표준 헤더 header 를 rel 에 넣으면 rel(과 include 로 닿는 패키지 헤더)이 직접 정의한 같은 이름과 겹치는가 | S5·S6 |
-| [13709](vupdate.py#L13709) | `_sx_stddef_seen` | rel 에서 offsetof 를 쓸 수 있는가(stddef.h 나 cstddef 가 이 파일 또는 include 로 닿는 패키지 헤더에 있다) | S5 |
-| [13721](vupdate.py#L13721) | `_sx_include_at` | #include <stddef.h> 를 넣을 자리: before 앞에서, #if 안이 아닌 마지막 #include 줄의 다음 줄 처음 | S5·S6 |
-| [13735](vupdate.py#L13735) | `_sx_plan_offset` | 숫자 위치를 구조체 이름 기준의 식으로 바꾼다 | S5 |
-| [13869](vupdate.py#L13869) | `_sx_offset_verify` | 바꾼 결과를 같은 분석기로 다시 읽어, 이 버퍼의 접근표(순서, 위치, 길이, 읽기·쓰기, 호출)가 원래와 같은지 본다 | S5 |
-| [13906](vupdate.py#L13906) | `_layout_probe` | 배치 검사: 병합 결과 뒤에 offsetof·sizeof 가 분석 값과 같은지 보는 줄을 붙여 컴파일만 한다(work/merged 에 임시 파일) | S8 |
-| [13983](vupdate.py#L13983) | `_sx_mark_payload` | 길이를 모르는(실행 중에 정해지는) 접근 가운데 시작 위치가 상수이고 헤더(구조체 e) 밖인 것은 페이로드다 | S5 |
-| [13994](vupdate.py#L13994) | `_sx_buf_rx` | 버퍼 이름(a->b, a.b 꼴 포함)을 찾는 정규식 글. -> | S5 |
-| [14006](vupdate.py#L14006) | `_sx_sql_buffer` | 버퍼가 SQL 문을 조립하는 문자열 버퍼인가 | S5 |
-| [14029](vupdate.py#L14029) | `_sx_owner_field` | 버퍼가 '변수->필드', '변수.필드' 꼴이고 그 변수의 선언 타입이 아는 구조체이며 그 구조체에 그 필드가 있으면 (구조체 항목, 필드 노드) | S5·S9 |
-| [14046](vupdate.py#L14046) | `_sx_relation` | 버퍼 buf 와 구조체 e 사이에 코드가 보여 주는 관계 | S5 |
-| [14123](vupdate.py#L14123) | `_sx_plan_buffer` | 함수 하나, 버퍼 하나의 처리 계획 | S5 |
-| [14362](vupdate.py#L14362) | `_sx_plan_buffer_safe` | _sx_plan_buffer 를 부른다 | S5 |
-| [14377](vupdate.py#L14377) | `_sx_field_table` | 확정 행으로 만든 필드 표의 글(대응하는 구조체가 없을 때 사람이 구조체를 만들 근거로 쓴다) | S5·S9 |
-| [14384](vupdate.py#L14384) | `_sx_units` | 버퍼 하나를 처리할 단위들 [(f, fn, 선언 표기)] | S5 |
-| [14411](vupdate.py#L14411) | `_sx_hit` | 요청의 targets 에 해당하는가. targets 가 비면 전부다 | S5 |
-| [14441](vupdate.py#L14441) | `_req_conditions` | 공통 조건(요청 파일의 common, 요청문의 constraint 의도)을 기계적 변환의 후보 선별 조건으로 읽는다 | S5·S6 |
-| [14503](vupdate.py#L14503) | `_cond_target_why` | 조건의 이름(제외·한정)으로 이 대상을 빼야 하면 그 사유, 아니면 빈 글 | S5 |
-| [14512](vupdate.py#L14512) | `_sx_request` | 구조 분석 요청 하나(buffer_fields 또는 record_group)를 처리한다 | S5 |
-| [14884](vupdate.py#L14884) | `_request_safe` | 요청 하나를 처리하는 함수 fn(*args) 를 부른다 | S5 |
-| [14917](vupdate.py#L14917) | `_sx_final_state` | 요청 수정의 최종 상태: {파일: [(시작, 끝, 반영됨?, 상태, 메모)]} | S5·S9 |
-| [14925](vupdate.py#L14925) | `_sx_row_final` | '변환' 으로 계획한 접근의 최종 결과 글 | S5·S9 |
-| [14940](vupdate.py#L14940) | `_sx_row_cat` | 접근 결과 글의 갈래: 반영 / 반영 안 됨 / 정상 유지 / 불일치·보류 | S5·S9 |
-| [14951](vupdate.py#L14951) | `_sx_write_scan` | 구조 분석의 결과를 out/struct_scan.md 에 쓴다 | S5·S9 |
-| [15066](vupdate.py#L15066) | `_rg_final_result` | 묶음의 결과 글. final 이면 계약의 묶음 수정(edit_ids)이 남았는지 보고 반영 / 반영 안 됨을 나눈다 | S5·S9 |
-| [15082](vupdate.py#L15082) | `_sx_names` | 구조 분석이 찾은 것의 이름(버퍼, 겹쳐 보는 구조체, 병렬 배열, 그것이 든 함수) | S5 |
-| [15096](vupdate.py#L15096) | `_name_where` | 이름이 코드에 처음 나온 곳과 나온 횟수 | S5 |
-| [15130](vupdate.py#L15130) | `_array_policy` | 배열 요청의 처리 방식. 0.9.0 부터 한 가지다(정책 키는 뺐다) | S5 |
-| [15137](vupdate.py#L15137) | `_site_sub` | 이름 뒤가 옛 접근 꼴인가. 1차원은 이름[..], 2차원은 이름[..][..] 이다 | S5·S8 |
-| [15155](vupdate.py#L15155) | `_count_sub` | 본문에서 옛 접근 꼴의 수를 센다(잔여 재탐지용) | S8 |
-| [15160](vupdate.py#L15160) | `_bracket_end` | pos 의 '[' 와 짝이 되는 ']' 의 위치(없으면 -1) | S5 |
-| [15165](vupdate.py#L15165) | `_array_decl_rx` | '타입 이름[크기]' 또는 '타입 이름[행][열]' 로 시작하는 선언(줄의 처음) | S5 |
-| [15171](vupdate.py#L15171) | `_array_scan` | 배열(표)의 선언을 정하고, 이름이 나온 곳을 전부 분류한다 | S5 |
-| [15335](vupdate.py#L15335) | `_array_fill_other` | 이름이 나온 곳을 전부 분류해 plan["sites"] 에 채운다(선언을 못 정했어도 건수를 보고하기 위해 항상 한다) | S5 |
-| [15501](vupdate.py#L15501) | `_array_gate` | 요청을 적용할지 판정한다(원자성) | S5 |
-| [15514](vupdate.py#L15514) | `_array_apply` | 분류 결과대로 이슈와 수정 레코드를 만든다 | S5 |
-| [15600](vupdate.py#L15600) | `_array_sites_report` | 요청 하나의 사용처 전수 목록을 out/request_<id>_sites.md 로 쓴다(적용했든 안 했든 쓴다) | S5 |
-| [15624](vupdate.py#L15624) | `_array_request` | 배열(표) -> 구조체 요청 하나를 처리한다 | S5 |
-| [15704](vupdate.py#L15704) | `_contract_excerpt` | 배열 -> 구조체 계약 가운데 이 조각에 필요한 부분만 지침 글로 만든다(요구사항 B6, E3) | S6 |
-| [15788](vupdate.py#L15788) | `_call_index` | 패키지에서 호출 꼴(이름 뒤에 여는 괄호)로 쓰인 이름의 색인. {이름: [횟수, 예로 쓸 줄]} | S5 |
-| [15808](vupdate.py#L15808) | `_ask_model` | 분석용 호출 한 번 | S5 |
-| [15831](vupdate.py#L15831) | `_json_from` | 모델의 답에서 key 를 가진 JSON 객체 하나를 꺼낸다 | S5 |
-| [15844](vupdate.py#L15844) | `_str_list` | 값을 글 목록으로 | S5 |
-| [15850](vupdate.py#L15850) | `_uniq` | 순서 유지 중복 제거 | S5 |
-| [15858](vupdate.py#L15858) | `_ask_hints` | 요청 원문의 영문 이름 가운데 패키지에 실제로 있는 것과 그 종류 | S5 |
-| [15878](vupdate.py#L15878) | `_check_intents` | 모델이 낸 JSON 을 검증해 의도 목록으로 만든다 | S5 |
-| [15921](vupdate.py#L15921) | `analyze_ask` | 요청 원문 하나를 모델에 보내 의도별 묶음을 받는다 | S5 |
-| [15974](vupdate.py#L15974) | `fix_level_values` | 단계 n 의 {impact, scrt_track, force_fix}. scrt_track 은 모든 종류를 담은 dict 로 | 시작·S2·S6·S8·S9 |
-| [15981](vupdate.py#L15981) | `fix_level_of` | 수정 단계(1~3) | 시작·S2·S6·S8·S9 |
-| [15992](vupdate.py#L15992) | `_fix_value` | 단계에 묶인 값 하나 | 시작·S2·S6·S8·S9 |
-| [16002](vupdate.py#L16002) | `_fix_desc` | 재처리 안내에 쓰는 설정 값 하나의 글 | 시작 |
-| [16011](vupdate.py#L16011) | `fix_level_text` | 보고서와 로그에 적는 수정 단계 한 줄 | 시작·S9 |
-| [16019](vupdate.py#L16019) | `force_fix_on` | 정의 없이 수정(--fix-level 3) | 시작·S6·S9 |
-| [16025](vupdate.py#L16025) | `ask_match_level` | 요청문의 이름을 찾는 범위(1~4). --ask-match 가 있으면 그 값, 없으면 설정 limits.ask_match_level, 그것도 없으면 1 | S5·S9 |
-| [16033](vupdate.py#L16033) | `_name_index` | 코드에 나오는 이름마다 [쓰인 횟수, 처음 나온 파일, 처음 나온 위치] | S5 |
-| [16061](vupdate.py#L16061) | `_name_sample` | 이름이 처음 나온 줄(후보 목록에 예로 보여 준다) | S5 |
-| [16074](vupdate.py#L16074) | `widen_name` | 코드에 없는 이름을 단계(level)만큼 넓혀 찾는다 | S5 |
-| [16099](vupdate.py#L16099) | `expand_words` | 낱말이 '낱말 단위로' 든 이름을 고른다 | S5 |
-| [16123](vupdate.py#L16123) | `check_candidates` | 낱말로 고른 후보 이름을 번호 목록으로 보내 의도에 맞는 번호를 받는다(150개씩 나눠 묻는다) | S5 |
-| [16162](vupdate.py#L16162) | `_field_names` | 인덱스 상수의 이름에서 필드 이름을 만든다 | S5 |
-| [16182](vupdate.py#L16182) | `_auto_array_feature` | 요청문에서 온 '배열 -> 구조체' 의도를 정형 요청(array_to_struct)으로 만든다 | S5 |
-| [16234](vupdate.py#L16234) | `_ask_unresolved` | 분석하지 못했거나 대상을 찾지 못한 요청을 수동 검토 목록에 올린다 | S5 |
-| [16240](vupdate.py#L16240) | `_scope_files` | 요청의 파일 범위(pats: 경로·패턴·파일 이름)에 드는 파일만 | S5 |
-| [16254](vupdate.py#L16254) | `_analyze_asks` | 요청문(--ask)을 분석해 ctx.request 의 asks(대상을 찾을 의도), features(배열 요청), common(조건)에 넣는다 | S5 |
-| [16463](vupdate.py#L16463) | `_is_decl_head_at` | code 의 a~b(이름) 가 함수 선언·정의의 머리인가: 앞에 타입이 있고, 괄호 뒤가 ; { : 이다(const, throw 는 건너뜀) | S5 |
-| [16478](vupdate.py#L16478) | `_where_filter` | 위치 조건에 맞는 구간을 합쳐서 돌려준다 | S5 |
-| [16497](vupdate.py#L16497) | `_in_spans` | 위치가 범위들 안에 있는가 | S5 |
-| [16504](vupdate.py#L16504) | `_ask_unsearched` | 요청문 검색에서 빠지는 소스 파일과 까닭. out/ask_unsearched.md 에 적는다 | S5 |
-| [16518](vupdate.py#L16518) | `_user_asks` | 분석이 끝난 의도(ctx.request['asks'])마다 대상 줄을 찾아 sLLM 대상 이슈로 넣는다 | S5 |
-| [16630](vupdate.py#L16630) | `_safe_lines` | 기록용 함수를 부른다 | S5·S9 |
-| [16642](vupdate.py#L16642) | `_ask_log_answer` | 모델의 답 원문을 실행 로그에 줄마다 남긴다 | S5 |
-| [16653](vupdate.py#L16653) | `_ids_of` | '1,2,3' 꼴 ID 글을 목록으로 | S5·S9 |
-| [16657](vupdate.py#L16657) | `_tally_rows` | 이슈 행들을 세어 집계 하나로 만든다 | S5·S9 |
-| [16717](vupdate.py#L16717) | `_result_stage` | 이슈 하나의 결과 단계 | S5·S9 |
-| [16734](vupdate.py#L16734) | `_first_at` | 비고 뒤에 붙이는 처음 위치 | S9 |
-| [16740](vupdate.py#L16740) | `_tally_text` | 집계 한 줄. ask 가 참이면 요청문의 의도, 거짓이면 규칙의 처리 단계에 쓰는 꼴이다 | S5·S9 |
-| [16755](vupdate.py#L16755) | `_ask_tally` | 요청문의 의도 하나(iid)에서 나온 이슈를 센다 | S5·S9 |
-| [16763](vupdate.py#L16763) | `_stage_tally` | 환경 호환성 규칙의 이슈를 처리 단계별로 센다 | S9 |
-| [16781](vupdate.py#L16781) | `_risk_report_lines` | 리스크별 집계: 낮음(규칙 자동), 중간(sLLM, 검증), 높음(수동), 설정 | S9 |
-| [16800](vupdate.py#L16800) | `_level_report_lines` | 빌드 영향 단계별 집계: 단계마다 켜진 규칙, 처리 범위 밖으로 꺼진 규칙, 탐지, 고침, 설정 안내, 수동 검토 | S9 |
-| [16824](vupdate.py#L16824) | `_stage_extra` | 단계 집계에 붙이는 설명 줄: 지금 단계, 보안 CRT 경고 줄 가운데 코드가 그대로 남은 줄 수(설정으로 경고만 끈 것) | S9 |
-| [16858](vupdate.py#L16858) | `_log_tallies` | 처리 단계별 집계와 요청문의 의도별 집계를 실행 로그에 적는다(S9) | S9 |
-| [16883](vupdate.py#L16883) | `_stage_report_lines` | 보고서 4절에 붙이는 처리 단계별 집계 | S9 |
-| [16913](vupdate.py#L16913) | `_left_row` | 이슈 행이 미수정(또는 대상 없음)인가. _tally_rows 의 미수정 판정과 같다 | S9 |
-| [16925](vupdate.py#L16925) | `write_unchanged_list` | 미수정·대상 없음의 곳마다의 전체 목록(out/unchanged_list.md) | S9 |
-| [16950](vupdate.py#L16950) | `_ask_trace_report_lines` | 보고서에 붙이는 요청문 처리 추적: 요청문 -> 의도 -> 대상과 수정 요청의 건수 | S9 |
-| [16983](vupdate.py#L16983) | `_write_ask_trace` | out/ask_trace.md: 요청 원문, 의미 분석의 답 원문, 해석된 의도, 의도별 처리 경로와 건수, 미수정 비고, sLLM 작업 목록 | S5·S9 |
-| [17040](vupdate.py#L17040) | `_write_ask_plan` | 요청문 분석의 결과를 out/ask_plan.json 에 적는다 | S5 |
-| [17084](vupdate.py#L17084) | `compat_level_of` | --compat-llm 의 값을 단계(1, 2, 3)로 만든다 | 시작·S5·S6·S9·완료 |
-| [17099](vupdate.py#L17099) | `compat_level` | --compat-llm 값(1~3) | S5·S6·S9·완료 |
-| [17106](vupdate.py#L17106) | `_soft_issue` | 고치지 않아도 되는 대상인가(모델이 판단해 그대로 둘 수 있다) | S6 |
-| [17114](vupdate.py#L17114) | `_mark_unchanged` | sLLM 이 고치지 않았거나(failed=False) 고치려다 실패한(failed=True) 지점의 처리 | S6 |
-| [17129](vupdate.py#L17129) | `s5_impact` | S5 영향분석: 요청문 분석·대상 찾기·헤더 의존 관계 | **S5** |
+| [13515](vupdate.py#L13515) | `_sx_node_inside` | 접근 r 이 구조체 e 의 필드 하나의 시작에서 시작하고 그 필드 안에서 끝나는가(예: spare[100] 의 처음 4바이트 복사) | S5 |
+| [13525](vupdate.py#L13525) | `_sx_rel_pick` | 배치가 다 맞는 구조체가 없을 때: 위치·길이가 필드와 꼭 같은 접근이 1곳 이상이고 버퍼와의 관계 근거(_sx_relation: 선언 sizeof, 캐스팅, 복사, 필드 단위 복사)가 있는… | S5 |
+| [13547](vupdate.py#L13547) | `_sx_node_for` | 확정 행 r(위치, 길이)에 대응하는 구조체 e 의 필드 | S5 |
+| [13565](vupdate.py#L13565) | `_sx_field_expr` | 필드 접근의 글 | S5 |
+| [13574](vupdate.py#L13574) | `_sx_match` | 확정된 (위치, 길이)들과 배치가 맞는 기존 구조체를 고른다 | S5 |
+| [13614](vupdate.py#L13614) | `_sx_sees` | 파일 rel 의 before 위치에서 구조체 e 가 보이는가 | S5 |
+| [13624](vupdate.py#L13624) | `_sx_recordish` | 멤버 목록이 고정 길이 전문의 구조체로 보이는가: 글자 배열 멤버가 둘 이상이다(안쪽 정의의 것도 센다) | S5 |
+| [13635](vupdate.py#L13635) | `_sx_miss_hint` | 이 파일이 include 하는 구조체 가운데 배치를 확정하지 못해 후보가 되지 못한 것을 알리는 글(없으면 빈 글). '맞는 구조체가 없음'만 적으면, 있는 구조체가 왜 후보가 아니었는지 알… | S5 |
+| [13654](vupdate.py#L13654) | `_sx_body_top` | 함수 본문의 첫 줄에 선언을 넣을 (위치, 들여쓰기) | S5 |
+| [13678](vupdate.py#L13678) | `_sx_ev_fields` | 식 t 안의 offsetof(T, 필드)와 sizeof(((T*)0)->필드)를 구조 분석의 배치 값(숫자)으로 바꾼다 | S5·S6 |
+| [13698](vupdate.py#L13698) | `_sx_type_text` | offsetof 에 쓸 구조체 타입의 글 | S5 |
+| [13715](vupdate.py#L13715) | `_std_name_clash` | 함수 정의도 본다(패키지가 같은 이름의 함수를 직접 정의했으면 겹친다) | S5·S6 |
+| [13725](vupdate.py#L13725) | `_std_name_clash0` | 표준 헤더 header 를 rel 에 넣으면 rel(과 include 로 닿는 패키지 헤더)이 직접 정의한 같은 이름과 겹치는가 | S5·S6 |
+| [13741](vupdate.py#L13741) | `_sx_stddef_seen` | rel 에서 offsetof 를 쓸 수 있는가(stddef.h 나 cstddef 가 이 파일 또는 include 로 닿는 패키지 헤더에 있다) | S5 |
+| [13753](vupdate.py#L13753) | `_sx_include_at` | #include <stddef.h> 를 넣을 자리: before 앞에서, #if 안이 아닌 마지막 #include 줄의 다음 줄 처음 | S5·S6 |
+| [13767](vupdate.py#L13767) | `_sx_plan_offset` | 숫자 위치를 구조체 이름 기준의 식으로 바꾼다 | S5 |
+| [13905](vupdate.py#L13905) | `_sx_offset_verify` | 바꾼 결과를 같은 분석기로 다시 읽어, 이 버퍼의 접근표(순서, 위치, 길이, 읽기·쓰기, 호출)가 원래와 같은지 본다 | S5 |
+| [13942](vupdate.py#L13942) | `_layout_probe` | 배치 검사: 병합 결과 뒤에 offsetof·sizeof 가 분석 값과 같은지 보는 줄을 붙여 컴파일만 한다(work/merged 에 임시 파일) | S8 |
+| [14019](vupdate.py#L14019) | `_sx_mark_payload` | 길이를 모르는(실행 중에 정해지는) 접근 가운데 시작 위치가 상수이고 헤더(구조체 e) 밖인 것은 페이로드다 | S5 |
+| [14030](vupdate.py#L14030) | `_sx_buf_rx` | 버퍼 이름(a->b, a.b 꼴 포함)을 찾는 정규식 글. -> | S5 |
+| [14042](vupdate.py#L14042) | `_sx_sql_buffer` | 버퍼가 SQL 문을 조립하는 문자열 버퍼인가 | S5 |
+| [14065](vupdate.py#L14065) | `_sx_owner_field` | 버퍼가 '변수->필드', '변수.필드' 꼴이고 그 변수의 선언 타입이 아는 구조체이며 그 구조체에 그 필드가 있으면 (구조체 항목, 필드 노드) | S5·S9 |
+| [14082](vupdate.py#L14082) | `_sx_relation` | 버퍼 buf 와 구조체 e 사이에 코드가 보여 주는 관계 | S5 |
+| [14171](vupdate.py#L14171) | `_sx_plan_buffer` | 함수 하나, 버퍼 하나의 처리 계획 | S5 |
+| [14425](vupdate.py#L14425) | `_sx_plan_buffer_safe` | _sx_plan_buffer 를 부른다 | S5 |
+| [14440](vupdate.py#L14440) | `_sx_field_table` | 확정 행으로 만든 필드 표의 글(대응하는 구조체가 없을 때 사람이 구조체를 만들 근거로 쓴다) | S5·S9 |
+| [14447](vupdate.py#L14447) | `_sx_units` | 버퍼 하나를 처리할 단위들 [(f, fn, 선언 표기)] | S5 |
+| [14474](vupdate.py#L14474) | `_sx_hit` | 요청의 targets 에 해당하는가. targets 가 비면 전부다 | S5 |
+| [14504](vupdate.py#L14504) | `_req_conditions` | 공통 조건(요청 파일의 common, 요청문의 constraint 의도)을 기계적 변환의 후보 선별 조건으로 읽는다 | S5·S6 |
+| [14566](vupdate.py#L14566) | `_cond_target_why` | 조건의 이름(제외·한정)으로 이 대상을 빼야 하면 그 사유, 아니면 빈 글 | S5 |
+| [14575](vupdate.py#L14575) | `_sx_request` | 구조 분석 요청 하나(buffer_fields 또는 record_group)를 처리한다 | S5 |
+| [14947](vupdate.py#L14947) | `_request_safe` | 요청 하나를 처리하는 함수 fn(*args) 를 부른다 | S5 |
+| [14980](vupdate.py#L14980) | `_sx_final_state` | 요청 수정의 최종 상태: {파일: [(시작, 끝, 반영됨?, 상태, 메모)]} | S5·S9 |
+| [14988](vupdate.py#L14988) | `_sx_row_final` | '변환' 으로 계획한 접근의 최종 결과 글 | S5·S9 |
+| [15003](vupdate.py#L15003) | `_sx_row_cat` | 접근 결과 글의 갈래: 반영 / 반영 안 됨 / 정상 유지 / 불일치·보류 | S5·S9 |
+| [15014](vupdate.py#L15014) | `_sx_write_scan` | 구조 분석의 결과를 out/struct_scan.md 에 쓴다 | S5·S9 |
+| [15134](vupdate.py#L15134) | `_rg_final_result` | 묶음의 결과 글. final 이면 계약의 묶음 수정(edit_ids)이 남았는지 보고 반영 / 반영 안 됨을 나눈다 | S5·S9 |
+| [15150](vupdate.py#L15150) | `_sx_names` | 구조 분석이 찾은 것의 이름(버퍼, 겹쳐 보는 구조체, 병렬 배열, 그것이 든 함수) | S5 |
+| [15164](vupdate.py#L15164) | `_name_where` | 이름이 코드에 처음 나온 곳과 나온 횟수 | S5 |
+| [15198](vupdate.py#L15198) | `_array_policy` | 배열 요청의 처리 방식. 0.9.0 부터 한 가지다(정책 키는 뺐다) | S5 |
+| [15205](vupdate.py#L15205) | `_site_sub` | 이름 뒤가 옛 접근 꼴인가. 1차원은 이름[..], 2차원은 이름[..][..] 이다 | S5·S8 |
+| [15223](vupdate.py#L15223) | `_count_sub` | 본문에서 옛 접근 꼴의 수를 센다(잔여 재탐지용) | S8 |
+| [15228](vupdate.py#L15228) | `_bracket_end` | pos 의 '[' 와 짝이 되는 ']' 의 위치(없으면 -1) | S5 |
+| [15233](vupdate.py#L15233) | `_array_decl_rx` | '타입 이름[크기]' 또는 '타입 이름[행][열]' 로 시작하는 선언(줄의 처음) | S5 |
+| [15239](vupdate.py#L15239) | `_array_scan` | 배열(표)의 선언을 정하고, 이름이 나온 곳을 전부 분류한다 | S5 |
+| [15403](vupdate.py#L15403) | `_array_fill_other` | 이름이 나온 곳을 전부 분류해 plan["sites"] 에 채운다(선언을 못 정했어도 건수를 보고하기 위해 항상 한다) | S5 |
+| [15569](vupdate.py#L15569) | `_array_gate` | 요청을 적용할지 판정한다(원자성) | S5 |
+| [15582](vupdate.py#L15582) | `_array_apply` | 분류 결과대로 이슈와 수정 레코드를 만든다 | S5 |
+| [15668](vupdate.py#L15668) | `_array_sites_report` | 요청 하나의 사용처 전수 목록을 out/request_<id>_sites.md 로 쓴다(적용했든 안 했든 쓴다) | S5 |
+| [15692](vupdate.py#L15692) | `_array_request` | 배열(표) -> 구조체 요청 하나를 처리한다 | S5 |
+| [15772](vupdate.py#L15772) | `_contract_excerpt` | 배열 -> 구조체 계약 가운데 이 조각에 필요한 부분만 지침 글로 만든다(요구사항 B6, E3) | S6 |
+| [15856](vupdate.py#L15856) | `_call_index` | 패키지에서 호출 꼴(이름 뒤에 여는 괄호)로 쓰인 이름의 색인. {이름: [횟수, 예로 쓸 줄]} | S5 |
+| [15876](vupdate.py#L15876) | `_ask_model` | 분석용 호출 한 번 | S5 |
+| [15899](vupdate.py#L15899) | `_json_from` | 모델의 답에서 key 를 가진 JSON 객체 하나를 꺼낸다 | S5 |
+| [15912](vupdate.py#L15912) | `_str_list` | 값을 글 목록으로 | S5 |
+| [15918](vupdate.py#L15918) | `_uniq` | 순서 유지 중복 제거 | S5 |
+| [15926](vupdate.py#L15926) | `_ask_hints` | 요청 원문의 영문 이름 가운데 패키지에 실제로 있는 것과 그 종류 | S5 |
+| [15946](vupdate.py#L15946) | `_check_intents` | 모델이 낸 JSON 을 검증해 의도 목록으로 만든다 | S5 |
+| [15989](vupdate.py#L15989) | `analyze_ask` | 요청 원문 하나를 모델에 보내 의도별 묶음을 받는다 | S5 |
+| [16042](vupdate.py#L16042) | `fix_level_values` | 단계 n 의 {impact, scrt_track, force_fix}. scrt_track 은 모든 종류를 담은 dict 로 | 시작·S2·S6·S8·S9 |
+| [16049](vupdate.py#L16049) | `fix_level_of` | 수정 단계(1~3) | 시작·S2·S6·S8·S9 |
+| [16060](vupdate.py#L16060) | `_fix_value` | 단계에 묶인 값 하나 | 시작·S2·S6·S8·S9 |
+| [16070](vupdate.py#L16070) | `_fix_desc` | 재처리 안내에 쓰는 설정 값 하나의 글 | 시작 |
+| [16079](vupdate.py#L16079) | `fix_level_text` | 보고서와 로그에 적는 수정 단계 한 줄 | 시작·S9 |
+| [16087](vupdate.py#L16087) | `force_fix_on` | 정의 없이 수정(--fix-level 3) | 시작·S6·S9 |
+| [16093](vupdate.py#L16093) | `ask_match_level` | 요청문의 이름을 찾는 범위(1~4). --ask-match 가 있으면 그 값, 없으면 설정 limits.ask_match_level, 그것도 없으면 1 | S5·S9 |
+| [16101](vupdate.py#L16101) | `_name_index` | 코드에 나오는 이름마다 [쓰인 횟수, 처음 나온 파일, 처음 나온 위치] | S5 |
+| [16129](vupdate.py#L16129) | `_name_sample` | 이름이 처음 나온 줄(후보 목록에 예로 보여 준다) | S5 |
+| [16142](vupdate.py#L16142) | `widen_name` | 코드에 없는 이름을 단계(level)만큼 넓혀 찾는다 | S5 |
+| [16167](vupdate.py#L16167) | `expand_words` | 낱말이 '낱말 단위로' 든 이름을 고른다 | S5 |
+| [16191](vupdate.py#L16191) | `check_candidates` | 낱말로 고른 후보 이름을 번호 목록으로 보내 의도에 맞는 번호를 받는다(150개씩 나눠 묻는다) | S5 |
+| [16230](vupdate.py#L16230) | `_field_names` | 인덱스 상수의 이름에서 필드 이름을 만든다 | S5 |
+| [16250](vupdate.py#L16250) | `_auto_array_feature` | 요청문에서 온 '배열 -> 구조체' 의도를 정형 요청(array_to_struct)으로 만든다 | S5 |
+| [16302](vupdate.py#L16302) | `_ask_unresolved` | 분석하지 못했거나 대상을 찾지 못한 요청을 수동 검토 목록에 올린다 | S5 |
+| [16308](vupdate.py#L16308) | `_scope_files` | 요청의 파일 범위(pats: 경로·패턴·파일 이름)에 드는 파일만 | S5 |
+| [16322](vupdate.py#L16322) | `_analyze_asks` | 요청문(--ask)을 분석해 ctx.request 의 asks(대상을 찾을 의도), features(배열 요청), common(조건)에 넣는다 | S5 |
+| [16531](vupdate.py#L16531) | `_is_decl_head_at` | code 의 a~b(이름) 가 함수 선언·정의의 머리인가: 앞에 타입이 있고, 괄호 뒤가 ; { : 이다(const, throw 는 건너뜀) | S5 |
+| [16546](vupdate.py#L16546) | `_where_filter` | 위치 조건에 맞는 구간을 합쳐서 돌려준다 | S5 |
+| [16565](vupdate.py#L16565) | `_in_spans` | 위치가 범위들 안에 있는가 | S5 |
+| [16572](vupdate.py#L16572) | `_ask_unsearched` | 요청문 검색에서 빠지는 소스 파일과 까닭. out/ask_unsearched.md 에 적는다 | S5 |
+| [16586](vupdate.py#L16586) | `_user_asks` | 분석이 끝난 의도(ctx.request['asks'])마다 대상 줄을 찾아 sLLM 대상 이슈로 넣는다 | S5 |
+| [16698](vupdate.py#L16698) | `_safe_lines` | 기록용 함수를 부른다 | S5·S9 |
+| [16710](vupdate.py#L16710) | `_ask_log_answer` | 모델의 답 원문을 실행 로그에 줄마다 남긴다 | S5 |
+| [16721](vupdate.py#L16721) | `_ids_of` | '1,2,3' 꼴 ID 글을 목록으로 | S5·S9 |
+| [16725](vupdate.py#L16725) | `_tally_rows` | 이슈 행들을 세어 집계 하나로 만든다 | S5·S9 |
+| [16785](vupdate.py#L16785) | `_result_stage` | 이슈 하나의 결과 단계 | S5·S9 |
+| [16802](vupdate.py#L16802) | `_first_at` | 비고 뒤에 붙이는 처음 위치 | S9 |
+| [16808](vupdate.py#L16808) | `_tally_text` | 집계 한 줄. ask 가 참이면 요청문의 의도, 거짓이면 규칙의 처리 단계에 쓰는 꼴이다 | S5·S9 |
+| [16823](vupdate.py#L16823) | `_ask_tally` | 요청문의 의도 하나(iid)에서 나온 이슈를 센다 | S5·S9 |
+| [16831](vupdate.py#L16831) | `_stage_tally` | 환경 호환성 규칙의 이슈를 처리 단계별로 센다 | S9 |
+| [16849](vupdate.py#L16849) | `_risk_report_lines` | 리스크별 집계: 낮음(규칙 자동), 중간(sLLM, 검증), 높음(수동), 설정 | S9 |
+| [16868](vupdate.py#L16868) | `_level_report_lines` | 빌드 영향 단계별 집계: 단계마다 켜진 규칙, 처리 범위 밖으로 꺼진 규칙, 탐지, 고침, 설정 안내, 수동 검토 | S9 |
+| [16892](vupdate.py#L16892) | `_stage_extra` | 단계 집계에 붙이는 설명 줄: 지금 단계, 보안 CRT 경고 줄 가운데 코드가 그대로 남은 줄 수(설정으로 경고만 끈 것) | S9 |
+| [16926](vupdate.py#L16926) | `_log_tallies` | 처리 단계별 집계와 요청문의 의도별 집계를 실행 로그에 적는다(S9) | S9 |
+| [16951](vupdate.py#L16951) | `_stage_report_lines` | 보고서 4절에 붙이는 처리 단계별 집계 | S9 |
+| [16981](vupdate.py#L16981) | `_left_row` | 이슈 행이 미수정(또는 대상 없음)인가. _tally_rows 의 미수정 판정과 같다 | S9 |
+| [16993](vupdate.py#L16993) | `write_unchanged_list` | 미수정·대상 없음의 곳마다의 전체 목록(out/unchanged_list.md) | S9 |
+| [17018](vupdate.py#L17018) | `_ask_trace_report_lines` | 보고서에 붙이는 요청문 처리 추적: 요청문 -> 의도 -> 대상과 수정 요청의 건수 | S9 |
+| [17051](vupdate.py#L17051) | `_write_ask_trace` | out/ask_trace.md: 요청 원문, 의미 분석의 답 원문, 해석된 의도, 의도별 처리 경로와 건수, 미수정 비고, sLLM 작업 목록 | S5·S9 |
+| [17108](vupdate.py#L17108) | `_write_ask_plan` | 요청문 분석의 결과를 out/ask_plan.json 에 적는다 | S5 |
+| [17152](vupdate.py#L17152) | `compat_level_of` | --compat-llm 의 값을 단계(1, 2, 3)로 만든다 | 시작·S5·S6·S9·완료 |
+| [17167](vupdate.py#L17167) | `compat_level` | --compat-llm 값(1~3) | S5·S6·S9·완료 |
+| [17174](vupdate.py#L17174) | `_soft_issue` | 고치지 않아도 되는 대상인가(모델이 판단해 그대로 둘 수 있다) | S6 |
+| [17182](vupdate.py#L17182) | `_mark_unchanged` | sLLM 이 고치지 않았거나(failed=False) 고치려다 실패한(failed=True) 지점의 처리 | S6 |
+| [17197](vupdate.py#L17197) | `s5_impact` | S5 영향분석: 요청문 분석·대상 찾기·헤더 의존 관계 | **S5** |
 
 <a id="s16"></a>
 ## 수정 레코드 공용 함수 — S6, S7, S8 이 같이 쓴다
 
 | 줄 | 함수 | 하는 일 | 쓰는 단계 |
 |---:|---|---|---|
-| [17182](vupdate.py#L17182) | `live_edits` | 파일의 살아 있는 수정 기록 목록 | S6·S7·S8·S9 |
-| [17187](vupdate.py#L17187) | `apply_edits` | 겹치지 않는 수정 레코드를 본문에 적용한다 | S6·S7·S8·S9 |
-| [17204](vupdate.py#L17204) | `shift_pos` | 스냅샷 본문의 위치를 규칙 수정 반영 후 본문의 위치로 옮긴다 | S6 |
-| [17217](vupdate.py#L17217) | `reject_edits` | 수정 레코드를 기각하고, 연결된 이슈를 수동 검토로 돌린다 | S6·S7·S8 |
-| [17231](vupdate.py#L17231) | `_reject_edits_body` | 수정 기록 기각(본체) | S6·S7·S8 |
-| [17253](vupdate.py#L17253) | `_request_rollback` | 요청 하나에서 나온 수정(규칙 적용분과 sLLM 수정분)을 전부 기각한다 | S7 |
-| [17270](vupdate.py#L17270) | `_requests_finalize` | 병합(S7) 앞에서 부른다 | S7 |
-| [17313](vupdate.py#L17313) | `_rg_contract_check` | 병렬 배열 묶음(record_group) 요청의 최종 계약 검사(병합·검증 뒤) | S8 |
-| [17373](vupdate.py#L17373) | `_requests_check` | 검증(S8) 끝에서 부른다 | S8 |
+| [17250](vupdate.py#L17250) | `live_edits` | 파일의 살아 있는 수정 기록 목록 | S6·S7·S8·S9 |
+| [17255](vupdate.py#L17255) | `apply_edits` | 겹치지 않는 수정 레코드를 본문에 적용한다 | S6·S7·S8·S9 |
+| [17272](vupdate.py#L17272) | `shift_pos` | 스냅샷 본문의 위치를 규칙 수정 반영 후 본문의 위치로 옮긴다 | S6 |
+| [17285](vupdate.py#L17285) | `reject_edits` | 수정 레코드를 기각하고, 연결된 이슈를 수동 검토로 돌린다 | S6·S7·S8 |
+| [17299](vupdate.py#L17299) | `_reject_edits_body` | 수정 기록 기각(본체) | S6·S7·S8 |
+| [17321](vupdate.py#L17321) | `_request_rollback` | 요청 하나에서 나온 수정(규칙 적용분과 sLLM 수정분)을 전부 기각한다 | S7 |
+| [17338](vupdate.py#L17338) | `_requests_finalize` | 병합(S7) 앞에서 부른다 | S7 |
+| [17381](vupdate.py#L17381) | `_rg_contract_check` | 병렬 배열 묶음(record_group) 요청의 최종 계약 검사(병합·검증 뒤) | S8 |
+| [17441](vupdate.py#L17441) | `_requests_check` | 검증(S8) 끝에서 부른다 | S8 |
 
 <a id="s17"></a>
 ## S6 sLLM수정 — T3 이슈를 조각으로 잘라 sLLM 에 보내고 수정 블록을 검사한다
 
 | 줄 | 함수 | 하는 일 | 쓰는 단계 |
 |---:|---|---|---|
-| [17482](vupdate.py#L17482) | `_load_prompt` | sLLM 지시문 파일 읽기 | S6 |
-| [17491](vupdate.py#L17491) | `build_view` | text[a:b] 에서 큰 초기화 목록을 자리표시자로 바꾼 '보기'를 만든다 | S6 |
-| [17516](vupdate.py#L17516) | `view_to_text` | sLLM 조각 보기를 본문 글로 | S6 |
-| [17523](vupdate.py#L17523) | `_fuzzy_find` | 줄 끝 공백 차이만 무시하고 찾는다 | S6 |
-| [17544](vupdate.py#L17544) | `_line_starts` | 줄마다 시작 위치 | S2·S6·S8 |
-| [17548](vupdate.py#L17548) | `_trim_same_lines` | 수정(before -> after)의 앞뒤에서 같은 줄을 떼어 낸다 | S6 |
-| [17563](vupdate.py#L17563) | `_alt_bad` | 겹친 수정 후보로 남길 블록의 검사(받는 블록과 같은 검사) | S6 |
-| [17574](vupdate.py#L17574) | `_blocks_to_edits` | 블록 목록을 수정 목록으로 | S6 |
-| [17595](vupdate.py#L17595) | `_span_hit` | 두 수정의 범위가 겹치는가(같은 자리에 넣는 두 수정, 다른 수정의 안에 넣는 수정도 겹침으로 본다) | S6 |
-| [17606](vupdate.py#L17606) | `_dedupe_edits` | 같은 자리를 같은 글로 바꾸는 수정은 하나만 남긴다 | S6 |
-| [17619](vupdate.py#L17619) | `_line_bounds` | [a, b) 를 줄 단위로 넓힌다(시작은 줄 머리, 끝은 그 줄의 줄바꿈 다음) | S6 |
-| [17626](vupdate.py#L17626) | `_merge_line_cands` | 같은 원문(base)을 고친 후보 글들(fulls)을 줄 단위로 합친다 | S6 |
-| [17663](vupdate.py#L17663) | `_merge_overlaps` | 한 응답 안의 겹친 블록을 줄 단위로 합친다 | S6 |
-| [17704](vupdate.py#L17704) | `_coupled_edits` | 걸린 블록(others 의 글)과 새 이름을 함께 쓰는 블록 | S6 |
-| [17715](vupdate.py#L17715) | `_block_feedback` | 되묻기 안내: 걸린 블록의 사유, 겹친 블록의 줄과 그 줄의 요청, 받아 둔 블록 | S6 |
-| [17731](vupdate.py#L17731) | `check_block` | 수정 블록 하나의 수용 검사 | S6 |
-| [17812](vupdate.py#L17812) | `_symbol_hits` | 이름의 정의(#define, typedef, struct·class·union·enum)가 있는 (파일, 위치) 목록 | S6 |
-| [17832](vupdate.py#L17832) | `find_symbol_snippet` | NEED_CONTEXT 로 요청된 심볼의 정의를 찾아 앞부분을 돌려준다(없으면 빈 문자열) | S6 |
-| [17862](vupdate.py#L17862) | `_fixable_why` | 다시 물으면 고칠 수 있는 기각 사유인가(인자 순서, 크기 인자, 인자의 수, 형식 등) | S6 |
-| [17867](vupdate.py#L17867) | `_llm_log_name` | sLLM 물음·답 로그의 파일 이름 | S6 |
-| [17876](vupdate.py#L17876) | `write_llm_index` | out/llm_index.md: sLLM 호출마다 대상 파일·줄·규칙·판정·로그 파일·받은 수정을 한 줄로. diff 의 줄에서 그 수정을 만든 물음을 찾는다 | S9 |
-| [17912](vupdate.py#L17912) | `_need_decl_snippet` | 모델이 요청한 이름이 변수면 묻는 자리에서 보이는 선언을 준다(지역·인자·멤버·전역) | S6 |
-| [17935](vupdate.py#L17935) | `_mark_manual` | 이슈를 수동 검토로 표시 | S6 |
-| [17944](vupdate.py#L17944) | `_sx_anon_text` | 이름 없는 구조체를 가리키는 글: 파일:줄(필드 몇 개) | S5 |
-| [17950](vupdate.py#L17950) | `_sx_anon_log` | 이름이 없어 뺀 구조체를 실행 로그에 한 번만 적는다(같은 자리, 같은 구조체, 같은 까닭은 다시 적지 않는다) | S5 |
-| [17961](vupdate.py#L17961) | `_decl_line` | find_decl 이 돌려준 선언 위치의 줄 | S5·S6·S9 |
-| [17968](vupdate.py#L17968) | `_sx_llm_ref` | sLLM 에 맡기는 접근 하나의 참고 자료: {"known": 도구가 아는 위치·길이, "ref": [(줄, 글)] 앞선 계산(버퍼 선언, 커서를 정하고 올린 문장)} | S5 |
-| [18004](vupdate.py#L18004) | `_sx_llm_cands` | sLLM 에 필드 표를 줄 구조체 후보(많아야 4개) | S5·S6 |
-| [18034](vupdate.py#L18034) | `_sx_fix_guidance` | 대응을 확인했지만 규칙이 식의 꼴 때문에 바꾸지 못한 접근을 sLLM 에 맡길 때의 지침 | S6 |
-| [18050](vupdate.py#L18050) | `_sx_rows_at` | 본문 text 에서 line 을 품은 함수를 구조 분석으로 읽어 버퍼 buf 의 접근 목록을 돌려준다 | S6 |
-| [18067](vupdate.py#L18067) | `_sx_llm_check` | 전문 버퍼의 접근을 sLLM 에 맡긴 작업의 답을 받기 전에 본다 | S6 |
-| [18164](vupdate.py#L18164) | `_sx_llm_guidance` | 전문 버퍼의 남은 자리(위치나 길이를 규칙이 확정하지 못한 접근)를 sLLM 에 맡길 때의 지침 | S6 |
-| [18232](vupdate.py#L18232) | `_sizeof_pointer_check` | 보안 CRT 함수(_s)의 크기 인자로 sizeof(이름)이나 _countof(이름)을 새로 썼는데 그 이름이 배열이 아니면 기각 사유를 돌려준다 | S6 |
-| [18363](vupdate.py#L18363) | `_os_winnt` | 대상 OS(--to-os)의 _WIN32_WINNT 값 | S6 |
-| [18379](vupdate.py#L18379) | `_api_cond` | 함수의 사용 조건 | S6 |
-| [18412](vupdate.py#L18412) | `_api_names` | 글에 나오는 호출(이름 + 여는 괄호)과 auto_ptr 같은 형식 이름 | S6 |
-| [18421](vupdate.py#L18421) | `_api_spec_block` | [API 명세]: first(대상 줄)에 나오는 함수와 그 대체 함수, 자리가 남으면 rest(조각)의 것 | S6 |
-| [18445](vupdate.py#L18445) | `_api_arg_check` | 받는 쪽: 새로 쓴 호출이 명세의 인자 수와 버퍼·크기 인자의 자리를 따르는지 본다 | S6 |
-| [18500](vupdate.py#L18500) | `parse_scrt_track` | 추적 종류의 글을 {종류: bool} 로. all, none, 종류, 종류=true\|false 를 쉼표로 잇는다(설정 파일의 limits.scrt_track 이 글일 때) | 시작·S2·S6·S8·S9 |
-| [18519](vupdate.py#L18519) | `scrt_track` | 켠 추적 종류의 집합. --fix-level 이 정한다: 1 없음, 2 global·elem2d, 3 모두 | 시작·S2·S6·S8·S9 |
-| [18533](vupdate.py#L18533) | `_scrt_track_hint` | 보류 사유 끝에 붙이는 추적 안내 | S2·S6·S8 |
-| [18541](vupdate.py#L18541) | `_idx_safe` | 첨자 식이 값을 바꾸지 않는가(++, --, =, 함수 호출이 없다) | S2·S6·S8 |
-| [18546](vupdate.py#L18546) | `_scrt_rawrx` | mode 별 바이트 단위 함수의 정규식. dest: 버퍼를 바이트로 쓰거나 견주는 함수, src: 버퍼를 끝에 0 없이 채울 수 있는 함수 | S2·S6·S8 |
-| [18559](vupdate.py#L18559) | `_scrt_raw_hit` | s[lo:hi] 의 바이트 단위 호출 가운데 인자에 names 의 이름이 든 것의 함수 이름(없으면 "") | S2·S6·S8 |
-| [18580](vupdate.py#L18580) | `_files_mentioning` | rels 가운데 글자 word 가 든 파일(스냅샷의 바이트에서 찾는다 | S2·S6·S8 |
-| [18606](vupdate.py#L18606) | `_scrt_src_files` | 보안 CRT 판정에 쓸 소스 파일 목록 | S2·S6·S8 |
-| [18610](vupdate.py#L18610) | `_scrt_raw_pkg` | 패키지 전체에서 names 가 바이트 단위 호출의 인자에 쓰이는 첫 곳 (파일, 함수) 또는 None | S2·S6·S8 |
-| [18629](vupdate.py#L18629) | `_decl_type` | 선언 글에서 name 의 타입 이름(한정자와 struct·class 를 뺀 마지막 낱말) | S2·S6·S8 |
-| [18640](vupdate.py#L18640) | `_scrt_type_raw` | (member) 패키지 어디서든 타입 tname(또는 그 필드 fld)이 바이트 단위로 쓰이는 첫 곳 (파일, 함수, 글) 또는 None. sizeof(타입), 필드 접근(.fld, ->fld… | S2·S6·S8 |
-| [18679](vupdate.py#L18679) | `_scrt_moves` | 포인터 p 를 옮기거나(p++, p += n) 주소를 넘기는(&p) 곳의 글(없으면 "") | S2·S6·S8 |
-| [18685](vupdate.py#L18685) | `_scrt_buf` | 보안 함수의 목적지(mode dest) 또는 원본(mode src) 식 하나가 크기를 아는 char 버퍼인가 | S2·S6·S8 |
-| [18855](vupdate.py#L18855) | `_scrt_nodecl` | 선언을 찾지 못한 이름의 까닭 | S2·S6·S8 |
-| [18866](vupdate.py#L18866) | `_scrt_alias` | (pointer) 지역 포인터 p 가 가리키는 버퍼의 크기 | S2·S6·S8 |
-| [18917](vupdate.py#L18917) | `_scrt_param` | (param) 함수 인자 p 의 버퍼 크기: 패키지에서 그 함수를 부르는 곳을 모두 찾아, 그 자리에 넘기는 버퍼의 크기를 따라간다 | S2·S6·S8 |
-| [19013](vupdate.py#L19013) | `_scrt_src_bytes` | 원본 식의 바이트(그 안의 문자열은 바이트-1 자까지) | S2·S6·S8 |
-| [19025](vupdate.py#L19025) | `_char_arr_bytes` | 그 자리에서 보이는 name 이 크기를 아는 char 1차원 배열이면 그 바이트(지역·멤버·전역 | — (호출 없음) |
-| [19042](vupdate.py#L19042) | `_scrt_judge` | 보안 CRT 호출 하나(옛 호출이든 sLLM 이 바꾼 호출이든)를 바꿔도 동작이 같다고 증명되는가. [근거](물음)와 받는 쪽 검사(_scrt_llm_proof)가 이 함수 하나로 판정한다(지… | S2·S6·S8 |
-| [19106](vupdate.py#L19106) | `d_text_slice` | 근거에 보일 원문(가리지 않은 본문). aux 에 원문이 없으면 가린 본문 | S2·S6·S8 |
-| [19112](vupdate.py#L19112) | `_scrt_evidence` | [근거: 보안 함수로 바꿀 수 있는지] 보안 CRT 대상 줄마다 목적지·원본·형식의 최대 길이·뒤의 쓰임과 도구의 판정 | S6 |
-| [19187](vupdate.py#L19187) | `_scrt_llm_proof` | sLLM 이 쓴 보안 CRT 호출 하나가 동작이 같다고 증명되는가 | S6 |
-| [19216](vupdate.py#L19216) | `_is_hold_reason` | 안전성을 증명하지 못해(또는 검사를 하지 못해) 받지 않은 사유인가 | S6 |
-| [19225](vupdate.py#L19225) | `_drop_why_by_issue` | 뺀 블록의 사유를 그 블록이 덮는 이슈마다 나눈다(작업 전체의 사유를 모으지 않는다) | S6 |
-| [19240](vupdate.py#L19240) | `_hold_note` | 보류한 이슈의 사유 글 | S6 |
-| [19249](vupdate.py#L19249) | `_secure_convert_check` | 3단계(R-T3-CRT-SECURE-REST)의 작업에서 sLLM 이 새로 쓴 보안 CRT 호출이 도구가 확인할 수 있는 꼴인지 본다 | S6 |
-| [19331](vupdate.py#L19331) | `_blocked_header_lines` | 컴파일 검사를 막은 헤더(원본의 C1083)의 이름과 분류 | S9 |
-| [19381](vupdate.py#L19381) | `_inc_where` | rel 이 직접 또는 헤더를 거쳐 base 이름의 헤더를 include 하는 첫 자리(파일:줄) | S9 |
-| [19397](vupdate.py#L19397) | `_proj_label` | 파일을 실은 프로젝트 | S9 |
-| [19406](vupdate.py#L19406) | `_seen_rel` | 컴파일 기록의 경로를 패키지 기준으로(스냅샷, 작업 폴더, 원본 패키지) | S9 |
-| [19419](vupdate.py#L19419) | `_inc_line_of` | include 글 hn 이 파일 f 의 몇째 줄인가(모르면 0) | S9 |
-| [19429](vupdate.py#L19429) | `_inc_chain_text` | include 경로 사슬을 글로 | S9 |
-| [19436](vupdate.py#L19436) | `_inc_auto_lines` | 보고서 2절: 자동으로 더한 프로젝트 자체 헤더 폴더(번역 단위·구성별)와 실제로 고른 헤더(원본/수정본), 프로젝트마다 다른 같은 이름 헤더, 정하지 못한 헤더, 프로젝트 설정 보완 제안,… | S9 |
-| [19509](vupdate.py#L19509) | `_l3_unverified` | 컴파일 검사를 할 수 있는 환경에서 마지막 컴파일 검사(L3)가 미수행인 변경 파일 [(파일, 사유)] | S9·완료 |
-| [19521](vupdate.py#L19521) | `_guarantee_lines` | 보고서 2절의 보장 범위 | S9 |
-| [19559](vupdate.py#L19559) | `_request_guidance` | 규칙 카탈로그에 없는 ID 의 이슈에 붙일 수정 지침 | S6 |
-| [19605](vupdate.py#L19605) | `_common_guidance` | 요청 파일의 공통 요청(common)을 [수정 지침] 뒤에 붙일 줄 목록으로 만든다 | S6 |
-| [19630](vupdate.py#L19630) | `_snippet_cached` | find_symbol_snippet 의 결과를 이름별로 기억해 둔다(같은 이름을 작업마다 다시 찾지 않게) | S6 |
-| [19640](vupdate.py#L19640) | `_global_index` | 파일 범위(어느 블록에도 들지 않은 자리)의 변수 선언 색인. {이름: [(파일, 선언 글, 배열인가, 포인터인가)]} 처음 필요할 때 한 번 만든다 | S2·S5·S6·S8 |
-| [19670](vupdate.py#L19670) | `_class_index` | 이름 있는 구조체·클래스 본문의 위치. {이름: [(파일, 여는 위치, 닫는 위치)]} | S2·S5·S6·S8 |
-| [19693](vupdate.py#L19693) | `lookup_decl` | 이름의 선언을 찾는다: 지역 -> 인자 -> (함수가 Class::method 면) 클래스 멤버 -> 파일 범위 | S2·S5·S6·S8 |
-| [19727](vupdate.py#L19727) | `_decl_refs` | 대상 줄에 쓰인 이름의 선언 가운데 조각(a~b) 밖에 있는 것을 [참고: 선언]의 줄 목록으로 만든다 | S6 |
-| [19811](vupdate.py#L19811) | `_enclosing_refs` | 대상 위치를 감싼 제어문 가운데 머리 줄이 조각보다 위에 있는 것을 [참고: 감싼 구문]의 줄 목록으로 만든다(안쪽 3개까지) | S6 |
-| [19825](vupdate.py#L19825) | `_snap_big` | 조각의 시작이나 끝이 큰 초기화 목록 안에 떨어지면, 그 목록이 속한 문장의 처음(선언 머리)과 끝(;)까지 넓힌다 | S6 |
-| [19839](vupdate.py#L19839) | `_issue_coupled` | 이 이슈가 '결합 수정'인가 | S6 |
-| [19867](vupdate.py#L19867) | `_norm_ret` | return/goto 문을 비교할 꼴로(빈칸 하나, return(X) -> return X) | S6 |
-| [19876](vupdate.py#L19876) | `_fail_ref` | 요청(ASK) 작업에 붙이는 [참고: 이 함수의 실패 처리] | S6 |
-| [19963](vupdate.py#L19963) | `_fail_check` | 요청(ASK) 작업의 받는 쪽 검사 | S6 |
-| [19987](vupdate.py#L19987) | `_make_task` | 본문 text1 의 la~lb 줄을 조각으로 하는 작업 하나를 만든다 | S6 |
-| [20068](vupdate.py#L20068) | `_function_head` | 분할 조각에 참고로 붙일 함수 앞부분(지역 변수 선언이 모여 있는 곳) | S6 |
-| [20084](vupdate.py#L20084) | `plan_chunks` | 분할 순차: 한 번에 보낼 수 없는 구간을 문장 경계에서 나눠 조각 작업 목록을 만든다(나눌 수 없으면 None) | S6 |
-| [20184](vupdate.py#L20184) | `_group_ledger` | 분할 순차: 앞 조각에서 수용된 수정을 '원문 => 바뀐 내용' 목록으로 요약한다(글자 수 제한) | S6 |
-| [20206](vupdate.py#L20206) | `_est_out` | 이 작업의 응답(수정 블록)이 차지할 토큰 수의 추정 | S6 |
-| [20211](vupdate.py#L20211) | `_register_tasks` | 작업 목록을 tasks 표에 넣고 번호를 붙인다 | S6 |
-| [20240](vupdate.py#L20240) | `_scrt_prejudge` | R-T3-CRT-SECURE-REST 줄을 보내기 전에 [근거]와 같은 판정을 한다 | S6 |
-| [20277](vupdate.py#L20277) | `plan_tasks` | T3(llm) 이슈를 파일별로 모아, 가까운 것끼리 한 작업으로 묶고 프롬프트에 넣을 조각을 만든다 | S6 |
-| [20414](vupdate.py#L20414) | `_task_prompt` | sLLM 작업 하나의 요청 글 만들기 | S6 |
-| [20424](vupdate.py#L20424) | `_replan` | 토큰 한도에 걸린 작업을 더 작게 다시 만든다 | S6 |
-| [20482](vupdate.py#L20482) | `_explain_no_calls` | 수정 요청을 한 건도 보내지 않을 때 그 이유를 모아 로그와 보고서에 낸다(조용히 끝나지 않게 한다) | S6 |
-| [20555](vupdate.py#L20555) | `impact_mode` | 영향도(report, limit, propagate). --fix-level 이 정한다: 1·2 limit, 3 propagate | 시작·S6·S9 |
-| [20562](vupdate.py#L20562) | `post_check_on` | --post-check 의 값 | S6 |
-| [20573](vupdate.py#L20573) | `_tok_norm` | 주석과 공백을 무시한 토큰열 | S6 |
-| [20578](vupdate.py#L20578) | `_scope_block` | namespace, extern "C" 블록인가(그 안은 파일 범위로 본다) | S6 |
-| [20583](vupdate.py#L20583) | `_decl_name` | 선언의 글에서 이름을 뽑는다 | S6 |
-| [20601](vupdate.py#L20601) | `_diff_span` | 수정(text[start:end] -> after)에서 실제로 다른 글의 범위(text 기준) | S6 |
-| [20616](vupdate.py#L20616) | `_iface_change` | 수정 하나(text[start:end] -> after)가 인터페이스(다른 곳에서 이름으로 쓰는 선언)를 바꾸는지 본다 | S6 |
-| [20696](vupdate.py#L20696) | `_fn_spans` | 파일 rel 의 함수 범위 [(서명 시작, 본문 시작, 끝, 이름)] | S6 |
-| [20707](vupdate.py#L20707) | `_name_sites` | 이름(짧은 이름)이 나오는 모든 곳(스냅샷 기준). [{"rel", "pos", "line", "kind": use/def/decl, "call", "member", "fn", "scope"}… | S6 |
-| [20742](vupdate.py#L20742) | `_shadowed` | 쓰인 곳 s 에서 이름이 그 함수의 지역 변수나 인자를 가리키는가 | S6 |
-| [20753](vupdate.py#L20753) | `_writable` | 도구가 고칠 수 있는 파일인가(같은 바이트로 다시 쓸 수 있는 소스이고, 제외·백업이 아니다) | S5·S6 |
-| [20765](vupdate.py#L20765) | `_out_of_scope` | --only 로 정한 처리 범위 밖인가 | S6 |
-| [20770](vupdate.py#L20770) | `_export_names` | 패키지 밖에서 쓸 수 있다고 표시된 이름: .def 파일의 EXPORTS, 예외 파일의 exports | S6 |
-| [20797](vupdate.py#L20797) | `_includers` | 헤더 -> 그 헤더에 include 로 닿는 소스(.c, .cpp 등 헤더가 아닌 파일)의 집합 | S6·S8 |
-| [20811](vupdate.py#L20811) | `_file_projects` | 파일 rel 이 들어가는 링크 단위(프로젝트 파일)의 집합 | S6·S8 |
-| [20834](vupdate.py#L20834) | `_def_is_static` | 함수 정의(functions 표의 한 줄)의 머리에 static 이 있는가 | S6 |
-| [20844](vupdate.py#L20844) | `_fn_scope` | 바뀐 자유 함수가 닿는 범위로 영향받는 곳과 같은 이름의 정의를 가른다 | S6 |
-| [20914](vupdate.py#L20914) | `_fgrp_note` | propagate: 요청(ASK-…)이 바꾼 함수 머리를 (요청, 이름)으로 모은다 | S6 |
-| [20937](vupdate.py#L20937) | `_fgrp_settle` | propagate: 한 요청이 같은 이름 함수의 머리를 여러 곳(다른 파일의 static, 다른 프로젝트, 선언과 정의)에서 바꿨는데 그 가운데 하나라도 들어가지 못했으면, 그 요청의 그 이름… | S6 |
-| [20987](vupdate.py#L20987) | `_param_kind` | 인자 타입의 종류: num(정수·실수), str(문자열을 받음), vptr(void*), ptr(그 밖의 포인터), None(모름: 참조, 클래스, 모르는 typedef) | S6 |
-| [21003](vupdate.py#L21003) | `_var_kind` | find_decl 이 찾은 변수 선언의 종류: num, cstr(char 포인터·배열), ptr(그 밖의 포인터·배열), str(CString 등), None(모름) | S6 |
-| [21023](vupdate.py#L21023) | `_arg_kind` | typeof(이름) 이 있으면 맨 이름 하나인 인자는 그 변수의 선언으로 종류를 정한다(C-12) | S6 |
-| [21033](vupdate.py#L21033) | `_arg_kind0` | 호출 인자 글 하나의 종류: str(문자열 리터럴), zero(0, NULL, nullptr), num(그 밖의 수 리터럴, sizeof, __LINE__), addr(&이름), None(모름) | S6 |
-| [21047](vupdate.py#L21047) | `_kind_ok` | 인자 종류 ak 를 인자 타입 종류 pk 에 넘길 수 있는가(모르면 된다고 본다) | S6 |
-| [21066](vupdate.py#L21066) | `_call_args` | 호출 글 f(a, b) 의 인자 글 목록 | S6 |
-| [21076](vupdate.py#L21076) | `_kind_bind` | 호출(인자 n 개)이 묶일 수 있는 선언들 | S6 |
-| [21095](vupdate.py#L21095) | `_scope_na_reason` | 범위 확인 답에서 '해당 없음'의 이유 | S6 |
-| [21102](vupdate.py#L21102) | `_scope_ask_max` | 요청문 하나의 sLLM 호출 상한 | S6 |
-| [21109](vupdate.py#L21109) | `_scope_key` | 같은 이름 함수의 범위 열쇠: static 이면 ("file", 경로), 그 밖은 ("proj", 프로젝트 집합) | S6 |
-| [21117](vupdate.py#L21117) | `_scope_missing` | 요청(ASK-…)이 대상으로 잡은 같은 이름 함수의 선언·정의 줄 가운데, 그 범위에서 머리를 바꾼 작업이 없는 것 | S6 |
-| [21156](vupdate.py#L21156) | `_scope_ask` | (A1 다, propagate) _scope_missing 의 범위를 그 작업에 전용 물음으로 한 번 더 보낸다 | S6 |
-| [21200](vupdate.py#L21200) | `_scope_reask` | 범위 확인 물음의 답이 애매한(머리를 바꾸지도, NOT_APPLICABLE 줄을 쓰지도 않은) 작업에 형식만 한 번 더 묻는다 | S6 |
-| [21224](vupdate.py#L21224) | `_scope_settle` | (A1 다) 범위 확인 물음의 답을 정리한다(_fgrp_settle 앞) | S6 |
-| [21251](vupdate.py#L21251) | `_scope_report_lines` | impact.md 에 붙일 '같은 요청의 다른 범위' 절(report·limit 은 묻지 않고 적기만 한다) | S6 |
-| [21269](vupdate.py#L21269) | `_impact_eval` | 인터페이스 변경 하나의 영향받는 곳과 막을 사유 | S6 |
-| [21337](vupdate.py#L21337) | `_impact_record` | out/impact.md 에 낼 한 줄을 모은다 | S6 |
-| [21351](vupdate.py#L21351) | `_virtual_named` | 패키지 어디에선가 이름 short 가 가상 함수로 선언됐는가(virtual ... short( 또는 short(...) override) | S6 |
-| [21370](vupdate.py#L21370) | `_hard_iface` | 컴파일로 잡히지 않고 동작이 바뀔 수 있는 함수 머리 변경의 사유(없으면 "") | S6 |
-| [21387](vupdate.py#L21387) | `_impact_on_accept` | sLLM 수정 블록들의 인터페이스 변경을 보고 모드에 따라 판정한다 | S6 |
-| [21457](vupdate.py#L21457) | `_func_sig` | 함수 선언의 꼴(이름, 인자의 타입 목록) | S6 |
-| [21478](vupdate.py#L21478) | `_impact_scope_bad` | 전파 작업(영향받는 곳을 고치는 작업)의 수정 블록 가운데 영향받는 줄에 닿지 않는 것 | S6 |
-| [21493](vupdate.py#L21493) | `_impact_commit` | 받은 수정의 전파를 예약한다(수용이 정해진 뒤에 부른다) | S6 |
-| [21512](vupdate.py#L21512) | `_cset_of` | 작업 t 의 변경 묶음 번호 | S6 |
-| [21521](vupdate.py#L21521) | `_impact_static` | 규칙·요청사항 수정의 인터페이스 변경(보고만) | S6 |
-| [21539](vupdate.py#L21539) | `_impact_plan` | 전파 예약(ctx._prop_queue)을 영향받는 곳의 이슈로 만들고 작업으로 계획한다 | S6 |
-| [21641](vupdate.py#L21641) | `_reject_task_edits` | 작업 tid 의 살아 있는 sLLM 수정을 모두 기각한다(held 면 대기로 둔 것도) | S6 |
-| [21656](vupdate.py#L21656) | `_reopen_task` | 작업 t 를 다시 물을 수 있게 연다: 받은 수정은 빼고(새 답으로 바꾼다), 이슈는 open, 작업은 retry, 시도 수와 받은 글은 비운다 | S6 |
-| [21668](vupdate.py#L21668) | `_name_rx` | 이름들 가운데 하나가 낱말로 든 글을 찾는 정규식(없으면 None) | S6 |
-| [21674](vupdate.py#L21674) | `_drop_named` | 작업 tid 의 살아 있는 sLLM 수정 가운데 이름(names)을 건드린 것만 되돌린다 | S6 |
-| [21688](vupdate.py#L21688) | `_cset_fail` | 변경 묶음 하나를 실패로 하고 그 묶음의 수정을 되돌린다 | S6 |
-| [21717](vupdate.py#L21717) | `_cset_settle` | 작업이 끝난 변경 묶음을 정리한다 | S6 |
-| [21737](vupdate.py#L21737) | `_merged_spans` | 병합 본문과, 살아 있는 수정마다 병합 본문에서의 범위 | S6·S8 |
-| [21774](vupdate.py#L21774) | `_header_includers` | 헤더 rel 을 직접 또는 다른 헤더를 거쳐 include 하는 소스 파일을 가까운 것부터 n 개(깊이 -> 같은 폴더 -> 경로 순). n 이 None 이면 모두 | S6·S8 |
-| [21793](vupdate.py#L21793) | `_diag_rel` | 컴파일러가 낸 진단의 파일 경로를 패키지 안 경로로 바꾼다 | S6·S8 |
-| [21805](vupdate.py#L21805) | `_quoted_names` | 오류 글이 따옴표로 가리키는 이름들(함수, 변수, 타입) | S6·S8 |
-| [21813](vupdate.py#L21813) | `_precheck_units` | 컴파일할 소스와, 그 소스로 확인하는 파일 | S6 |
-| [21830](vupdate.py#L21830) | `_precheck_compile` | 병합 결과를 work/precheck 에 쓰고 컴파일해 새 오류를 모은다 | S6 |
-| [21885](vupdate.py#L21885) | `_attach_errors` | 오류(줄, 글)마다 원인 후보 수정을 찾는다 | S6·S8 |
-| [21903](vupdate.py#L21903) | `_isolate` | 오류의 원인을 가린다 | S6·S8 |
-| [21958](vupdate.py#L21958) | `_attach_all` | 컴파일 오류를 그 오류를 낸 수정에 붙인다 | S6·S8 |
-| [22009](vupdate.py#L22009) | `_review_chunks` | 재검토할 수정을 가까운 것끼리 묶는다 | S6 |
-| [22025](vupdate.py#L22025) | `_edit_guide` | 재검토 물음에 붙일 수정의 지침(한 줄) | S6 |
-| [22039](vupdate.py#L22039) | `_post_review` | sLLM 재검토(빌드로 확인할 수 없는 파일) | S6 |
-| [22111](vupdate.py#L22111) | `_post_keep_rest` | 재시도 뒤에도 검사에 걸린 작업: 걸린 수정(원인)과, 그것이 건드린 '머리가 바뀐 함수'의 같은 작업 수정만 뺀다 | S6 |
-| [22145](vupdate.py#L22145) | `_rg_groups_by_edit` | 수정 id -> (계약 id, 묶음 열쇠, 묶음) | S6 |
-| [22157](vupdate.py#L22157) | `_rg_exclude` | 묶음 g 의 수정(선언, 초기화, 사용처)을 함께 반영에서 뺀다 | S6·S8 |
-| [22179](vupdate.py#L22179) | `_rg_post_flag` | 사후 검토가 묶음의 수정을 지적함: 병합한 결과로 그 묶음의 쓰임을 더 깊이(따라가는 깊이 2배) 따라가 코드로 위험(칸보다 더 읽거나 씀, NUL 근거 없는 문자열 읽기, 포인터 보관)이 확… | S6 |
-| [22208](vupdate.py#L22208) | `_post_check` | 수정 뒤 검사(고정 로직) | S6 |
-| [22346](vupdate.py#L22346) | `_s6_next` | sLLM 단계의 한 차례가 끝난 뒤: 변경 묶음을 정리하고, 전파할 것이 있으면 전파 작업을, 없으면 수정 뒤 검사의 재시도 작업을 돌려준다 | S6 |
-| [22363](vupdate.py#L22363) | `_impact_hold` | 병합 단계의 처음에 부른다: 전파가 대기로 남은 변경 묶음의 수정을 이번 결과에서 다시 뺀다(병합 단계가 held 를 되살리므로) | S7 |
-| [22370](vupdate.py#L22370) | `_impact_reset` | sLLM 단계에 들어올 때 영향도와 수정 뒤 검사의 상태를 비운다 | S6 |
-| [22389](vupdate.py#L22389) | `_impact_finish` | sLLM 단계의 끝: 규칙 수정의 영향을 보태고, 수정마다 확인 수준을 적고, out/impact.md 와 요약을 낸다 | S6 |
-| [22477](vupdate.py#L22477) | `_impact_report_lines` | 보고서에 붙일 영향도와 수정 뒤 검사의 요약 | S9 |
-| [22512](vupdate.py#L22512) | `_cf_task` | 수정 레코드를 만든 작업(이번 단계의 작업 표에서) | S6 |
-| [22518](vupdate.py#L22518) | `_cf_ids` | 겹친 수정 묶음의 수정 ID | S6 |
-| [22522](vupdate.py#L22522) | `_cf_groups` | 같은 줄을 고친 수정의 묶음(규칙 수정 반영 본문 기준의 살아 있는 수정과 후보) | S6 |
-| [22535](vupdate.py#L22535) | `_cf_reqs` | 후보를 만든 요청(이슈의 규칙/요청과 제목) | S6 |
-| [22544](vupdate.py#L22544) | `_cf_open` | 겹친 수정 묶음을 수동 검토로 열기 | S6 |
-| [22549](vupdate.py#L22549) | `_cf_ask` | 후보를 sLLM 에 다시 고르게 한다 | S6 |
-| [22589](vupdate.py#L22589) | `_conflict_rejudge` | S6 끝: 같은 줄을 서로 다르게 고친 수정(다른 작업의 수정, 같은 작업의 겹친 수정 후보)을 후보 A/B/C 로 묶어 정한다 | S6 |
-| [22717](vupdate.py#L22717) | `_conflict_rejudge_safe` | 재판정이 오류로 멈추면 후보를 모두 빼고(먼저 받은 수정이 남는다) 경고만 남긴다 | S6 |
-| [22727](vupdate.py#L22727) | `_conflict_report_lines` | 보고서의 겹친 수정 절 | S9 |
-| [22735](vupdate.py#L22735) | `s6_llm` | S6 sLLM수정: 규칙이 못 고친 이슈만 sLLM 에 묻고 답을 검사 | **S6** |
-| [22789](vupdate.py#L22789) | `_new_names` | rel 의 살아 있는 수정이 새로 쓰게 된 바깥 이름(함수 호출, 선언의 타입) | S6 |
-| [22819](vupdate.py#L22819) | `_inc_has` | rel(과 include 로 닿는 패키지 파일)에 hdr 의 include 가 이미 있는가(<cstring> 같은 C++ 이름도 본다) | S6 |
-| [22836](vupdate.py#L22836) | `_auto_inc_llm` | 표에 없는 새 이름의 헤더를 sLLM 에 묻는다(파일 하나에 한 번) | S6 |
-| [22861](vupdate.py#L22861) | `_auto_includes` | sLLM 단계의 끝: 수정이 새로 쓰게 된 이름의 선언이 그 파일에서 보이지 않으면 표준 C 헤더를 include 한다 | S6 |
-| [22940](vupdate.py#L22940) | `_auto_include_prune` | 자동으로 넣은 include 가운데 그것을 필요로 한 수정이 모두 빠진 것을 뺀다 | S8 |
-| [22955](vupdate.py#L22955) | `_auto_include_lines` | 보고서에 붙일 자동 include 의 요약 | S9 |
-| [22975](vupdate.py#L22975) | `_s6_finalize` | S6 의 모든 요청이 끝난 뒤의 정리 | S6 |
-| [23011](vupdate.py#L23011) | `_s6_core` | keep: 앞 차례의 작업과 수정을 그대로 두고, 지금 열린 이슈(고른 주제의 곳)만 새 작업으로 보낸다 | S6 |
-| [23038](vupdate.py#L23038) | `_s6_core_send` | _s6_core 의 본체: 열린 이슈로 작업을 만들어 보내고 받는다 | S6 |
-| [23447](vupdate.py#L23447) | `_unused_new_decl` | 수정한 글(마스킹)에서 n 을 선언만 하고 쓰지 않는가 | S6 |
-| [23461](vupdate.py#L23461) | `_decl_names` | 마스킹한 코드 조각에서 선언된 이름을 뽑는다 | S6·S7 |
-| [23477](vupdate.py#L23477) | `_code_names` | 패키지의 소스 코드에 실제로 나오는 이름 전부(주석과 문자열 안은 뺀다) | S5·S6 |
-| [23491](vupdate.py#L23491) | `_package_names` | 새 이름 검사에서 '아는 이름'으로 칠 것: 코드의 이름, 규칙 지침에 나오는 이름, 공통 요청에 나오는 이름 | S6 |
-| [23521](vupdate.py#L23521) | `_unknown_secure_names` | 수정에 새로 생긴 '_s 로 끝나는 함수 호출' 가운데 조각, 패키지, C 런타임 어디에도 없는 이름을 찾는다 | S6 |
-| [23541](vupdate.py#L23541) | `_edit_grade` | 수정 하나가 미치는 범위의 등급(요구사항 E2). 1: 함수 본문 안, 2: 파일 안(static 선언·static 함수 머리), 3: 파일 밖에 영향 | S6 |
-| [23551](vupdate.py#L23551) | `_edit_checks` | 수정 블록들의 추가 검사 | S6 |
-| [23621](vupdate.py#L23621) | `_dup_decl_check` | 병합(S7) 직전에 부른다 | S7 |
-| [23685](vupdate.py#L23685) | `_forced_hits` | _forced_check 의 꼴이 나온 곳 | S6 |
-| [23699](vupdate.py#L23699) | `_forced_check` | 정의 없이 다시 물은 작업(--force-fix true)의 수정 블록 가운데, 정의를 모르는 이름에 크기·필드·캐스팅을 새로 붙인 것을 찾는다 | S6 |
-| [23721](vupdate.py#L23721) | `_overload_table` | 패키지의 자유 함수(클래스 밖) 선언·정의를 이름마다 모은다: {이름: [(최소 인자 수, 최대 인자 수, 선언 글, 파일, 줄, 인자 타입)]} | S6 |
-| [23743](vupdate.py#L23743) | `_ovl_ptype` | 인자 선언 하나의 타입(기본값과 이름을 뗀 글) | S6·S8 |
-| [23753](vupdate.py#L23753) | `_calls_of` | text 안의 자유 함수 호출 name(...) 들의 (인자 수, 호출 글) | S6 |
-| [23771](vupdate.py#L23771) | `_req_says` | 작업 t 의 요청(ASK-…)의 원문에 바뀐 뒤의 호출 꼴이 그대로(띄어쓰기는 보지 않음) 있는가 | S6 |
-| [23785](vupdate.py#L23785) | `_overload_check` | sLLM 이 고친 호출의 인자 수가 바뀌어 다른 겹지정(또는 기본 인자 범위가 다른 선언)에 묶이는지 본다 | S6 |
-| [23857](vupdate.py#L23857) | `_case39` | 겹지정 '확인 필요'의 인자가 멤버·전역 변수라 종류를 정하지 않은 자리를 확인 사례로 남긴다 | S6 |
-| [23889](vupdate.py#L23889) | `_overload_note` | 겹지정 항목을 보고서용으로 모은다(같은 자리·같은 결과는 한 번) | S6 |
-| [23903](vupdate.py#L23903) | `_overload_report_lines` | 보고서의 오버로드 절 | S9 |
-| [23924](vupdate.py#L23924) | `_decl_types_in` | 수정 글(text)에 든 name 의 선언·정의 머리들의 인자 타입 목록(정의의 { 가 다음 줄에 있어도 찾는다) | S6·S8 |
-| [23934](vupdate.py#L23934) | `_same_fn_scope` | 파일 rel 의 호출이 수정 e 가 바꾼 함수를 부를 수 있는가. static 정의는 그 파일 안, 그 밖은 같은 프로젝트(링크 단위) | S6 |
-| [23943](vupdate.py#L23943) | `_decl_head_ok` | _DECL_RX 의 찾음 m 이 선언·정의의 머리인가(앞에 타입이 있다) | S6·S8 |
-| [23949](vupdate.py#L23949) | `_decl_rows` | 문서 d 의 자유 함수(클래스 밖) 선언·정의: [(이름, 최소 인자 수, 최대 인자 수, 인자 타입, 선언 글, 줄, 인자 미지정)] | S6 |
-| [23990](vupdate.py#L23990) | `_arity_settle` | 인자 수 정합 검사 | S6 |
-| [24114](vupdate.py#L24114) | `_impact_site_ok` | 영향받는 곳에 이미 들어간 다른 수정이 바뀐 선언에 맞는가(함수: 그 수정 안의 호출이 모두 새 선언의 인자 수에 맞다) | S6 |
-| [24137](vupdate.py#L24137) | `_handle_response` | 응답 하나를 처리한다 | S6 |
+| [17550](vupdate.py#L17550) | `_load_prompt` | sLLM 지시문 파일 읽기 | S6 |
+| [17559](vupdate.py#L17559) | `build_view` | text[a:b] 에서 큰 초기화 목록을 자리표시자로 바꾼 '보기'를 만든다 | S6 |
+| [17584](vupdate.py#L17584) | `view_to_text` | sLLM 조각 보기를 본문 글로 | S6 |
+| [17591](vupdate.py#L17591) | `_fuzzy_find` | 줄 끝 공백 차이만 무시하고 찾는다 | S6 |
+| [17612](vupdate.py#L17612) | `_line_starts` | 줄마다 시작 위치 | S2·S6·S8 |
+| [17616](vupdate.py#L17616) | `_trim_same_lines` | 수정(before -> after)의 앞뒤에서 같은 줄을 떼어 낸다 | S6 |
+| [17631](vupdate.py#L17631) | `_alt_bad` | 겹친 수정 후보로 남길 블록의 검사(받는 블록과 같은 검사) | S6 |
+| [17642](vupdate.py#L17642) | `_blocks_to_edits` | 블록 목록을 수정 목록으로 | S6 |
+| [17663](vupdate.py#L17663) | `_span_hit` | 두 수정의 범위가 겹치는가(같은 자리에 넣는 두 수정, 다른 수정의 안에 넣는 수정도 겹침으로 본다) | S6 |
+| [17674](vupdate.py#L17674) | `_dedupe_edits` | 같은 자리를 같은 글로 바꾸는 수정은 하나만 남긴다 | S6 |
+| [17687](vupdate.py#L17687) | `_line_bounds` | [a, b) 를 줄 단위로 넓힌다(시작은 줄 머리, 끝은 그 줄의 줄바꿈 다음) | S6 |
+| [17694](vupdate.py#L17694) | `_merge_line_cands` | 같은 원문(base)을 고친 후보 글들(fulls)을 줄 단위로 합친다 | S6 |
+| [17731](vupdate.py#L17731) | `_merge_overlaps` | 한 응답 안의 겹친 블록을 줄 단위로 합친다 | S6 |
+| [17772](vupdate.py#L17772) | `_coupled_edits` | 걸린 블록(others 의 글)과 새 이름을 함께 쓰는 블록 | S6 |
+| [17783](vupdate.py#L17783) | `_block_feedback` | 되묻기 안내: 걸린 블록의 사유, 겹친 블록의 줄과 그 줄의 요청, 받아 둔 블록 | S6 |
+| [17799](vupdate.py#L17799) | `check_block` | 수정 블록 하나의 수용 검사 | S6 |
+| [17880](vupdate.py#L17880) | `_symbol_hits` | 이름의 정의(#define, typedef, struct·class·union·enum)가 있는 (파일, 위치) 목록 | S6 |
+| [17900](vupdate.py#L17900) | `find_symbol_snippet` | NEED_CONTEXT 로 요청된 심볼의 정의를 찾아 앞부분을 돌려준다(없으면 빈 문자열) | S6 |
+| [17930](vupdate.py#L17930) | `_fixable_why` | 다시 물으면 고칠 수 있는 기각 사유인가(인자 순서, 크기 인자, 인자의 수, 형식 등) | S6 |
+| [17935](vupdate.py#L17935) | `_llm_log_name` | sLLM 물음·답 로그의 파일 이름 | S6 |
+| [17944](vupdate.py#L17944) | `write_llm_index` | out/llm_index.md: sLLM 호출마다 대상 파일·줄·규칙·판정·로그 파일·받은 수정을 한 줄로. diff 의 줄에서 그 수정을 만든 물음을 찾는다 | S9 |
+| [17980](vupdate.py#L17980) | `_need_decl_snippet` | 모델이 요청한 이름이 변수면 묻는 자리에서 보이는 선언을 준다(지역·인자·멤버·전역) | S6 |
+| [18003](vupdate.py#L18003) | `_mark_manual` | 이슈를 수동 검토로 표시 | S6 |
+| [18012](vupdate.py#L18012) | `_sx_anon_text` | 이름 없는 구조체를 가리키는 글: 파일:줄(필드 몇 개) | S5 |
+| [18018](vupdate.py#L18018) | `_sx_anon_log` | 이름이 없어 뺀 구조체를 실행 로그에 한 번만 적는다(같은 자리, 같은 구조체, 같은 까닭은 다시 적지 않는다) | S5 |
+| [18029](vupdate.py#L18029) | `_decl_line` | find_decl 이 돌려준 선언 위치의 줄 | S5·S6·S9 |
+| [18036](vupdate.py#L18036) | `_sx_llm_ref` | sLLM 에 맡기는 접근 하나의 참고 자료: {"known": 도구가 아는 위치·길이, "ref": [(줄, 글)] 앞선 계산(버퍼 선언, 커서를 정하고 올린 문장)} | S5 |
+| [18072](vupdate.py#L18072) | `_sx_llm_cands` | sLLM 에 필드 표를 줄 구조체 후보(많아야 4개) | S5·S6 |
+| [18102](vupdate.py#L18102) | `_sx_fix_guidance` | 대응을 확인했지만 규칙이 식의 꼴 때문에 바꾸지 못한 접근을 sLLM 에 맡길 때의 지침 | S6 |
+| [18118](vupdate.py#L18118) | `_sx_rows_at` | 본문 text 에서 line 을 품은 함수를 구조 분석으로 읽어 버퍼 buf 의 접근 목록을 돌려준다 | S6 |
+| [18135](vupdate.py#L18135) | `_sx_llm_check` | 전문 버퍼의 접근을 sLLM 에 맡긴 작업의 답을 받기 전에 본다 | S6 |
+| [18232](vupdate.py#L18232) | `_sx_llm_guidance` | 전문 버퍼의 남은 자리(위치나 길이를 규칙이 확정하지 못한 접근)를 sLLM 에 맡길 때의 지침 | S6 |
+| [18300](vupdate.py#L18300) | `_sizeof_pointer_check` | 보안 CRT 함수(_s)의 크기 인자로 sizeof(이름)이나 _countof(이름)을 새로 썼는데 그 이름이 배열이 아니면 기각 사유를 돌려준다 | S6 |
+| [18431](vupdate.py#L18431) | `_os_winnt` | 대상 OS(--to-os)의 _WIN32_WINNT 값 | S6 |
+| [18447](vupdate.py#L18447) | `_api_cond` | 함수의 사용 조건 | S6 |
+| [18480](vupdate.py#L18480) | `_api_names` | 글에 나오는 호출(이름 + 여는 괄호)과 auto_ptr 같은 형식 이름 | S6 |
+| [18489](vupdate.py#L18489) | `_api_spec_block` | [API 명세]: first(대상 줄)에 나오는 함수와 그 대체 함수, 자리가 남으면 rest(조각)의 것 | S6 |
+| [18513](vupdate.py#L18513) | `_api_arg_check` | 받는 쪽: 새로 쓴 호출이 명세의 인자 수와 버퍼·크기 인자의 자리를 따르는지 본다 | S6 |
+| [18568](vupdate.py#L18568) | `parse_scrt_track` | 추적 종류의 글을 {종류: bool} 로. all, none, 종류, 종류=true\|false 를 쉼표로 잇는다(설정 파일의 limits.scrt_track 이 글일 때) | 시작·S2·S6·S8·S9 |
+| [18587](vupdate.py#L18587) | `scrt_track` | 켠 추적 종류의 집합. --fix-level 이 정한다: 1 없음, 2 global·elem2d, 3 모두 | 시작·S2·S6·S8·S9 |
+| [18601](vupdate.py#L18601) | `_scrt_track_hint` | 보류 사유 끝에 붙이는 추적 안내 | S2·S6·S8 |
+| [18609](vupdate.py#L18609) | `_idx_safe` | 첨자 식이 값을 바꾸지 않는가(++, --, =, 함수 호출이 없다) | S2·S6·S8 |
+| [18614](vupdate.py#L18614) | `_scrt_rawrx` | mode 별 바이트 단위 함수의 정규식. dest: 버퍼를 바이트로 쓰거나 견주는 함수, src: 버퍼를 끝에 0 없이 채울 수 있는 함수 | S2·S6·S8 |
+| [18627](vupdate.py#L18627) | `_scrt_raw_hit` | s[lo:hi] 의 바이트 단위 호출 가운데 인자에 names 의 이름이 든 것의 함수 이름(없으면 "") | S2·S6·S8 |
+| [18648](vupdate.py#L18648) | `_files_mentioning` | rels 가운데 글자 word 가 든 파일(스냅샷의 바이트에서 찾는다 | S2·S6·S8 |
+| [18674](vupdate.py#L18674) | `_scrt_src_files` | 보안 CRT 판정에 쓸 소스 파일 목록 | S2·S6·S8 |
+| [18678](vupdate.py#L18678) | `_scrt_raw_pkg` | 패키지 전체에서 names 가 바이트 단위 호출의 인자에 쓰이는 첫 곳 (파일, 함수) 또는 None | S2·S6·S8 |
+| [18697](vupdate.py#L18697) | `_decl_type` | 선언 글에서 name 의 타입 이름(한정자와 struct·class 를 뺀 마지막 낱말) | S2·S6·S8 |
+| [18708](vupdate.py#L18708) | `_scrt_type_raw` | (member) 패키지 어디서든 타입 tname(또는 그 필드 fld)이 바이트 단위로 쓰이는 첫 곳 (파일, 함수, 글) 또는 None. sizeof(타입), 필드 접근(.fld, ->fld… | S2·S6·S8 |
+| [18747](vupdate.py#L18747) | `_scrt_moves` | 포인터 p 를 옮기거나(p++, p += n) 주소를 넘기는(&p) 곳의 글(없으면 "") | S2·S6·S8 |
+| [18753](vupdate.py#L18753) | `_scrt_buf` | 보안 함수의 목적지(mode dest) 또는 원본(mode src) 식 하나가 크기를 아는 char 버퍼인가 | S2·S6·S8 |
+| [18923](vupdate.py#L18923) | `_scrt_nodecl` | 선언을 찾지 못한 이름의 까닭 | S2·S6·S8 |
+| [18934](vupdate.py#L18934) | `_scrt_alias` | (pointer) 지역 포인터 p 가 가리키는 버퍼의 크기 | S2·S6·S8 |
+| [18985](vupdate.py#L18985) | `_scrt_param` | (param) 함수 인자 p 의 버퍼 크기: 패키지에서 그 함수를 부르는 곳을 모두 찾아, 그 자리에 넘기는 버퍼의 크기를 따라간다 | S2·S6·S8 |
+| [19081](vupdate.py#L19081) | `_scrt_src_bytes` | 원본 식의 바이트(그 안의 문자열은 바이트-1 자까지) | S2·S6·S8 |
+| [19093](vupdate.py#L19093) | `_char_arr_bytes` | 그 자리에서 보이는 name 이 크기를 아는 char 1차원 배열이면 그 바이트(지역·멤버·전역 | — (호출 없음) |
+| [19110](vupdate.py#L19110) | `_scrt_judge` | 보안 CRT 호출 하나(옛 호출이든 sLLM 이 바꾼 호출이든)를 바꿔도 동작이 같다고 증명되는가. [근거](물음)와 받는 쪽 검사(_scrt_llm_proof)가 이 함수 하나로 판정한다(지… | S2·S6·S8 |
+| [19174](vupdate.py#L19174) | `d_text_slice` | 근거에 보일 원문(가리지 않은 본문). aux 에 원문이 없으면 가린 본문 | S2·S6·S8 |
+| [19180](vupdate.py#L19180) | `_scrt_evidence` | [근거: 보안 함수로 바꿀 수 있는지] 보안 CRT 대상 줄마다 목적지·원본·형식의 최대 길이·뒤의 쓰임과 도구의 판정 | S6 |
+| [19255](vupdate.py#L19255) | `_scrt_llm_proof` | sLLM 이 쓴 보안 CRT 호출 하나가 동작이 같다고 증명되는가 | S6 |
+| [19284](vupdate.py#L19284) | `_is_hold_reason` | 안전성을 증명하지 못해(또는 검사를 하지 못해) 받지 않은 사유인가 | S6 |
+| [19293](vupdate.py#L19293) | `_drop_why_by_issue` | 뺀 블록의 사유를 그 블록이 덮는 이슈마다 나눈다(작업 전체의 사유를 모으지 않는다) | S6 |
+| [19308](vupdate.py#L19308) | `_hold_note` | 보류한 이슈의 사유 글 | S6 |
+| [19317](vupdate.py#L19317) | `_secure_convert_check` | 3단계(R-T3-CRT-SECURE-REST)의 작업에서 sLLM 이 새로 쓴 보안 CRT 호출이 도구가 확인할 수 있는 꼴인지 본다 | S6 |
+| [19399](vupdate.py#L19399) | `_blocked_header_lines` | 컴파일 검사를 막은 헤더(원본의 C1083)의 이름과 분류 | S9 |
+| [19449](vupdate.py#L19449) | `_inc_where` | rel 이 직접 또는 헤더를 거쳐 base 이름의 헤더를 include 하는 첫 자리(파일:줄) | S9 |
+| [19465](vupdate.py#L19465) | `_proj_label` | 파일을 실은 프로젝트 | S9 |
+| [19474](vupdate.py#L19474) | `_seen_rel` | 컴파일 기록의 경로를 패키지 기준으로(스냅샷, 작업 폴더, 원본 패키지) | S9 |
+| [19487](vupdate.py#L19487) | `_inc_line_of` | include 글 hn 이 파일 f 의 몇째 줄인가(모르면 0) | S9 |
+| [19497](vupdate.py#L19497) | `_inc_chain_text` | include 경로 사슬을 글로 | S9 |
+| [19504](vupdate.py#L19504) | `_inc_auto_lines` | 보고서 2절: 자동으로 더한 프로젝트 자체 헤더 폴더(번역 단위·구성별)와 실제로 고른 헤더(원본/수정본), 프로젝트마다 다른 같은 이름 헤더, 정하지 못한 헤더, 프로젝트 설정 보완 제안,… | S9 |
+| [19577](vupdate.py#L19577) | `_l3_unverified` | 컴파일 검사를 할 수 있는 환경에서 마지막 컴파일 검사(L3)가 미수행인 변경 파일 [(파일, 사유)] | S9·완료 |
+| [19589](vupdate.py#L19589) | `_guarantee_lines` | 보고서 2절의 보장 범위 | S9 |
+| [19627](vupdate.py#L19627) | `_request_guidance` | 규칙 카탈로그에 없는 ID 의 이슈에 붙일 수정 지침 | S6 |
+| [19673](vupdate.py#L19673) | `_common_guidance` | 요청 파일의 공통 요청(common)을 [수정 지침] 뒤에 붙일 줄 목록으로 만든다 | S6 |
+| [19698](vupdate.py#L19698) | `_snippet_cached` | find_symbol_snippet 의 결과를 이름별로 기억해 둔다(같은 이름을 작업마다 다시 찾지 않게) | S6 |
+| [19708](vupdate.py#L19708) | `_global_index` | 파일 범위(어느 블록에도 들지 않은 자리)의 변수 선언 색인. {이름: [(파일, 선언 글, 배열인가, 포인터인가)]} 처음 필요할 때 한 번 만든다 | S2·S5·S6·S8 |
+| [19738](vupdate.py#L19738) | `_class_index` | 이름 있는 구조체·클래스 본문의 위치. {이름: [(파일, 여는 위치, 닫는 위치)]} | S2·S5·S6·S8 |
+| [19761](vupdate.py#L19761) | `lookup_decl` | 이름의 선언을 찾는다: 지역 -> 인자 -> (함수가 Class::method 면) 클래스 멤버 -> 파일 범위 | S2·S5·S6·S8 |
+| [19795](vupdate.py#L19795) | `_decl_refs` | 대상 줄에 쓰인 이름의 선언 가운데 조각(a~b) 밖에 있는 것을 [참고: 선언]의 줄 목록으로 만든다 | S6 |
+| [19879](vupdate.py#L19879) | `_enclosing_refs` | 대상 위치를 감싼 제어문 가운데 머리 줄이 조각보다 위에 있는 것을 [참고: 감싼 구문]의 줄 목록으로 만든다(안쪽 3개까지) | S6 |
+| [19893](vupdate.py#L19893) | `_snap_big` | 조각의 시작이나 끝이 큰 초기화 목록 안에 떨어지면, 그 목록이 속한 문장의 처음(선언 머리)과 끝(;)까지 넓힌다 | S6 |
+| [19907](vupdate.py#L19907) | `_issue_coupled` | 이 이슈가 '결합 수정'인가 | S6 |
+| [19935](vupdate.py#L19935) | `_norm_ret` | return/goto 문을 비교할 꼴로(빈칸 하나, return(X) -> return X) | S6 |
+| [19944](vupdate.py#L19944) | `_fail_ref` | 요청(ASK) 작업에 붙이는 [참고: 이 함수의 실패 처리] | S6 |
+| [20031](vupdate.py#L20031) | `_fail_check` | 요청(ASK) 작업의 받는 쪽 검사 | S6 |
+| [20055](vupdate.py#L20055) | `_make_task` | 본문 text1 의 la~lb 줄을 조각으로 하는 작업 하나를 만든다 | S6 |
+| [20136](vupdate.py#L20136) | `_function_head` | 분할 조각에 참고로 붙일 함수 앞부분(지역 변수 선언이 모여 있는 곳) | S6 |
+| [20152](vupdate.py#L20152) | `plan_chunks` | 분할 순차: 한 번에 보낼 수 없는 구간을 문장 경계에서 나눠 조각 작업 목록을 만든다(나눌 수 없으면 None) | S6 |
+| [20252](vupdate.py#L20252) | `_group_ledger` | 분할 순차: 앞 조각에서 수용된 수정을 '원문 => 바뀐 내용' 목록으로 요약한다(글자 수 제한) | S6 |
+| [20274](vupdate.py#L20274) | `_est_out` | 이 작업의 응답(수정 블록)이 차지할 토큰 수의 추정 | S6 |
+| [20279](vupdate.py#L20279) | `_register_tasks` | 작업 목록을 tasks 표에 넣고 번호를 붙인다 | S6 |
+| [20308](vupdate.py#L20308) | `_scrt_prejudge` | R-T3-CRT-SECURE-REST 줄을 보내기 전에 [근거]와 같은 판정을 한다 | S6 |
+| [20345](vupdate.py#L20345) | `plan_tasks` | T3(llm) 이슈를 파일별로 모아, 가까운 것끼리 한 작업으로 묶고 프롬프트에 넣을 조각을 만든다 | S6 |
+| [20482](vupdate.py#L20482) | `_task_prompt` | sLLM 작업 하나의 요청 글 만들기 | S6 |
+| [20492](vupdate.py#L20492) | `_replan` | 토큰 한도에 걸린 작업을 더 작게 다시 만든다 | S6 |
+| [20550](vupdate.py#L20550) | `_explain_no_calls` | 수정 요청을 한 건도 보내지 않을 때 그 이유를 모아 로그와 보고서에 낸다(조용히 끝나지 않게 한다) | S6 |
+| [20623](vupdate.py#L20623) | `impact_mode` | 영향도(report, limit, propagate). --fix-level 이 정한다: 1·2 limit, 3 propagate | 시작·S6·S9 |
+| [20630](vupdate.py#L20630) | `post_check_on` | --post-check 의 값 | S6 |
+| [20641](vupdate.py#L20641) | `_tok_norm` | 주석과 공백을 무시한 토큰열 | S6 |
+| [20646](vupdate.py#L20646) | `_scope_block` | namespace, extern "C" 블록인가(그 안은 파일 범위로 본다) | S6 |
+| [20651](vupdate.py#L20651) | `_decl_name` | 선언의 글에서 이름을 뽑는다 | S6 |
+| [20669](vupdate.py#L20669) | `_diff_span` | 수정(text[start:end] -> after)에서 실제로 다른 글의 범위(text 기준) | S6 |
+| [20684](vupdate.py#L20684) | `_iface_change` | 수정 하나(text[start:end] -> after)가 인터페이스(다른 곳에서 이름으로 쓰는 선언)를 바꾸는지 본다 | S6 |
+| [20764](vupdate.py#L20764) | `_fn_spans` | 파일 rel 의 함수 범위 [(서명 시작, 본문 시작, 끝, 이름)] | S6 |
+| [20775](vupdate.py#L20775) | `_name_sites` | 이름(짧은 이름)이 나오는 모든 곳(스냅샷 기준). [{"rel", "pos", "line", "kind": use/def/decl, "call", "member", "fn", "scope"}… | S6 |
+| [20810](vupdate.py#L20810) | `_shadowed` | 쓰인 곳 s 에서 이름이 그 함수의 지역 변수나 인자를 가리키는가 | S6 |
+| [20821](vupdate.py#L20821) | `_writable` | 도구가 고칠 수 있는 파일인가(같은 바이트로 다시 쓸 수 있는 소스이고, 제외·백업이 아니다) | S5·S6 |
+| [20833](vupdate.py#L20833) | `_out_of_scope` | --only 로 정한 처리 범위 밖인가 | S6 |
+| [20838](vupdate.py#L20838) | `_export_names` | 패키지 밖에서 쓸 수 있다고 표시된 이름: .def 파일의 EXPORTS, 예외 파일의 exports | S6 |
+| [20865](vupdate.py#L20865) | `_includers` | 헤더 -> 그 헤더에 include 로 닿는 소스(.c, .cpp 등 헤더가 아닌 파일)의 집합 | S6·S8 |
+| [20879](vupdate.py#L20879) | `_file_projects` | 파일 rel 이 들어가는 링크 단위(프로젝트 파일)의 집합 | S6·S8 |
+| [20902](vupdate.py#L20902) | `_def_is_static` | 함수 정의(functions 표의 한 줄)의 머리에 static 이 있는가 | S6 |
+| [20912](vupdate.py#L20912) | `_fn_scope` | 바뀐 자유 함수가 닿는 범위로 영향받는 곳과 같은 이름의 정의를 가른다 | S6 |
+| [20982](vupdate.py#L20982) | `_fgrp_note` | propagate: 요청(ASK-…)이 바꾼 함수 머리를 (요청, 이름)으로 모은다 | S6 |
+| [21005](vupdate.py#L21005) | `_fgrp_settle` | propagate: 한 요청이 같은 이름 함수의 머리를 여러 곳(다른 파일의 static, 다른 프로젝트, 선언과 정의)에서 바꿨는데 그 가운데 하나라도 들어가지 못했으면, 그 요청의 그 이름… | S6 |
+| [21055](vupdate.py#L21055) | `_param_kind` | 인자 타입의 종류: num(정수·실수), str(문자열을 받음), vptr(void*), ptr(그 밖의 포인터), None(모름: 참조, 클래스, 모르는 typedef) | S6 |
+| [21071](vupdate.py#L21071) | `_var_kind` | find_decl 이 찾은 변수 선언의 종류: num, cstr(char 포인터·배열), ptr(그 밖의 포인터·배열), str(CString 등), None(모름) | S6 |
+| [21091](vupdate.py#L21091) | `_arg_kind` | typeof(이름) 이 있으면 맨 이름 하나인 인자는 그 변수의 선언으로 종류를 정한다(C-12) | S6 |
+| [21101](vupdate.py#L21101) | `_arg_kind0` | 호출 인자 글 하나의 종류: str(문자열 리터럴), zero(0, NULL, nullptr), num(그 밖의 수 리터럴, sizeof, __LINE__), addr(&이름), None(모름) | S6 |
+| [21115](vupdate.py#L21115) | `_kind_ok` | 인자 종류 ak 를 인자 타입 종류 pk 에 넘길 수 있는가(모르면 된다고 본다) | S6 |
+| [21134](vupdate.py#L21134) | `_call_args` | 호출 글 f(a, b) 의 인자 글 목록 | S6 |
+| [21144](vupdate.py#L21144) | `_kind_bind` | 호출(인자 n 개)이 묶일 수 있는 선언들 | S6 |
+| [21163](vupdate.py#L21163) | `_scope_na_reason` | 범위 확인 답에서 '해당 없음'의 이유 | S6 |
+| [21170](vupdate.py#L21170) | `_scope_ask_max` | 요청문 하나의 sLLM 호출 상한 | S6 |
+| [21177](vupdate.py#L21177) | `_scope_key` | 같은 이름 함수의 범위 열쇠: static 이면 ("file", 경로), 그 밖은 ("proj", 프로젝트 집합) | S6 |
+| [21185](vupdate.py#L21185) | `_scope_missing` | 요청(ASK-…)이 대상으로 잡은 같은 이름 함수의 선언·정의 줄 가운데, 그 범위에서 머리를 바꾼 작업이 없는 것 | S6 |
+| [21224](vupdate.py#L21224) | `_scope_ask` | (A1 다, propagate) _scope_missing 의 범위를 그 작업에 전용 물음으로 한 번 더 보낸다 | S6 |
+| [21268](vupdate.py#L21268) | `_scope_reask` | 범위 확인 물음의 답이 애매한(머리를 바꾸지도, NOT_APPLICABLE 줄을 쓰지도 않은) 작업에 형식만 한 번 더 묻는다 | S6 |
+| [21292](vupdate.py#L21292) | `_scope_settle` | (A1 다) 범위 확인 물음의 답을 정리한다(_fgrp_settle 앞) | S6 |
+| [21319](vupdate.py#L21319) | `_scope_report_lines` | impact.md 에 붙일 '같은 요청의 다른 범위' 절(report·limit 은 묻지 않고 적기만 한다) | S6 |
+| [21337](vupdate.py#L21337) | `_impact_eval` | 인터페이스 변경 하나의 영향받는 곳과 막을 사유 | S6 |
+| [21405](vupdate.py#L21405) | `_impact_record` | out/impact.md 에 낼 한 줄을 모은다 | S6 |
+| [21419](vupdate.py#L21419) | `_virtual_named` | 패키지 어디에선가 이름 short 가 가상 함수로 선언됐는가(virtual ... short( 또는 short(...) override) | S6 |
+| [21438](vupdate.py#L21438) | `_hard_iface` | 컴파일로 잡히지 않고 동작이 바뀔 수 있는 함수 머리 변경의 사유(없으면 "") | S6 |
+| [21455](vupdate.py#L21455) | `_impact_on_accept` | sLLM 수정 블록들의 인터페이스 변경을 보고 모드에 따라 판정한다 | S6 |
+| [21525](vupdate.py#L21525) | `_func_sig` | 함수 선언의 꼴(이름, 인자의 타입 목록) | S6 |
+| [21546](vupdate.py#L21546) | `_impact_scope_bad` | 전파 작업(영향받는 곳을 고치는 작업)의 수정 블록 가운데 영향받는 줄에 닿지 않는 것 | S6 |
+| [21561](vupdate.py#L21561) | `_impact_commit` | 받은 수정의 전파를 예약한다(수용이 정해진 뒤에 부른다) | S6 |
+| [21580](vupdate.py#L21580) | `_cset_of` | 작업 t 의 변경 묶음 번호 | S6 |
+| [21589](vupdate.py#L21589) | `_impact_static` | 규칙·요청사항 수정의 인터페이스 변경(보고만) | S6 |
+| [21607](vupdate.py#L21607) | `_impact_plan` | 전파 예약(ctx._prop_queue)을 영향받는 곳의 이슈로 만들고 작업으로 계획한다 | S6 |
+| [21709](vupdate.py#L21709) | `_reject_task_edits` | 작업 tid 의 살아 있는 sLLM 수정을 모두 기각한다(held 면 대기로 둔 것도) | S6 |
+| [21724](vupdate.py#L21724) | `_reopen_task` | 작업 t 를 다시 물을 수 있게 연다: 받은 수정은 빼고(새 답으로 바꾼다), 이슈는 open, 작업은 retry, 시도 수와 받은 글은 비운다 | S6 |
+| [21736](vupdate.py#L21736) | `_name_rx` | 이름들 가운데 하나가 낱말로 든 글을 찾는 정규식(없으면 None) | S6 |
+| [21742](vupdate.py#L21742) | `_drop_named` | 작업 tid 의 살아 있는 sLLM 수정 가운데 이름(names)을 건드린 것만 되돌린다 | S6 |
+| [21756](vupdate.py#L21756) | `_cset_fail` | 변경 묶음 하나를 실패로 하고 그 묶음의 수정을 되돌린다 | S6 |
+| [21785](vupdate.py#L21785) | `_cset_settle` | 작업이 끝난 변경 묶음을 정리한다 | S6 |
+| [21805](vupdate.py#L21805) | `_merged_spans` | 병합 본문과, 살아 있는 수정마다 병합 본문에서의 범위 | S6·S8 |
+| [21842](vupdate.py#L21842) | `_header_includers` | 헤더 rel 을 직접 또는 다른 헤더를 거쳐 include 하는 소스 파일을 가까운 것부터 n 개(깊이 -> 같은 폴더 -> 경로 순). n 이 None 이면 모두 | S6·S8 |
+| [21861](vupdate.py#L21861) | `_diag_rel` | 컴파일러가 낸 진단의 파일 경로를 패키지 안 경로로 바꾼다 | S6·S8 |
+| [21873](vupdate.py#L21873) | `_quoted_names` | 오류 글이 따옴표로 가리키는 이름들(함수, 변수, 타입) | S6·S8 |
+| [21881](vupdate.py#L21881) | `_precheck_units` | 컴파일할 소스와, 그 소스로 확인하는 파일 | S6 |
+| [21898](vupdate.py#L21898) | `_precheck_compile` | 병합 결과를 work/precheck 에 쓰고 컴파일해 새 오류를 모은다 | S6 |
+| [21953](vupdate.py#L21953) | `_attach_errors` | 오류(줄, 글)마다 원인 후보 수정을 찾는다 | S6·S8 |
+| [21971](vupdate.py#L21971) | `_isolate` | 오류의 원인을 가린다 | S6·S8 |
+| [22026](vupdate.py#L22026) | `_attach_all` | 컴파일 오류를 그 오류를 낸 수정에 붙인다 | S6·S8 |
+| [22077](vupdate.py#L22077) | `_review_chunks` | 재검토할 수정을 가까운 것끼리 묶는다 | S6 |
+| [22093](vupdate.py#L22093) | `_edit_guide` | 재검토 물음에 붙일 수정의 지침(한 줄) | S6 |
+| [22107](vupdate.py#L22107) | `_post_review` | sLLM 재검토(빌드로 확인할 수 없는 파일) | S6 |
+| [22179](vupdate.py#L22179) | `_post_keep_rest` | 재시도 뒤에도 검사에 걸린 작업: 걸린 수정(원인)과, 그것이 건드린 '머리가 바뀐 함수'의 같은 작업 수정만 뺀다 | S6 |
+| [22213](vupdate.py#L22213) | `_rg_groups_by_edit` | 수정 id -> (계약 id, 묶음 열쇠, 묶음) | S6 |
+| [22225](vupdate.py#L22225) | `_rg_exclude` | 묶음 g 의 수정(선언, 초기화, 사용처)을 함께 반영에서 뺀다 | S6·S8 |
+| [22247](vupdate.py#L22247) | `_rg_post_flag` | 사후 검토가 묶음의 수정을 지적함: 병합한 결과로 그 묶음의 쓰임을 더 깊이(따라가는 깊이 2배) 따라가 코드로 위험(칸보다 더 읽거나 씀, NUL 근거 없는 문자열 읽기, 포인터 보관)이 확… | S6 |
+| [22276](vupdate.py#L22276) | `_post_check` | 수정 뒤 검사(고정 로직) | S6 |
+| [22414](vupdate.py#L22414) | `_s6_next` | sLLM 단계의 한 차례가 끝난 뒤: 변경 묶음을 정리하고, 전파할 것이 있으면 전파 작업을, 없으면 수정 뒤 검사의 재시도 작업을 돌려준다 | S6 |
+| [22431](vupdate.py#L22431) | `_impact_hold` | 병합 단계의 처음에 부른다: 전파가 대기로 남은 변경 묶음의 수정을 이번 결과에서 다시 뺀다(병합 단계가 held 를 되살리므로) | S7 |
+| [22438](vupdate.py#L22438) | `_impact_reset` | sLLM 단계에 들어올 때 영향도와 수정 뒤 검사의 상태를 비운다 | S6 |
+| [22457](vupdate.py#L22457) | `_impact_finish` | sLLM 단계의 끝: 규칙 수정의 영향을 보태고, 수정마다 확인 수준을 적고, out/impact.md 와 요약을 낸다 | S6 |
+| [22545](vupdate.py#L22545) | `_impact_report_lines` | 보고서에 붙일 영향도와 수정 뒤 검사의 요약 | S9 |
+| [22580](vupdate.py#L22580) | `_cf_task` | 수정 레코드를 만든 작업(이번 단계의 작업 표에서) | S6 |
+| [22586](vupdate.py#L22586) | `_cf_ids` | 겹친 수정 묶음의 수정 ID | S6 |
+| [22590](vupdate.py#L22590) | `_cf_groups` | 같은 줄을 고친 수정의 묶음(규칙 수정 반영 본문 기준의 살아 있는 수정과 후보) | S6 |
+| [22603](vupdate.py#L22603) | `_cf_reqs` | 후보를 만든 요청(이슈의 규칙/요청과 제목) | S6 |
+| [22612](vupdate.py#L22612) | `_cf_open` | 겹친 수정 묶음을 수동 검토로 열기 | S6 |
+| [22617](vupdate.py#L22617) | `_cf_ask` | 후보를 sLLM 에 다시 고르게 한다 | S6 |
+| [22657](vupdate.py#L22657) | `_conflict_rejudge` | S6 끝: 같은 줄을 서로 다르게 고친 수정(다른 작업의 수정, 같은 작업의 겹친 수정 후보)을 후보 A/B/C 로 묶어 정한다 | S6 |
+| [22785](vupdate.py#L22785) | `_conflict_rejudge_safe` | 재판정이 오류로 멈추면 후보를 모두 빼고(먼저 받은 수정이 남는다) 경고만 남긴다 | S6 |
+| [22795](vupdate.py#L22795) | `_conflict_report_lines` | 보고서의 겹친 수정 절 | S9 |
+| [22803](vupdate.py#L22803) | `s6_llm` | S6 sLLM수정: 규칙이 못 고친 이슈만 sLLM 에 묻고 답을 검사 | **S6** |
+| [22857](vupdate.py#L22857) | `_new_names` | rel 의 살아 있는 수정이 새로 쓰게 된 바깥 이름(함수 호출, 선언의 타입) | S6 |
+| [22887](vupdate.py#L22887) | `_inc_has` | rel(과 include 로 닿는 패키지 파일)에 hdr 의 include 가 이미 있는가(<cstring> 같은 C++ 이름도 본다) | S6 |
+| [22904](vupdate.py#L22904) | `_auto_inc_llm` | 표에 없는 새 이름의 헤더를 sLLM 에 묻는다(파일 하나에 한 번) | S6 |
+| [22929](vupdate.py#L22929) | `_auto_includes` | sLLM 단계의 끝: 수정이 새로 쓰게 된 이름의 선언이 그 파일에서 보이지 않으면 표준 C 헤더를 include 한다 | S6 |
+| [23008](vupdate.py#L23008) | `_auto_include_prune` | 자동으로 넣은 include 가운데 그것을 필요로 한 수정이 모두 빠진 것을 뺀다 | S8 |
+| [23023](vupdate.py#L23023) | `_auto_include_lines` | 보고서에 붙일 자동 include 의 요약 | S9 |
+| [23043](vupdate.py#L23043) | `_s6_finalize` | S6 의 모든 요청이 끝난 뒤의 정리 | S6 |
+| [23079](vupdate.py#L23079) | `_s6_core` | keep: 앞 차례의 작업과 수정을 그대로 두고, 지금 열린 이슈(고른 주제의 곳)만 새 작업으로 보낸다 | S6 |
+| [23106](vupdate.py#L23106) | `_s6_core_send` | _s6_core 의 본체: 열린 이슈로 작업을 만들어 보내고 받는다 | S6 |
+| [23515](vupdate.py#L23515) | `_unused_new_decl` | 수정한 글(마스킹)에서 n 을 선언만 하고 쓰지 않는가 | S6 |
+| [23529](vupdate.py#L23529) | `_decl_names` | 마스킹한 코드 조각에서 선언된 이름을 뽑는다 | S6·S7 |
+| [23545](vupdate.py#L23545) | `_code_names` | 패키지의 소스 코드에 실제로 나오는 이름 전부(주석과 문자열 안은 뺀다) | S5·S6 |
+| [23559](vupdate.py#L23559) | `_package_names` | 새 이름 검사에서 '아는 이름'으로 칠 것: 코드의 이름, 규칙 지침에 나오는 이름, 공통 요청에 나오는 이름 | S6 |
+| [23589](vupdate.py#L23589) | `_unknown_secure_names` | 수정에 새로 생긴 '_s 로 끝나는 함수 호출' 가운데 조각, 패키지, C 런타임 어디에도 없는 이름을 찾는다 | S6 |
+| [23609](vupdate.py#L23609) | `_edit_grade` | 수정 하나가 미치는 범위의 등급(요구사항 E2). 1: 함수 본문 안, 2: 파일 안(static 선언·static 함수 머리), 3: 파일 밖에 영향 | S6 |
+| [23619](vupdate.py#L23619) | `_edit_checks` | 수정 블록들의 추가 검사 | S6 |
+| [23689](vupdate.py#L23689) | `_dup_decl_check` | 병합(S7) 직전에 부른다 | S7 |
+| [23753](vupdate.py#L23753) | `_forced_hits` | _forced_check 의 꼴이 나온 곳 | S6 |
+| [23767](vupdate.py#L23767) | `_forced_check` | 정의 없이 다시 물은 작업(--force-fix true)의 수정 블록 가운데, 정의를 모르는 이름에 크기·필드·캐스팅을 새로 붙인 것을 찾는다 | S6 |
+| [23789](vupdate.py#L23789) | `_overload_table` | 패키지의 자유 함수(클래스 밖) 선언·정의를 이름마다 모은다: {이름: [(최소 인자 수, 최대 인자 수, 선언 글, 파일, 줄, 인자 타입)]} | S6 |
+| [23811](vupdate.py#L23811) | `_ovl_ptype` | 인자 선언 하나의 타입(기본값과 이름을 뗀 글) | S6·S8 |
+| [23821](vupdate.py#L23821) | `_calls_of` | text 안의 자유 함수 호출 name(...) 들의 (인자 수, 호출 글) | S6 |
+| [23839](vupdate.py#L23839) | `_req_says` | 작업 t 의 요청(ASK-…)의 원문에 바뀐 뒤의 호출 꼴이 그대로(띄어쓰기는 보지 않음) 있는가 | S6 |
+| [23853](vupdate.py#L23853) | `_overload_check` | sLLM 이 고친 호출의 인자 수가 바뀌어 다른 겹지정(또는 기본 인자 범위가 다른 선언)에 묶이는지 본다 | S6 |
+| [23925](vupdate.py#L23925) | `_case39` | 겹지정 '확인 필요'의 인자가 멤버·전역 변수라 종류를 정하지 않은 자리를 확인 사례로 남긴다 | S6 |
+| [23957](vupdate.py#L23957) | `_overload_note` | 겹지정 항목을 보고서용으로 모은다(같은 자리·같은 결과는 한 번) | S6 |
+| [23971](vupdate.py#L23971) | `_overload_report_lines` | 보고서의 오버로드 절 | S9 |
+| [23992](vupdate.py#L23992) | `_decl_types_in` | 수정 글(text)에 든 name 의 선언·정의 머리들의 인자 타입 목록(정의의 { 가 다음 줄에 있어도 찾는다) | S6·S8 |
+| [24002](vupdate.py#L24002) | `_same_fn_scope` | 파일 rel 의 호출이 수정 e 가 바꾼 함수를 부를 수 있는가. static 정의는 그 파일 안, 그 밖은 같은 프로젝트(링크 단위) | S6 |
+| [24011](vupdate.py#L24011) | `_decl_head_ok` | _DECL_RX 의 찾음 m 이 선언·정의의 머리인가(앞에 타입이 있다) | S6·S8 |
+| [24017](vupdate.py#L24017) | `_decl_rows` | 문서 d 의 자유 함수(클래스 밖) 선언·정의: [(이름, 최소 인자 수, 최대 인자 수, 인자 타입, 선언 글, 줄, 인자 미지정)] | S6 |
+| [24058](vupdate.py#L24058) | `_arity_settle` | 인자 수 정합 검사 | S6 |
+| [24182](vupdate.py#L24182) | `_impact_site_ok` | 영향받는 곳에 이미 들어간 다른 수정이 바뀐 선언에 맞는가(함수: 그 수정 안의 호출이 모두 새 선언의 인자 수에 맞다) | S6 |
+| [24205](vupdate.py#L24205) | `_handle_response` | 응답 하나를 처리한다 | S6 |
 
 <a id="s18"></a>
 ## S7 병합 — 수정 레코드를 적용해 결과 파일을 만든다
 
 | 줄 | 함수 | 하는 일 | 쓰는 단계 |
 |---:|---|---|---|
-| [24467](vupdate.py#L24467) | `build_merged` | 파일 하나의 병합 결과 본문을 만든다(파일은 쓰지 않는다) | S6·S7·S8·S9 |
-| [24482](vupdate.py#L24482) | `write_merged` | 병합 본문을 파일로 쓴다 | S6·S7·S8·S9 |
-| [24500](vupdate.py#L24500) | `s7_merge` | S7 병합: 수정 기록을 합쳐 결과 파일 쓰기 | **S7** |
+| [24535](vupdate.py#L24535) | `build_merged` | 파일 하나의 병합 결과 본문을 만든다(파일은 쓰지 않는다) | S6·S7·S8·S9 |
+| [24550](vupdate.py#L24550) | `write_merged` | 병합 본문을 파일로 쓴다 | S6·S7·S8·S9 |
+| [24568](vupdate.py#L24568) | `s7_merge` | S7 병합: 수정 기록을 합쳐 결과 파일 쓰기 | **S7** |
 
 <a id="s19"></a>
 ## S8 검증 — 결과 파일 검증과 되돌림
 
 | 줄 | 함수 | 하는 일 | 쓰는 단계 |
 |---:|---|---|---|
-| [24560](vupdate.py#L24560) | `verify_static` | L0~L2 검사: 괄호·#if 균형, 새 include, 자동 치환 재탐지 | S8 |
-| [24601](vupdate.py#L24601) | `_compile_flags` | rel 이 속한(또는 가장 가까운) 프로젝트의 구성에서 cl 옵션을 만든다 | S2·S6·S8·S9 |
-| [24632](vupdate.py#L24632) | `compile_workers` | 컴파일 검사 동시 수 | S6·S8 |
-| [24637](vupdate.py#L24637) | `_compile_plan` | rel 의 컴파일 검사에 쓸 값을 모은다 | S2·S6·S8·S9 |
-| [24667](vupdate.py#L24667) | `_plan_tu` | 컴파일하는 파일이 번역 단위면 그 경로 | S2·S6·S8·S9 |
-| [24673](vupdate.py#L24673) | `_compile_run` | L3: 병합 결과와 스냅샷을 각각 cl /Zs 로 검사해 새로 생긴 오류만 본다 | S6·S8 |
-| [24692](vupdate.py#L24692) | `_cc_load` | 같은 입력의 컴파일 결과 기록(compile_cache.json) | 시작 |
-| [24704](vupdate.py#L24704) | `_cc_save` | 컴파일 결과 캐시 저장 | 완료 |
-| [24717](vupdate.py#L24717) | `_cc_file` | 파일의 해시와 include 글 목록(파일 시각과 크기가 같으면 다시 읽지 않는다) | S6·S8 |
-| [24738](vupdate.py#L24738) | `_cc_key` | 컴파일 한 번의 입력 키: 도구, 대상, 옵션(실행 폴더 경로는 뺌), 소스와 include 로 닿는 패키지 파일의 내용 | S6·S8 |
-| [24782](vupdate.py#L24782) | `_cc_get` | 컴파일 결과 캐시 읽기 | S6·S8 |
-| [24791](vupdate.py#L24791) | `_trace_cl` | C31: 컴파일 한 번(기록을 다시 썼는지, 진단 건수와 앞 3개) | S6·S8 |
-| [24804](vupdate.py#L24804) | `_cc_rel_diags` | 진단의 파일 경로를 컴파일 폴더 기준(<ROOT>/…)으로 바꾼다 | S6·S8 |
-| [24819](vupdate.py#L24819) | `_cc_abs_diags` | 기록의 <ROOT>/… 경로를 지금 컴파일 폴더의 경로로 되돌린다 | S6·S8 |
-| [24831](vupdate.py#L24831) | `_cc_put` | 컴파일 결과 캐시에 넣기 | S6·S8 |
-| [24847](vupdate.py#L24847) | `_inc_seen_note` | /showIncludes 의 기록에서 자동으로 더한 헤더를 실제로 어디에서 골랐는지 적는다 | S6·S8 |
-| [24868](vupdate.py#L24868) | `_compile_run1` | 프로젝트 하나의 설정(cfg, pdir)으로 원본과 수정본을 컴파일해 새 오류를 본다 | S6·S8 |
-| [24975](vupdate.py#L24975) | `_diag_loc_map` | 진단 비교용 줄 대응 {수정 전 줄: 수정 뒤 줄 집합}(_line_map_sets) | S6·S8 |
-| [24991](vupdate.py#L24991) | `_diag_line_map` | 수정 전(root_a)과 수정 뒤(root_b)의 같은 파일에서 줄 번호의 대응 {전: 뒤} | — (호출 없음) |
-| [25008](vupdate.py#L25008) | `verify_compile` | 파일 하나의 컴파일 검사(주 스레드용) | — (호출 없음) |
-| [25013](vupdate.py#L25013) | `_precompile` | 변경 파일의 컴파일 검사를 미리 병렬로 돌려 둔다 | S8 |
-| [25035](vupdate.py#L25035) | `_rebase_post_rule` | rel 의 스냅샷 기준 수정 가운데 일부가 빠졌을 때(old_e0: 빠지기 전의 스냅샷 기준 수정들), post_rule 기준 수정(sLLM)의 위치를 새 기준으로 옮긴다 | S8 |
-| [25075](vupdate.py#L25075) | `_s8_iface_names` | 이번 실행의 sLLM·요청사항 수정이 머리(선언·정의)를 바꾼 이름 | S6·S8 |
-| [25089](vupdate.py#L25089) | `_s8_drop` | 검증 단계에서 수정을 뺀다(H-30) | S8 |
-| [25144](vupdate.py#L25144) | `_s8_compile` | 검증의 컴파일 검사 | S8 |
-| [25215](vupdate.py#L25215) | `_s8_causes` | 새 컴파일 오류의 원인 수정 | S8 |
-| [25231](vupdate.py#L25231) | `_layout_drop_ids` | 배치 검사에서 불합격한 구조체의 offsetof 치환 수정 | S8 |
-| [25251](vupdate.py#L25251) | `_s8_file` | 파일 하나의 검증 | S8 |
-| [25362](vupdate.py#L25362) | `s8_verify` | S8 검증: 바뀐 파일마다 L0~L3 검사, 걸린 수정 빼고 다시 검사 | **S8** |
+| [24628](vupdate.py#L24628) | `verify_static` | L0~L2 검사: 괄호·#if 균형, 새 include, 자동 치환 재탐지 | S8 |
+| [24669](vupdate.py#L24669) | `_compile_flags` | rel 이 속한(또는 가장 가까운) 프로젝트의 구성에서 cl 옵션을 만든다 | S2·S6·S8·S9 |
+| [24700](vupdate.py#L24700) | `compile_workers` | 컴파일 검사 동시 수 | S6·S8 |
+| [24705](vupdate.py#L24705) | `_compile_plan` | rel 의 컴파일 검사에 쓸 값을 모은다 | S2·S6·S8·S9 |
+| [24735](vupdate.py#L24735) | `_plan_tu` | 컴파일하는 파일이 번역 단위면 그 경로 | S2·S6·S8·S9 |
+| [24741](vupdate.py#L24741) | `_compile_run` | L3: 병합 결과와 스냅샷을 각각 cl /Zs 로 검사해 새로 생긴 오류만 본다 | S6·S8 |
+| [24760](vupdate.py#L24760) | `_cc_load` | 같은 입력의 컴파일 결과 기록(compile_cache.json) | 시작 |
+| [24772](vupdate.py#L24772) | `_cc_save` | 컴파일 결과 캐시 저장 | 완료 |
+| [24785](vupdate.py#L24785) | `_cc_file` | 파일의 해시와 include 글 목록(파일 시각과 크기가 같으면 다시 읽지 않는다) | S6·S8 |
+| [24806](vupdate.py#L24806) | `_cc_key` | 컴파일 한 번의 입력 키: 도구, 대상, 옵션(실행 폴더 경로는 뺌), 소스와 include 로 닿는 패키지 파일의 내용 | S6·S8 |
+| [24850](vupdate.py#L24850) | `_cc_get` | 컴파일 결과 캐시 읽기 | S6·S8 |
+| [24859](vupdate.py#L24859) | `_trace_cl` | C31: 컴파일 한 번(기록을 다시 썼는지, 진단 건수와 앞 3개) | S6·S8 |
+| [24872](vupdate.py#L24872) | `_cc_rel_diags` | 진단의 파일 경로를 컴파일 폴더 기준(<ROOT>/…)으로 바꾼다 | S6·S8 |
+| [24887](vupdate.py#L24887) | `_cc_abs_diags` | 기록의 <ROOT>/… 경로를 지금 컴파일 폴더의 경로로 되돌린다 | S6·S8 |
+| [24899](vupdate.py#L24899) | `_cc_put` | 컴파일 결과 캐시에 넣기 | S6·S8 |
+| [24915](vupdate.py#L24915) | `_inc_seen_note` | /showIncludes 의 기록에서 자동으로 더한 헤더를 실제로 어디에서 골랐는지 적는다 | S6·S8 |
+| [24936](vupdate.py#L24936) | `_compile_run1` | 프로젝트 하나의 설정(cfg, pdir)으로 원본과 수정본을 컴파일해 새 오류를 본다 | S6·S8 |
+| [25043](vupdate.py#L25043) | `_diag_loc_map` | 진단 비교용 줄 대응 {수정 전 줄: 수정 뒤 줄 집합}(_line_map_sets) | S6·S8 |
+| [25059](vupdate.py#L25059) | `_diag_line_map` | 수정 전(root_a)과 수정 뒤(root_b)의 같은 파일에서 줄 번호의 대응 {전: 뒤} | — (호출 없음) |
+| [25076](vupdate.py#L25076) | `verify_compile` | 파일 하나의 컴파일 검사(주 스레드용) | — (호출 없음) |
+| [25081](vupdate.py#L25081) | `_precompile` | 변경 파일의 컴파일 검사를 미리 병렬로 돌려 둔다 | S8 |
+| [25103](vupdate.py#L25103) | `_rebase_post_rule` | rel 의 스냅샷 기준 수정 가운데 일부가 빠졌을 때(old_e0: 빠지기 전의 스냅샷 기준 수정들), post_rule 기준 수정(sLLM)의 위치를 새 기준으로 옮긴다 | S8 |
+| [25143](vupdate.py#L25143) | `_s8_iface_names` | 이번 실행의 sLLM·요청사항 수정이 머리(선언·정의)를 바꾼 이름 | S6·S8 |
+| [25157](vupdate.py#L25157) | `_s8_drop` | 검증 단계에서 수정을 뺀다(H-30) | S8 |
+| [25212](vupdate.py#L25212) | `_s8_compile` | 검증의 컴파일 검사 | S8 |
+| [25283](vupdate.py#L25283) | `_s8_causes` | 새 컴파일 오류의 원인 수정 | S8 |
+| [25299](vupdate.py#L25299) | `_layout_drop_ids` | 배치 검사에서 불합격한 구조체의 offsetof 치환 수정 | S8 |
+| [25319](vupdate.py#L25319) | `_s8_file` | 파일 하나의 검증 | S8 |
+| [25430](vupdate.py#L25430) | `s8_verify` | S8 검증: 바뀐 파일마다 L0~L3 검사, 걸린 수정 빼고 다시 검사 | **S8** |
 
 <a id="s20"></a>
 ## S9 산출 — diff, 보고서, 매니페스트, 수동 검토 목록
 
 | 줄 | 함수 | 하는 일 | 쓰는 단계 |
 |---:|---|---|---|
-| [25419](vupdate.py#L25419) | `_table` | 마크다운 표 만들기 | S0·S1·S2·S5·S6·S9 |
-| [25425](vupdate.py#L25425) | `prompt_version` | 프롬프트의 판(요구사항 B7) | S9 |
-| [25434](vupdate.py#L25434) | `_struct_outcome_lines` | 보고서: 배열 -> 구조체 요청의 성과를 실제로 반영한 수정 레코드로 구분해 센다 | S9 |
-| [25519](vupdate.py#L25519) | `_extra_report_lines` | 보고서 7절 뒤에 붙는 부분: 변경 계약(E3, E4, E6), 빌드 로그에서 넣은 이슈(F8), 예외로 건너뛴 탐지(C11), 규칙 후보(C12) | S9 |
-| [25646](vupdate.py#L25646) | `_scrt_cause_lines` | 보고서: 3단계 보안 CRT 줄(R-T3-CRT-SECURE-REST) 가운데 바꾸지 않은 줄의 원인 표 | S9 |
-| [25675](vupdate.py#L25675) | `_issue_final_recheck` | 최종 병합 결과로 이슈의 표시를 다시 본다 | S9 |
-| [25740](vupdate.py#L25740) | `_lossy_report_lines` | 보고서 3절: 인코딩을 판별하지 못한 파일(바꿔 읽어 찾기·보고만 한 것, 읽지 않은 것) | S9 |
-| [25755](vupdate.py#L25755) | `s9_report` | S9 산출: 최종 재판정·diff·보고서·목록 | **S9** |
+| [25487](vupdate.py#L25487) | `_table` | 마크다운 표 만들기 | S0·S1·S2·S5·S6·S9 |
+| [25493](vupdate.py#L25493) | `prompt_version` | 프롬프트의 판(요구사항 B7) | S9 |
+| [25502](vupdate.py#L25502) | `_struct_outcome_lines` | 보고서: 배열 -> 구조체 요청의 성과를 실제로 반영한 수정 레코드로 구분해 센다 | S9 |
+| [25587](vupdate.py#L25587) | `_extra_report_lines` | 보고서 7절 뒤에 붙는 부분: 변경 계약(E3, E4, E6), 빌드 로그에서 넣은 이슈(F8), 예외로 건너뛴 탐지(C11), 규칙 후보(C12) | S9 |
+| [25714](vupdate.py#L25714) | `_scrt_cause_lines` | 보고서: 3단계 보안 CRT 줄(R-T3-CRT-SECURE-REST) 가운데 바꾸지 않은 줄의 원인 표 | S9 |
+| [25743](vupdate.py#L25743) | `_issue_final_recheck` | 최종 병합 결과로 이슈의 표시를 다시 본다 | S9 |
+| [25808](vupdate.py#L25808) | `_lossy_report_lines` | 보고서 3절: 인코딩을 판별하지 못한 파일(바꿔 읽어 찾기·보고만 한 것, 읽지 않은 것) | S9 |
+| [25823](vupdate.py#L25823) | `s9_report` | S9 산출: 최종 재판정·diff·보고서·목록 | **S9** |
 
 <a id="s21"></a>
 ## M10b 재처리 — (0.14.0) 끝난 실행의 실패만 다시 처리한다(--retry)
 
 | 줄 | 함수 | 하는 일 | 쓰는 단계 |
 |---:|---|---|---|
-| [26045](vupdate.py#L26045) | `_retry_site_key` | 이슈 하나(곳)의 키 | S6·S9 |
-| [26050](vupdate.py#L26050) | `_retry_classify` | 실패한 이슈의 구분(F1~F5) | S9 |
-| [26072](vupdate.py#L26072) | `_retry_topic_key` | 재처리 주제 묶음 키 | S9 |
-| [26081](vupdate.py#L26081) | `_retry_topics` | 지금 상태의 실패를 주제로 묶는다 | S9 |
-| [26149](vupdate.py#L26149) | `_retry_ident_index` | 패키지 파일의 이름(낱말) -> 처음 나온 곳 '경로:줄' | S9 |
-| [26171](vupdate.py#L26171) | `_retry_name_hint` | F5 '모델이 낸 이름이 코드에 없음' | S9 |
-| [26201](vupdate.py#L26201) | `_retry_list_text` | out/retry_list.md 의 글 | S9 |
-| [26258](vupdate.py#L26258) | `_retry_parse` | 고친 목록을 읽는다 | 시작 |
-| [26311](vupdate.py#L26311) | `_retry_ro_meta` | 기준 실행 DB 의 meta 읽기(읽기 전용) | 시작 |
-| [26320](vupdate.py#L26320) | `_retry_open_base` | 기준 실행이 재처리할 수 있는 실행인지 보고(끝남, 같은 판, 탐지만 한 실행이 아님), 목록을 읽는다 | 시작 |
-| [26364](vupdate.py#L26364) | `_retry_warn_ignored` | 재처리에서 무시되는 옵션 경고 | 시작 |
-| [26371](vupdate.py#L26371) | `_retry_new_dir` | 기준 폴더 옆에 새 폴더(이름_r1, _r2 …)를 만든다 | 시작 |
-| [26384](vupdate.py#L26384) | `_retry_push` | 51: 재처리가 끝나면 기준 폴더의 스냅샷을 지운다 | 완료 |
-| [26403](vupdate.py#L26403) | `_retry_orig_files` | 기준 실행이 스냅샷에 복사한 파일(해시를 적어 둔 것): [(경로, 해시)] | 시작 |
-| [26412](vupdate.py#L26412) | `_retry_orig_diff` | 원본 패키지의 파일이 기준 실행 때와 다른 것(없어짐 포함)의 경로 목록 | 시작 |
-| [26425](vupdate.py#L26425) | `_retry_copy_base` | 기준 실행의 스냅샷, 상태(state.db), 컴파일 기록을 새 폴더로 복사한다 | 시작 |
-| [26444](vupdate.py#L26444) | `_retry_site_why` | 그 곳의 지난번 실패 사유(곳마다 따로 | 시작 |
-| [26451](vupdate.py#L26451) | `_retry_prepare` | 재처리 실행의 준비: 원본이 바뀌었는지 보고, 고른 주제를 다시 열고, 코멘트(곳마다)와 막을 실패를 meta 에 적는다 | 시작 |
-| [26514](vupdate.py#L26514) | `_retry_s5` | 재처리의 S5: 기준 실행의 요청 분석 결과(의도, 조건, 배열 요청)를 다시 싣는다 | S5 |
-| [26583](vupdate.py#L26583) | `_retry_s6_setup` | S6 의 처음: 재처리 차례 B 면 지금 이슈 번호로 코멘트(곳마다)를 맞춘다(재처리의 S5 가 F5 요청의 이슈를 다시 만들어 번호가 바뀔 수 있다) | S6 |
-| [26595](vupdate.py#L26595) | `_retry_phase_b` | 재처리의 sLLM 단계를 준비한다 | S6 |
-| [26627](vupdate.py#L26627) | `_view_spans` | 조각에 반영한 기준 실행의 수정들이 고친 뒤 본문에서 차지하는 범위 [(시작, 끝)] | S6 |
-| [26637](vupdate.py#L26637) | `_view_pos_in` | 규칙 수정 반영 본문의 위치 -> 고친 뒤 본문의 위치 | S6 |
-| [26652](vupdate.py#L26652) | `_task_target_spans` | 작업의 [수정 대상 줄]이 고친 뒤 본문에서 차지하는 범위 [(시작, 끝)] | S6 |
-| [26658](vupdate.py#L26658) | `_retry_replace` | 재처리 수정 new_id 가 기준 수정 old_ids 를 덮어 합쳤다 | S6 |
-| [26674](vupdate.py#L26674) | `_retry_restore` | 빠진 수정이 덮었던 기준 수정을 되살린다(상태, 사유, 그 수정의 이슈 상태) | S6·S7·S8 |
-| [26693](vupdate.py#L26693) | `_view_unshift` | 고친 뒤 본문의 위치 -> 규칙 수정 반영 본문의 위치 | S6 |
-| [26708](vupdate.py#L26708) | `_retry_view_edits` | 재처리 차례 B 에서 조각에 반영할 기준 실행의 수정(규칙 수정 반영 본문 기준, 살아 있는 것, 겹치지 않고 글이 맞는 것) | S6 |
-| [26721](vupdate.py#L26721) | `_task_vline` | 작업 조각 안의 줄 번호(물음의 [수정 대상 줄]과 같은 셈) | S6 |
-| [26731](vupdate.py#L26731) | `_retry_view_diff` | 이 조각 안에서 기준 실행이 바꾼 줄(전→후) | S6 |
-| [26753](vupdate.py#L26753) | `_retry_note` | 재처리 차례 B 의 물음에 붙이는 글: 조각이 고친 뒤의 모습이라는 것, 이미 바꾼 줄(diff 함께), 코멘트, 그 곳의 실패 사유 | S6 |
-| [26791](vupdate.py#L26791) | `_retry_write` | S9: 실패 주제 목록(meta retry_topics, out/retry_list.md)을 쓰고, 재처리 실행이면 고른 주제의 결과를 보고서 줄로 돌려준다 | S9 |
+| [26113](vupdate.py#L26113) | `_retry_site_key` | 이슈 하나(곳)의 키 | S6·S9 |
+| [26118](vupdate.py#L26118) | `_retry_classify` | 실패한 이슈의 구분(F1~F5) | S9 |
+| [26140](vupdate.py#L26140) | `_retry_topic_key` | 재처리 주제 묶음 키 | S9 |
+| [26149](vupdate.py#L26149) | `_retry_topics` | 지금 상태의 실패를 주제로 묶는다 | S9 |
+| [26217](vupdate.py#L26217) | `_retry_ident_index` | 패키지 파일의 이름(낱말) -> 처음 나온 곳 '경로:줄' | S9 |
+| [26239](vupdate.py#L26239) | `_retry_name_hint` | F5 '모델이 낸 이름이 코드에 없음' | S9 |
+| [26269](vupdate.py#L26269) | `_retry_list_text` | out/retry_list.md 의 글 | S9 |
+| [26326](vupdate.py#L26326) | `_retry_parse` | 고친 목록을 읽는다 | 시작 |
+| [26379](vupdate.py#L26379) | `_retry_ro_meta` | 기준 실행 DB 의 meta 읽기(읽기 전용) | 시작 |
+| [26388](vupdate.py#L26388) | `_retry_open_base` | 기준 실행이 재처리할 수 있는 실행인지 보고(끝남, 같은 판, 탐지만 한 실행이 아님), 목록을 읽는다 | 시작 |
+| [26432](vupdate.py#L26432) | `_retry_warn_ignored` | 재처리에서 무시되는 옵션 경고 | 시작 |
+| [26439](vupdate.py#L26439) | `_retry_new_dir` | 기준 폴더 옆에 새 폴더(이름_r1, _r2 …)를 만든다 | 시작 |
+| [26452](vupdate.py#L26452) | `_retry_push` | 51: 재처리가 끝나면 기준 폴더의 스냅샷을 지운다 | 완료 |
+| [26471](vupdate.py#L26471) | `_retry_orig_files` | 기준 실행이 스냅샷에 복사한 파일(해시를 적어 둔 것): [(경로, 해시)] | 시작 |
+| [26480](vupdate.py#L26480) | `_retry_orig_diff` | 원본 패키지의 파일이 기준 실행 때와 다른 것(없어짐 포함)의 경로 목록 | 시작 |
+| [26493](vupdate.py#L26493) | `_retry_copy_base` | 기준 실행의 스냅샷, 상태(state.db), 컴파일 기록을 새 폴더로 복사한다 | 시작 |
+| [26512](vupdate.py#L26512) | `_retry_site_why` | 그 곳의 지난번 실패 사유(곳마다 따로 | 시작 |
+| [26519](vupdate.py#L26519) | `_retry_prepare` | 재처리 실행의 준비: 원본이 바뀌었는지 보고, 고른 주제를 다시 열고, 코멘트(곳마다)와 막을 실패를 meta 에 적는다 | 시작 |
+| [26582](vupdate.py#L26582) | `_retry_s5` | 재처리의 S5: 기준 실행의 요청 분석 결과(의도, 조건, 배열 요청)를 다시 싣는다 | S5 |
+| [26651](vupdate.py#L26651) | `_retry_s6_setup` | S6 의 처음: 재처리 차례 B 면 지금 이슈 번호로 코멘트(곳마다)를 맞춘다(재처리의 S5 가 F5 요청의 이슈를 다시 만들어 번호가 바뀔 수 있다) | S6 |
+| [26663](vupdate.py#L26663) | `_retry_phase_b` | 재처리의 sLLM 단계를 준비한다 | S6 |
+| [26695](vupdate.py#L26695) | `_view_spans` | 조각에 반영한 기준 실행의 수정들이 고친 뒤 본문에서 차지하는 범위 [(시작, 끝)] | S6 |
+| [26705](vupdate.py#L26705) | `_view_pos_in` | 규칙 수정 반영 본문의 위치 -> 고친 뒤 본문의 위치 | S6 |
+| [26720](vupdate.py#L26720) | `_task_target_spans` | 작업의 [수정 대상 줄]이 고친 뒤 본문에서 차지하는 범위 [(시작, 끝)] | S6 |
+| [26726](vupdate.py#L26726) | `_retry_replace` | 재처리 수정 new_id 가 기준 수정 old_ids 를 덮어 합쳤다 | S6 |
+| [26742](vupdate.py#L26742) | `_retry_restore` | 빠진 수정이 덮었던 기준 수정을 되살린다(상태, 사유, 그 수정의 이슈 상태) | S6·S7·S8 |
+| [26761](vupdate.py#L26761) | `_view_unshift` | 고친 뒤 본문의 위치 -> 규칙 수정 반영 본문의 위치 | S6 |
+| [26776](vupdate.py#L26776) | `_retry_view_edits` | 재처리 차례 B 에서 조각에 반영할 기준 실행의 수정(규칙 수정 반영 본문 기준, 살아 있는 것, 겹치지 않고 글이 맞는 것) | S6 |
+| [26789](vupdate.py#L26789) | `_task_vline` | 작업 조각 안의 줄 번호(물음의 [수정 대상 줄]과 같은 셈) | S6 |
+| [26799](vupdate.py#L26799) | `_retry_view_diff` | 이 조각 안에서 기준 실행이 바꾼 줄(전→후) | S6 |
+| [26821](vupdate.py#L26821) | `_retry_note` | 재처리 차례 B 의 물음에 붙이는 글: 조각이 고친 뒤의 모습이라는 것, 이미 바꾼 줄(diff 함께), 코멘트, 그 곳의 실패 사유 | S6 |
+| [26859](vupdate.py#L26859) | `_retry_write` | S9: 실패 주제 목록(meta retry_topics, out/retry_list.md)을 쓰고, 재처리 실행이면 고른 주제의 결과를 보고서 줄로 돌려준다 | S9 |
 
 <a id="s22"></a>
 ## M10 실행기 — 단계 순서 실행, 재개, 오류 처리
 
 | 줄 | 함수 | 하는 일 | 쓰는 단계 |
 |---:|---|---|---|
-| [26846](vupdate.py#L26846) | `_finish_cleanup` | 끝난 실행의 snapshot(원본 사본)과 work(컴파일 검사용 전체 사본)를 지운다 | 완료 |
-| [26867](vupdate.py#L26867) | `_trace_counts` | 상태 DB 의 건수(이슈·수정 상태별, 작업, sLLM 호출) | 완료 |
-| [26878](vupdate.py#L26878) | `_trace_env` | C00: 실행 환경 | 완료 |
-| [26902](vupdate.py#L26902) | `_trace_finish` | C99: 끝 요약. logs/trace_summary.md 와 logs/db/*.csv(상태 DB 의 표)를 쓴다 | 완료 |
-| [26912](vupdate.py#L26912) | `_trace_dump_db` | 상태 DB 의 표를 CSV 로(Windows 에서 sqlite 없이 Excel 로 열 수 있게 UTF-8 BOM) | 완료 |
-| [26930](vupdate.py#L26930) | `_trace_summary` | trace_summary.md: 실제 시험 뒤 먼저 볼 것을 한 장에 | 완료 |
-| [26995](vupdate.py#L26995) | `_llm_gate` | --compat-llm 3 이고 sLLM 을 쓰는 실행이면 단계를 돌기 전에 sLLM 연결을 확인한다 | 완료 |
-| [27021](vupdate.py#L27021) | `run_pipeline` | S0~S9 를 차례로 돈다 | **완료** |
+| [26914](vupdate.py#L26914) | `_finish_cleanup` | 끝난 실행의 snapshot(원본 사본)과 work(컴파일 검사용 전체 사본)를 지운다 | 완료 |
+| [26935](vupdate.py#L26935) | `_trace_counts` | 상태 DB 의 건수(이슈·수정 상태별, 작업, sLLM 호출) | 완료 |
+| [26946](vupdate.py#L26946) | `_trace_env` | C00: 실행 환경 | 완료 |
+| [26970](vupdate.py#L26970) | `_trace_finish` | C99: 끝 요약. logs/trace_summary.md 와 logs/db/*.csv(상태 DB 의 표)를 쓴다 | 완료 |
+| [26980](vupdate.py#L26980) | `_trace_dump_db` | 상태 DB 의 표를 CSV 로(Windows 에서 sqlite 없이 Excel 로 열 수 있게 UTF-8 BOM) | 완료 |
+| [26998](vupdate.py#L26998) | `_trace_summary` | trace_summary.md: 실제 시험 뒤 먼저 볼 것을 한 장에 | 완료 |
+| [27063](vupdate.py#L27063) | `_llm_gate` | --compat-llm 3 이고 sLLM 을 쓰는 실행이면 단계를 돌기 전에 sLLM 연결을 확인한다 | 완료 |
+| [27089](vupdate.py#L27089) | `run_pipeline` | S0~S9 를 차례로 돈다 | **완료** |
 
 <a id="s23"></a>
 ## M12 부가명령 — 서버 점검(llmcheck)
 
 | 줄 | 함수 | 하는 일 | 쓰는 단계 |
 |---:|---|---|---|
-| [27127](vupdate.py#L27127) | `read_log_text` | 빌드 로그를 읽는다 | — (호출 없음) |
-| [27168](vupdate.py#L27168) | `_check_filler` | 추정 토큰 수가 대략 n_tokens 인 채움 본문(코드 모양) | 명령 |
-| [27174](vupdate.py#L27174) | `run_llmcheck` | 서버 점검 | 명령 |
-| [27292](vupdate.py#L27292) | `cmd_llmcheck` | 명령 llmcheck: sLLM 서버 점검 | 명령 |
+| [27195](vupdate.py#L27195) | `read_log_text` | 빌드 로그를 읽는다 | — (호출 없음) |
+| [27236](vupdate.py#L27236) | `_check_filler` | 추정 토큰 수가 대략 n_tokens 인 채움 본문(코드 모양) | 명령 |
+| [27242](vupdate.py#L27242) | `run_llmcheck` | 서버 점검 | 명령 |
+| [27360](vupdate.py#L27360) | `cmd_llmcheck` | 명령 llmcheck: sLLM 서버 점검 | 명령 |
 
 <a id="s24"></a>
 ## M11 명령줄 — run / preflight / status / rules / selftest (llmcheck 는 M12)
 
 | 줄 | 함수 | 하는 일 | 쓰는 단계 |
 |---:|---|---|---|
-| [27343](vupdate.py#L27343) | `out_root` | 실행 폴더를 만들 바탕: 도구(vupdate.py, exe)가 있는 폴더의 out. args.out 은 자체 시험만 쓴다 | 시작 |
-| [27348](vupdate.py#L27348) | `_make_ctx` | run/preflight 공통: 실행 폴더를 만들고 ctx 를 채운다 | **시작** |
-| [27489](vupdate.py#L27489) | `reselect_rules` | 실행 중에 정해지는 환경값(컴파일 검사 가능 여부 cl_ok, 대상 MSVC 판)으로 켜질 규칙을 다시 고른다 | S0·완료 |
-| [27508](vupdate.py#L27508) | `cmd_run` | 명령 run: 실행(단계 계획 → run_pipeline) | 명령 |
-| [27522](vupdate.py#L27522) | `cmd_preflight` | 명령 preflight: S0·S1 만 | 명령 |
-| [27537](vupdate.py#L27537) | `cmd_status` | 명령 status: 실행 상태 보기 | 명령 |
-| [27563](vupdate.py#L27563) | `cmd_rules` | 규칙 목록. --from-vs/--to-vs 를 주면 그 환경값에서 켜지는지와 꺼진 이유도 보여 준다 | 명령 |
-| [27612](vupdate.py#L27612) | `_selftest_make_package` | selftest 용 작은 패키지 만들기 | 명령 |
-| [27675](vupdate.py#L27675) | `_selftest_mock_server` | 모의 sLLM 서버. typedef 줄은 가드로 감싸고, SetWindowLong 줄은 Ptr 판으로 바꾸는 수정 블록을 돌려준다 | 명령 |
-| [27776](vupdate.py#L27776) | `_new_run_dir` | 새 실행 폴더를 만든다 | 시작 |
-| [27790](vupdate.py#L27790) | `_selftest_ns` | 자체 시험용 실행 인자 | 명령 |
-| [27803](vupdate.py#L27803) | `_selftest_llm_defaults` | 자체 시험은 PC 의 config/server.json 값에 흔들리지 않도록 관련 설정을 고정한다 | 명령 |
-| [27812](vupdate.py#L27812) | `_selftest_chunk` | 분할 순차 시험: 토큰 한도를 일부러 작게 잡아, 한 구간이 여러 조각으로 나뉘어 순서대로 처리되는지 본다 | 명령 |
-| [27854](vupdate.py#L27854) | `_selftest_rules` | 규칙 선택 시험: 버전 구간에 따라 켜지는 규칙이 달라지는지, 처리 범위(--only)가 지켜지는지 본다 | 명령 |
-| [27886](vupdate.py#L27886) | `_selftest_limit` | 토큰 한도 시험: 서버의 실제 한도가 설정보다 작고, 서버가 세는 토큰 수가 py 의 추정보다 많은 상황을 만든다 | 명령 |
-| [27926](vupdate.py#L27926) | `_selftest_busy_trunc` | 과부하 응답과 잘린 응답 시험: 429 뒤에는 기다렸다 다시 보내고, 응답이 출력 상한에서 잘리면 같은 요청을 반복하지 않고 수정 지점을 나눠 다시 보내는지 본다 | 명령 |
-| [27952](vupdate.py#L27952) | `_selftest_v050` | 0.5.0 에서 더한 것의 시험: .vcxproj, 예외 파일과 소스의 표식, 원본 쪽 언어 표준, 고유 매크로 | 명령 |
-| [28021](vupdate.py#L28021) | `_selftest_v090` | 0.9.0 의 시험: 요청문(--ask)을 sLLM 이 의도별로 나누고, 도구가 그 결과로 대상을 찾아 의도별로 수정 요청을 보낸다 | 명령 |
-| [28058](vupdate.py#L28058) | `_selftest_v040` | 0.4.0 에서 더한 것의 시험: 새 규칙, 공통 요청, 프로젝트 점검, 고치지 않은 지점의 처리, 서버 점검(llmcheck) | 명령 |
-| [28124](vupdate.py#L28124) | `cmd_selftest` | 명령 selftest: 자체 시험 | 명령 |
+| [27411](vupdate.py#L27411) | `out_root` | 실행 폴더를 만들 바탕: 도구(vupdate.py, exe)가 있는 폴더의 out. args.out 은 자체 시험만 쓴다 | 시작 |
+| [27416](vupdate.py#L27416) | `_make_ctx` | run/preflight 공통: 실행 폴더를 만들고 ctx 를 채운다 | **시작** |
+| [27557](vupdate.py#L27557) | `reselect_rules` | 실행 중에 정해지는 환경값(컴파일 검사 가능 여부 cl_ok, 대상 MSVC 판)으로 켜질 규칙을 다시 고른다 | S0·완료 |
+| [27576](vupdate.py#L27576) | `cmd_run` | 명령 run: 실행(단계 계획 → run_pipeline) | 명령 |
+| [27590](vupdate.py#L27590) | `cmd_preflight` | 명령 preflight: S0·S1 만 | 명령 |
+| [27605](vupdate.py#L27605) | `cmd_status` | 명령 status: 실행 상태 보기 | 명령 |
+| [27631](vupdate.py#L27631) | `cmd_rules` | 규칙 목록. --from-vs/--to-vs 를 주면 그 환경값에서 켜지는지와 꺼진 이유도 보여 준다 | 명령 |
+| [27680](vupdate.py#L27680) | `_selftest_make_package` | selftest 용 작은 패키지 만들기 | 명령 |
+| [27743](vupdate.py#L27743) | `_selftest_mock_server` | 모의 sLLM 서버. typedef 줄은 가드로 감싸고, SetWindowLong 줄은 Ptr 판으로 바꾸는 수정 블록을 돌려준다 | 명령 |
+| [27844](vupdate.py#L27844) | `_new_run_dir` | 새 실행 폴더를 만든다 | 시작 |
+| [27858](vupdate.py#L27858) | `_selftest_ns` | 자체 시험용 실행 인자 | 명령 |
+| [27871](vupdate.py#L27871) | `_selftest_llm_defaults` | 자체 시험은 PC 의 config/server.json 값에 흔들리지 않도록 관련 설정을 고정한다 | 명령 |
+| [27880](vupdate.py#L27880) | `_selftest_chunk` | 분할 순차 시험: 토큰 한도를 일부러 작게 잡아, 한 구간이 여러 조각으로 나뉘어 순서대로 처리되는지 본다 | 명령 |
+| [27922](vupdate.py#L27922) | `_selftest_rules` | 규칙 선택 시험: 버전 구간에 따라 켜지는 규칙이 달라지는지, 처리 범위(--only)가 지켜지는지 본다 | 명령 |
+| [27954](vupdate.py#L27954) | `_selftest_limit` | 토큰 한도 시험: 서버의 실제 한도가 설정보다 작고, 서버가 세는 토큰 수가 py 의 추정보다 많은 상황을 만든다 | 명령 |
+| [27994](vupdate.py#L27994) | `_selftest_busy_trunc` | 과부하 응답과 잘린 응답 시험: 429 뒤에는 기다렸다 다시 보내고, 응답이 출력 상한에서 잘리면 같은 요청을 반복하지 않고 수정 지점을 나눠 다시 보내는지 본다 | 명령 |
+| [28020](vupdate.py#L28020) | `_selftest_v050` | 0.5.0 에서 더한 것의 시험: .vcxproj, 예외 파일과 소스의 표식, 원본 쪽 언어 표준, 고유 매크로 | 명령 |
+| [28089](vupdate.py#L28089) | `_selftest_v090` | 0.9.0 의 시험: 요청문(--ask)을 sLLM 이 의도별로 나누고, 도구가 그 결과로 대상을 찾아 의도별로 수정 요청을 보낸다 | 명령 |
+| [28126](vupdate.py#L28126) | `_selftest_v040` | 0.4.0 에서 더한 것의 시험: 새 규칙, 공통 요청, 프로젝트 점검, 고치지 않은 지점의 처리, 서버 점검(llmcheck) | 명령 |
+| [28192](vupdate.py#L28192) | `cmd_selftest` | 명령 selftest: 자체 시험 | 명령 |
 
 <a id="s25"></a>
 ## M13 사용 예 — 옵션별 사용 예(vupdate examples)
 
 | 줄 | 함수 | 하는 일 | 쓰는 단계 |
 |---:|---|---|---|
-| [28302](vupdate.py#L28302) | `_ex_show` | 자리표시를 예시 경로로 바꾼다 | 명령 |
-| [28309](vupdate.py#L28309) | `_ex_full` | 표의 명령을 전체 명령으로 만든다(자리표시는 그대로 둔다) | — (호출 없음) |
-| [28314](vupdate.py#L28314) | `usage_text` | 옵션별 사용 예를 글로 만든다 | 명령 |
-| [28343](vupdate.py#L28343) | `_run_actions` | run 명령의 옵션 [(키, argparse action)] | 시작 |
-| [28357](vupdate.py#L28357) | `_opt_kind` | 옵션의 꼴: flag(켬/끔), list(여러 번 줄 수 있음), value | 시작 |
-| [28366](vupdate.py#L28366) | `run_options_of` | 이번 실행의 run 옵션 전체를 {옵션: 값} 으로 | 시작 |
-| [28393](vupdate.py#L28393) | `cmd_options_example` | 모든 run 옵션을 설명 주석과 함께 담은 예시와 최소 예시를 만든다 | 명령 |
-| [28427](vupdate.py#L28427) | `cmd_examples` | 명령 examples: 옵션별 사용 예 | 명령 |
-| [28432](vupdate.py#L28432) | `build_parser` | 명령줄 인자 정의 | 명령 |
-| [28596](vupdate.py#L28596) | `main` | 진입점: 인자 해석 → 명령 실행 | 명령 |
+| [28370](vupdate.py#L28370) | `_ex_show` | 자리표시를 예시 경로로 바꾼다 | 명령 |
+| [28377](vupdate.py#L28377) | `_ex_full` | 표의 명령을 전체 명령으로 만든다(자리표시는 그대로 둔다) | — (호출 없음) |
+| [28382](vupdate.py#L28382) | `usage_text` | 옵션별 사용 예를 글로 만든다 | 명령 |
+| [28411](vupdate.py#L28411) | `_run_actions` | run 명령의 옵션 [(키, argparse action)] | 시작 |
+| [28425](vupdate.py#L28425) | `_opt_kind` | 옵션의 꼴: flag(켬/끔), list(여러 번 줄 수 있음), value | 시작 |
+| [28434](vupdate.py#L28434) | `run_options_of` | 이번 실행의 run 옵션 전체를 {옵션: 값} 으로 | 시작 |
+| [28461](vupdate.py#L28461) | `cmd_options_example` | 모든 run 옵션을 설명 주석과 함께 담은 예시와 최소 예시를 만든다 | 명령 |
+| [28495](vupdate.py#L28495) | `cmd_examples` | 명령 examples: 옵션별 사용 예 | 명령 |
+| [28500](vupdate.py#L28500) | `build_parser` | 명령줄 인자 정의 | 명령 |
+| [28664](vupdate.py#L28664) | `main` | 진입점: 인자 해석 → 명령 실행 | 명령 |

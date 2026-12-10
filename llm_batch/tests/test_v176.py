@@ -228,7 +228,8 @@ mix = fb(sa, "ParseMix")
 V179 = tuple(int(x) for x in V.VERSION.split(".")) >= (0, 17, 9)   # 0.17.9 부터: 정하지 못한 접근만 보류하고 정한 접근은 선언별로 처리
 check("B. 블록 밖에서 같은 이름의 전역을 쓰는 접근은 보류(0.17.6~0.17.8 은 이름 전체, 0.17.9 부터 그 접근만)",
       ("offsetof" not in mix and "보류(같은 이름의 다른 버퍼): pTmp" in ra["report"] and "어느 선언을 쓰는지 정하지 못한 접근이 있어" in ra["report"]) if not V179 else
-      (mix.count("offsetof(MSG_HDR, szName)") == 1 and "memcpy(qty, pTmp + 14, 6);\n    return 0;" in mix
+      (mix.count("offsetof(MSG_HDR, szName)") == (2 if tuple(int(x) for x in V.VERSION.split(".")) >= (0, 18, 0) else 1)   # 0.18.0: 둘째 블록도 관계 근거(sizeof)로 바꿈
+       and "memcpy(qty, pTmp + 14, 6);\n    return 0;" in mix
        and "pTmp(선언을 정하지 못한 접근 1곳)" in ra["report"] and "이 접근들은 어느 선언을 쓰는지 정하지 못함" in ra["report"]))
 
 # ---------------------------------------------------------------- C, D. 효과 없는 빌드 오류 수정

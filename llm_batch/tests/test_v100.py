@@ -520,9 +520,11 @@ srcB = out_text(os.path.join(work, "B"), "changed", "Src", "MesProc.cpp")
 scanB = out_text(os.path.join(work, "B"), "struct_scan.md")
 check("cast: add: 대응이 확인된 버퍼에 겹쳐 보는 포인터를 하나 넣고 필드로 바꿈(읽는 버퍼는 const)",
       "const MES_HDR50* pmsg_pSrc = (const MES_HDR50*)pSrc;" in srcB and "pmsg_pSrc->szSeq, 6);" in srcB and "pmsg_pSrc->szTc, 5);" in srcB)
-check("구조체 지정: 맞는 접근만 바꾸고, 필드의 경계와 어긋나는 접근은 사유와 함께 그대로 둠",
+V180 = tuple(int(x) for x in V.VERSION.split(".")) >= (0, 18, 0)   # (0.18.0) 필드 시작에서 필드 안까지만 쓰는 접근은 주소만 바꾼다(길이 그대로)
+check("구조체 지정: 맞는 접근만 바꾸고, 필드의 경계와 어긋나는 접근은 사유와 함께 그대로 둠(0.18.0 부터 필드 시작에서 필드 안까지만 쓰는 접근은 주소만 바꿈)",
       "MES_HDR50* pmsg_pDst = (MES_HDR50*)pDst;" in srcB and "memcpy(pmsg_pDst->szSeq, pmsg_pSrc->szSeq, 6);" in srcB
-      and "memcpy(pDst + 35, pmsg_pSrc->szDst, 10);" in srcB and "필드의 경계와 다름(위치 35, 길이 10" in scanB)
+      and (("memcpy(pDst + 35, pmsg_pSrc->szDst, 10);" in srcB and "필드의 경계와 다름(위치 35, 길이 10" in scanB) if not V180 else
+           ("memcpy(pmsg_pDst->szRsv, pmsg_pSrc->szDst, 10);" in srcB and "주소만 바꿈: 필드 szRsv" in scanB)))
 check("이름 지정과 대상 좁히기: var_name, struct_name 을 쓰고 targets 밖의 묶음은 요청 대상이 아님",
       "struct ITEM_REC" in srcB and "} aItem[MAX_ITEM];" in srcB and "aItem[m_nIdx].nQty" in srcB and "바꿀 수 없음(요청 대상이 아님)" in scanB)
 outB = build("B", pkg, os.path.join(work, "B"))

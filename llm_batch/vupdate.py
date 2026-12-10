@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.17.9"
+VERSION = "0.18.0"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -13512,6 +13512,38 @@ def _sx_scan(ctx, files):
 
 
 # ---- 전문 버퍼: 확정된 접근을 기존 구조체의 필드에 대응시킨다
+def _sx_node_inside(e, r):
+    """(0.18.0) 접근 r 이 구조체 e 의 필드 하나의 시작에서 시작하고 그 필드 안에서 끝나는가(예: spare[100] 의 처음 4바이트 복사).
+    맞으면 그 필드(가장 안쪽의 char 배열 또는 바이트 필드), 아니면 None. 위치·길이가 필드와 같은 경우는 _sx_node_for 가 맡는다."""
+    off, ln = r["off"][1], r["len"]
+    if ln is None or ln <= 0:
+        return None
+    c = [x for x in e["nodes"] if x["leaf"] and x["off"] == off and ln < x["size"] and x["char"] and x.get("ndims", 1) <= 1]
+    return min(c, key=lambda x: x["size"]) if c else None
+
+
+def _sx_rel_pick(ctx, fn, sx, buf, spans, rows, rel):
+    """(0.18.0) 배치가 다 맞는 구조체가 없을 때: 위치·길이가 필드와 꼭 같은 접근이 1곳 이상이고 버퍼와의 관계 근거(_sx_relation: 선언 sizeof,
+    캐스팅, 복사, 필드 단위 복사)가 있는 구조체가 하나뿐이면 그것을 고른다. 위치가 비슷하다는 것만으로는 고르지 않는다(근거가 없으면 None).
+    돌려주는 값: (구조체 항목 또는 None, 관계 근거 글)"""
+    reach = _inc_reach(ctx, rel)
+    got = []
+    for e in sx["list"]:
+        if not e.get("ok") or not e.get("names") or e["rel"] not in reach:
+            continue
+        keys = {(x["off"], x["size"]) for x in e["nodes"]}
+        if not [sp for sp in spans if sp in keys]:
+            continue
+        ev = _sx_relation(fn, sx, buf, e, rows)
+        if ev:
+            got.append((e, ev))
+    uniq = {id(e): (e, ev) for e, ev in got}
+    if len(uniq) != 1:
+        return None, ""
+    e, ev = next(iter(uniq.values()))
+    return e, ev + " (배치가 모두 맞지는 않음: 필드와 같은 접근만 바꾸고 어긋나는 접근은 사유와 함께 둔다)"
+
+
 def _sx_node_for(e, shift, r):
     """확정 행 r(위치, 길이)에 대응하는 구조체 e 의 필드. 돌려주는 값: (필드, 요소 번호 또는 None) 또는 (None, 사유)
     shift 는 구조체가 놓인 버퍼 안의 위치다. 길이까지 같은 필드만 대응으로 본다. 요소 하나에 쓰는 문장은 그 글자를 품은 char 필드에 대응시킨다."""
@@ -13852,6 +13884,8 @@ def _sx_plan_offset(ctx, f, buf, plan, e, mapped, opts=None):
         memo = "offsetof 치환: 버퍼 %s 의 위치 %d, 길이 %d = %s.%s%s%s" % (buf, r["off"][1], r["len"], e["names"][-1], node["path"],
                                                                    ("[%d]" % (r["off"][1] - node["off"])) if (r["form"].startswith("elem") and node["array"]) else "",
                                                                    (". 커서 위치를 바꿈(지역 커서를 직선 코드에서 확정. 커서에 더한 상수식 %d개는 배치 검사로 확인)" % len(cur_checks)) if cur_used else "")
+        if r.get("pos_inside"):                                # (0.18.0) 필드 안 부분 복사
+            memo += ". 필드 %s(%d바이트)의 처음 %d바이트: 주소만 바꾸고 길이는 그대로" % (node["path"], node["size"], r["len"])
         for part in (new_pos, new_len):
             if part:
                 edits.append((part[0], part[1], part[2], "offset", memo))
@@ -13861,6 +13895,8 @@ def _sx_plan_offset(ctx, f, buf, plan, e, mapped, opts=None):
         checks.append([tname, node["path"], node["off"] if new_pos else None, node["size"] if new_len else None, pos_macro, len_macro])
         checks += [c for c in cur_checks if c not in checks]
         r["out"], r["mode"] = "변환", "offset"
+        if r.get("pos_inside"):                                # 보고서에 덧붙일 글(결과 글 '변환' 은 그대로: 다른 곳이 그 글로 판정한다)
+            r["out_note"] = "주소만 바꿈: 필드 %s(%d바이트)의 처음 %d바이트, 길이는 그대로" % (node["path"], node["size"], r["len"])
     if edits:
         plan.update(mode="offset", edits=sorted(edits, key=lambda x: x[0]), atomic=False, checks=checks, tname=tname)
     return plan
@@ -14057,6 +14093,13 @@ def _sx_relation(fn, sx, buf, e, rows=()):
     nm = "|".join(re.escape(n) for n in names)
     s = fn.s[fn.blk["head"]:fn.blk["close"]]
     b = _sx_buf_rx(buf)
+    base0 = fn.blk["head"]
+    pk = (getattr(fn, "pick", None) or {}).get(buf)
+
+    def mine(pos):                                             # (0.18.0) 선언별로 나눈 버퍼면 그 선언이 보이는 자리의 근거만 쓴다(같은 이름의 다른 선언의 근거를 섞지 않음)
+        if pk is None or not re.match(r"^[A-Za-z_]\w*$", buf):
+            return True
+        return fn.decl_ordinal(buf, base0 + pos) == pk
 
     def is_e(var, want_ptr=None):                              # 변수의 선언 타입이 e 인가(want_ptr: True 포인터만, False 포인터 아님만)
         try:
@@ -14082,15 +14125,20 @@ def _sx_relation(fn, sx, buf, e, rows=()):
         hit = sizeof_e(dim)
         if hit:
             return "선언: %s[%s]" % (buf, " ".join(dim.split()))
-    m = re.search(r"\(\s*(?:const\s+)?(?:struct\s+|union\s+)?(?:%s)\s*(?:const\s*)?\*\s*\)\s*\(?\s*&?\s*%s(?![\w\[]|\s*[+\-]\s*[\w(])" % (nm, b), s) or \
-        re.search(r"\breinterpret_cast\s*<\s*(?:const\s+)?(?:%s)\s*(?:const\s*)?\*\s*>\s*\(\s*%s\s*\)" % (nm, b), s) or \
-        (alias and re.search(r"\(\s*(?:%s)\s*\)\s*\(?\s*%s(?![\w\[]|\s*[+\-]\s*[\w(])" % ("|".join(re.escape(a) for a in alias), b), s))
-    if m:
-        return "캐스팅: " + " ".join(m.group(0).split())
+    pats = [r"\(\s*(?:const\s+)?(?:struct\s+|union\s+)?(?:%s)\s*(?:const\s*)?\*\s*\)\s*\(?\s*&?\s*%s(?![\w\[]|\s*[+\-]\s*[\w(])" % (nm, b),
+            r"\breinterpret_cast\s*<\s*(?:const\s+)?(?:%s)\s*(?:const\s*)?\*\s*>\s*\(\s*%s\s*\)" % (nm, b)]
+    if alias:
+        pats.append(r"\(\s*(?:%s)\s*\)\s*\(?\s*%s(?![\w\[]|\s*[+\-]\s*[\w(])" % ("|".join(re.escape(a) for a in alias), b))
+    for px in pats:
+        for m in re.finditer(px, s):
+            if mine(m.end() - 1):
+                return "캐스팅: " + " ".join(m.group(0).split())
     for m in re.finditer(r"\b(%s)\s*\(" % "|".join(_SX_COPY_CALLS), s):
         op = m.end() - 1
         cl = _match_fwd(s, op, "(", ")", 20000)
         if cl < 0:
+            continue
+        if not mine(op + 1):
             continue
         args = [s[a:c].strip() for a, c in _sx_split(s, op + 1, cl)]
         whole = re.compile(r"^(?:\(\s*[A-Za-z_][\w\s]*\*?\s*\)\s*)?(?:%s|&\s*%s\s*\[\s*0\s*\])$" % (b, b))
@@ -14107,10 +14155,10 @@ def _sx_relation(fn, sx, buf, e, rows=()):
         if r.get("off") is None or r["off"][0] or not r.get("len") or r["form"].startswith("elem"):
             continue
         la, lb = fn.d.line_span(r["line"])
-        for m in re.finditer(r"(?<![\w.>])([A-Za-z_]\w*)\s*(?:\.|->)\s*([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)", fn.s[la:lb]):
+        for m in re.finditer(r"(?<![\w.>])([A-Za-z_]\w*)\s*((?:\[\s*\d+\s*\]\s*)?)(?:\.|->)\s*(%s)" % _SX_PATH, fn.s[la:lb]):   # (0.18.0) 경로에 배열 칸(item[2].x), 변수가 구조체 배열의 칸(arr[1].x)
             if m.group(1) == buf.split("->")[0].split(".")[0] or not is_e(m.group(1)):
                 continue
-            path = "".join(m.group(2).split())
+            path = "".join(m.group(3).split())
             node = next((x for x in e["nodes"] if x["path"] == path), None)
             if node is not None and node["off"] == r["off"][1] and node["size"] == r["len"]:
                 seen.append("%s.%s" % (m.group(1), path))
@@ -14219,6 +14267,11 @@ def _sx_plan_buffer(ctx, f, buf, opts, sx):
             return plan
     e, plan["cands"], why = _sx_match(spans, sx, forced, "%s:%d %s() 버퍼 %s" % (f["rel"], fixed[0]["line"], f["func"], buf),
                                       see=lambda c: c["rel"] in _inc_reach(ctx, f["rel"]), extra=elem_spans)
+    rel_first = ""
+    if e is None and not forced and str(opts.get("match") or "relation") != "layout":
+        e, rel_first = _sx_rel_pick(ctx, fn, sx, buf, spans | elem_spans, fixed, f["rel"])   # (0.18.0) 배치가 다 맞지 않아도 관계 근거가 있는 구조체 하나
+        if e is not None:
+            plan["partial"] = True
     if e is None:                                              # 2) 대응하는 구조체가 없거나 정하지 못했다
         if not plan["cands"] and not forced:
             plan["hint"] = _sx_miss_hint(ctx, sx, f["rel"])       # 표의 줄마다 되풀이하지 않고 버퍼의 사유에만 붙인다
@@ -14228,7 +14281,9 @@ def _sx_plan_buffer(ctx, f, buf, opts, sx):
         return plan
     name = e["names"][-1]
     if not forced:                                             # (0.17.0) 배치가 맞는 것은 후보일 뿐이다. 버퍼와 구조체의 관계(선언·캐스팅·복사)가 있어야 바꾼다
-        if str(opts.get("match") or "relation") == "layout":
+        if rel_first:
+            rel_ev = rel_first                                 # (0.18.0) 관계 근거로 먼저 고른 구조체
+        elif str(opts.get("match") or "relation") == "layout":
             rel_ev = "요청의 match: layout(배치 일치만으로 적용을 허락함)"
         elif set(e["names"]) & set(opts.get("hint") or ()):
             rel_ev = "요청문이 이름을 적은 구조체(%s)" % name
@@ -14263,6 +14318,7 @@ def _sx_plan_buffer(ctx, f, buf, opts, sx):
         return n
 
     mapped = []
+    related = bool(forced or plan.get("relation"))            # (0.18.0) 관계 근거(또는 요청 지정)로 정한 구조체
     for r in fixed:
         node, idx = _sx_node_for(e, 0, r)
         if node is None:
@@ -14270,6 +14326,13 @@ def _sx_plan_buffer(ctx, f, buf, opts, sx):
             if r["off"][1] >= e["size"]:                       # (0.11.0) 헤더 뒤의 페이로드: 바꿀 대상이 아니다(수동 검토에 올리지 않는다)
                 r["outside"] = True
                 r["out"] = "헤더(%s, %d바이트) 밖의 접근(페이로드). 그대로 둠" % (name, e["size"])
+            elif related and not r["form"].startswith("elem"):
+                inner = _sx_node_inside(e, r)                  # (0.18.0) 필드의 시작에서 필드 안까지만 복사: 주소만 바꾸고 길이는 그대로
+                if inner is not None:
+                    r["pos_only"], r["pos_inside"] = True, True
+                    r["out_was"] = r["out"]
+                    r["out_note"] = "주소만 바꿈: 필드 %s(%d바이트)의 처음 %d바이트, 길이는 그대로" % (inner["path"], inner["size"], r["len"])
+                    mapped.append((r, inner, None))
         else:
             mapped.append((r, node, idx))
     if str(opts.get("cast") or "existing") != "add" and str(opts.get("method") or "offset").lower() != "local_copy":
@@ -14939,7 +15002,7 @@ def _sx_row_final(fin, rel, r, d_=None):
 
 def _sx_row_cat(out_):
     """(0.17.9) 접근 결과 글의 갈래: 반영 / 반영 안 됨 / 정상 유지 / 불일치·보류"""
-    if out_.startswith("변환(반영됨)") or out_ == "변환":
+    if out_.startswith("변환(반영됨)") or out_ == "변환" or out_.startswith("변환 — "):
         return "반영"
     if out_.startswith("변환 후보였으나"):
         return "반영 안 됨"
@@ -14984,10 +15047,13 @@ def _sx_write_scan(ctx, final=False):
                                                                                           "member": ("구조체 필드(%s, 선언 타입 확인)" % _sx_owner_field(fn, buf)[0]["names"][-1]
                                                                                                      if _sx_owner_field(fn, buf)[0] is not None else "멤버로 보임(선언을 찾지 못함)")}[fn.bufs[buf]["kind"]]), ""]
             for lab, sp in (f.get("split") or {}).get(buf, []):   # (0.17.6) 같은 이름을 선언별로 나눠 처리한 결과
-                L.append("- 선언별 %s: %s%s%s" % (lab, _SX_MODE.get((sp or {}).get("mode"), "바꾸지 않음"),
-                                                (" / 구조체 `%s`" % sp["struct"]) if sp and sp["struct"] else "", (" / 사유: %s" % sp["why"]) if sp and sp["why"] else ""))
+                L.append("- 선언별 %s: %s%s%s%s" % (lab, _SX_MODE.get((sp or {}).get("mode"), "바꾸지 않음"),
+                                                  (" / 구조체 `%s`" % sp["struct"]) if sp and sp["struct"] else "", (" / 관계 근거: %s" % sp["relation"]) if sp and sp.get("relation") else "",
+                                                  (" / 사유: %s" % sp["why"]) if sp and sp["why"] else ""))
             if plan is not None and not (f.get("split") or {}).get(buf):
                 L.append("- 처리: %s%s" % (_SX_MODE.get(plan["mode"], "바꾸지 않음"), (" / 구조체 `%s`" % plan["struct"]) if plan["struct"] else ""))
+                if plan.get("relation"):                       # (0.18.0) 구조체를 정한 관계 근거
+                    L.append("- 관계 근거: %s" % plan["relation"])
                 if plan["why"]:
                     L.append("- 사유: %s%s" % (plan["why"], plan.get("hint") or ""))
                 if plan["cands"] and not plan["mode"]:
@@ -15003,6 +15069,8 @@ def _sx_write_scan(ctx, final=False):
                 o_ = r.get("out") or "(요청 대상이 아님)"
                 if final and o_ == "변환":
                     o_ = _sx_row_final(fin, f["rel"], r, fn.d)
+                if r.get("out_note") and o_.startswith("변환"):    # (0.18.0) 주소만 바꾼 접근
+                    o_ += " — " + r["out_note"]
                 outs.append(o_)
             cat = collections.Counter(_sx_row_cat(o_) for o_ in outs)
             L.append("- 집계: 반영 %d / 반영 안 됨 %d / 정상 유지 %d / 불일치·보류 %d%s" % (cat["반영"], cat["반영 안 됨"], cat["정상 유지"], cat["불일치·보류"],
