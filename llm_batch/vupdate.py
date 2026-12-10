@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.17.8"
+VERSION = "0.17.9"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -11797,29 +11797,77 @@ class _SxFn:
         return out
 
     def decl_ordinal(self, name, pos):
-        """(0.17.6) pos 에서 보이는 name 의 선언이 이 함수의 몇 번째 선언인가(0부터). 이 함수의 지역 선언이 아니면 None"""
+        """(0.17.6) pos 에서 보이는 name 의 선언이 이 함수의 몇 번째 선언인가(0부터). 이 함수의 지역 선언이 아니면 None
+        (0.17.9) 함수 안의 선언 전체 목록(_inner_decls, 실제 선언문만 끝까지 모은 것)을 기준으로 센다."""
         x = find_decl(self.s, pos, name)
         if not x or x["kind"] not in ("local", "param"):
             return None
-        order = sorted(self._inner_decls(name, find_decl(self.s, self.blk["close"] - 1, name)))
+        order = sorted(self._inner_decls(name, None))
         return order.index(x["pos"]) if x["pos"] in order else None
 
+    def _segments(self):
+        """(0.17.9) 함수 몸의 문장 조각 [(시작, 끝 구분자 위치)]. 구분자는 ; { } 이다(find_decl 이 보는 문장 경계와 같다). 한 번만 만든다"""
+        seg = getattr(self, "_segs", None)
+        if seg is None:
+            seg, base = [], self.blk["open"] + 1
+            start = base
+            for m in re.finditer(r"[;{}]", self.s[base:self.blk["close"]]):
+                b = base + m.start()
+                seg.append((start, b))
+                start = b + 1
+            if start < self.blk["close"]:
+                seg.append((start, self.blk["close"]))
+            self._segs = seg
+        return seg
+
     def _inner_decls(self, name, info):
-        """(0.17.4) 이 함수에서 name 의 선언 위치들 {위치: 선언 정보}. 선언자처럼 보이는 자리(많아야 40곳)마다 그 문장 뒤에서 보이는 선언을 찾는다."""
+        """(0.17.4) 이 함수에서 name 의 선언 위치들 {위치: 선언 정보}.
+        (0.17.9) 실제 선언문만 끝까지 모은다: 문장마다 선언 꼴(decl_regex, delete·return 같은 낱말로 시작하는 문장은 아님)을 보고,
+        선언이면 그 문장 바로 뒤에서 find_decl 로 확인해(같은 위치 기준) 넣는다. for (타입 이름 = …; …) 의 선언도 넣는다. 개수로 끊지 않는다.
+        인자 선언은 함수 끝에서 찾은 info(또는 머리)에서 넣는다. 이름마다 한 번만 만든다."""
+        cache = self.__dict__.setdefault("_decl_lists", {})
+        if name in cache:
+            return cache[name]
         out = {}
-        if info and info["kind"] in ("local", "param"):
-            out[info["pos"]] = info
-        body = self.s[self.blk["open"]:self.blk["close"]]
-        rx = r"(?:[A-Za-z_]\w*|[*&>])[\s*&]+%s\s*(?:\[|=|;|,)" % re.escape(name)   # 선언자처럼 보이는 자리만 본다(쓰인 곳마다 거꾸로 찾지 않는다)
-        for k, m in enumerate(re.finditer(rx, body)):
-            if k >= 40:
-                break
-            semi = body.find(";", m.end())
-            if semi < 0:
+        top = info if info is not None else find_decl(self.s, self.blk["close"] - 1, name)
+        if top and top["kind"] in ("local", "param"):
+            out[top["pos"]] = top
+        rx = decl_regex(name)
+        s = self.s
+        for a, b in self._segments():
+            seg = s[a:b]
+            if name not in seg:
                 continue
-            x = find_decl(self.s, self.blk["open"] + semi + 1, name)
-            if x and x["kind"] in ("local", "param") and x["pos"] not in out:
-                out[x["pos"]] = x
+            fm = re.match(r"\s*for\s*\(", seg)
+            if fm:                                             # for (타입 이름 = …; 의 첫 절. 몸이 { } 면 그 안에서 확인한다
+                if not rx.match(seg[fm.end():]):
+                    continue
+                op = a + fm.end() - 1
+                cl = _match_fwd(s, op, "(", ")", 4000)
+                q = cl + 1 if cl > 0 else -1
+                while 0 < q < len(s) and s[q] in " \t\r\n":
+                    q += 1
+                if q > 0 and q < len(s) and s[q] == "{":
+                    x = find_decl(s, q + 1, name)
+                    if x and x["kind"] == "local" and x["pos"] not in out:
+                        out[x["pos"]] = x
+                continue
+            if not rx.match(seg):
+                continue
+            j, dep = a, 0                                      # 선언문의 끝 ';'(초기화 목록의 { } 와 괄호를 건너뛴다)
+            while j < self.blk["close"]:
+                c = s[j]
+                if c in "({[":
+                    dep += 1
+                elif c in ")}]":
+                    dep -= 1
+                elif c == ";" and dep <= 0:
+                    break
+                j += 1
+            x = find_decl(s, j + 1, name)
+            if x and x["kind"] == "local" and x["pos"] == a and a not in out:
+                out[a] = x
+        cache[name] = out
         return out
 
     def local_size(self, name):
@@ -14341,11 +14389,16 @@ def _sx_units(ctx, f, fn, buf):
         return [(f, fn, "")]
     rows = [r for r in fn.rows if r["buf"] == buf]
     ords = [fn.decl_ordinal(buf, r["pos"]) for r in rows]
-    if not rows or any(o is None for o in ords):
+    if not rows or all(o is None for o in ords):
         return [(f, fn, "")]
     out = []
+    if any(o is None for o in ords):                           # (0.17.9) 선언을 정하지 못한 접근만 따로 묶어 보류한다(정한 접근은 선언별로 처리)
+        u = _SxFn.__new__(_SxFn)
+        u.__dict__.update(fn.__dict__)
+        u.rows = [r for r in fn.rows if r["buf"] != buf] + [r for r, o in zip(rows, ords) if o is None]
+        out.append((dict(f, fn=u, plans={}), u, "(선언을 정하지 못한 접근 %d곳)" % sum(1 for o in ords if o is None)))
     blocks = fn.d.get_blocks()
-    for k in sorted(set(ords)):
+    for k in sorted(set(o for o in ords if o is not None)):
         g = _SxFn(ctx, fn.d, fn.blk, fn.sx)
         g.pick = {buf: k}
         g.run(blocks)
@@ -14527,8 +14580,8 @@ def _sx_request(ctx, ft, files):
                       if own_e is not None:
                           cw = "요청 조건: 이미 구조체 %s 의 필드 %s 인 버퍼는 바꾸지 않음" % (own_e["names"][-1], own_n["path"])
                   if not cw and buf in fn.multi_decl:            # (0.17.4) 블록마다 따로 선언한 같은 이름: 하나로 묶어 분석하면 크기·위치가 섞인다
-                      cw = ("보류(같은 이름의 다른 버퍼): %s 가 이 함수에서 따로 %d번 선언됨(줄 %s). 어느 선언을 쓰는지 정하지 못한 접근이 있어(매크로 안, #ifdef 로 갈린 선언 등) "
-                            "선언별로 나누지 못함(바꾸지 않고 sLLM 에도 보내지 않음. 이름을 달리하거나 선언별로 사람이 확인)"
+                      cw = ("보류(같은 이름의 다른 버퍼): %s 가 이 함수에서 따로 %d번 선언됨(줄 %s). 이 접근들은 어느 선언을 쓰는지 정하지 못함(매크로 안, #ifdef 로 갈린 선언, "
+                            "함수 밖 같은 이름 등). 선언을 정한 다른 접근은 선언별로 처리함(이 접근들은 바꾸지 않고 sLLM 에도 보내지 않음. 사람이 확인)"
                             % (buf, len(fn.multi_decl[buf]), ", ".join(str(x) for x in fn.multi_decl[buf][:6])))
                       stat.setdefault("hold", []).append("%s %s() 버퍼 %s: %s" % (f["rel"], f["func"], buf + dlab, cw))
                   if not cw:                                     # (0.17.3) SQL 문을 조립하는 문자열 버퍼는 전문이 아니다(구조체 대응·sLLM 대상에서 뺀다)
@@ -14861,13 +14914,51 @@ def _request_safe(ctx, ft, fn, *args):
                 "reasons": [why], "applied": False}
 
 
-def _sx_write_scan(ctx):
-    """구조 분석의 결과를 out/struct_scan.md 에 쓴다. 전문 버퍼는 문장마다, 병렬 배열은 묶음마다 처리 결과와 사유를 적는다."""
+def _sx_final_state(ctx):
+    """(0.17.9) 요청 수정의 최종 상태: {파일: [(시작, 끝, 반영됨?, 상태, 메모)]}"""
+    out = {}
+    for e in ctx.store.q("SELECT path, start, end, status, note FROM edits WHERE origin='request'"):
+        out.setdefault(e["path"], []).append((e["start"], e["end"], e["status"] in _LIVE, e["status"], " ".join(str(e["note"] or "").split())[:120]))
+    return out
+
+
+def _sx_row_final(fin, rel, r, d_=None):
+    """(0.17.9) '변환' 으로 계획한 접근의 최종 결과 글. 그 접근을 덮는 요청 수정이 남았는지 본다"""
+    e_ = d_.struct.find(";", r["a"]) if d_ is not None else -1   # 접근이 든 문장의 끝(위치 식과 길이 식을 모두 덮는다)
+    e_ = e_ if e_ > 0 else r["b"]
+    hit = [x for x in fin.get(rel, []) if x[0] < e_ and r["a"] < x[1]]   # 그 접근의 문장(위치 식, 길이 식)과 겹치는 요청 수정
+    if not hit:
+        return "변환 후보였으나 수정 레코드를 찾지 못함(반영 안 됨)"
+    if all(x[2] for x in hit):
+        return "변환(반영됨)"
+    x = next(x for x in hit if not x[2])
+    if any(x_[2] for x_ in hit):
+        return "변환 후보였으나 일부만 반영됨(%s%s)" % (x[3], (": " + x[4]) if x[4] else "")
+    return "변환 후보였으나 반영 안 됨(%s%s)" % (x[3], (": " + x[4]) if x[4] else "")
+
+
+def _sx_row_cat(out_):
+    """(0.17.9) 접근 결과 글의 갈래: 반영 / 반영 안 됨 / 정상 유지 / 불일치·보류"""
+    if out_.startswith("변환(반영됨)") or out_ == "변환":
+        return "반영"
+    if out_.startswith("변환 후보였으나"):
+        return "반영 안 됨"
+    if out_.startswith(("버퍼 전체를 다루는 문장", "이미 구조체", "(요청 대상이 아님)")) or "그대로 둠(정상)" in out_:
+        return "정상 유지"
+    return "불일치·보류"
+
+
+def _sx_write_scan(ctx, final=False):
+    """구조 분석의 결과를 out/struct_scan.md 에 쓴다. 전문 버퍼는 문장마다, 병렬 배열은 묶음마다 처리 결과와 사유를 적는다.
+    (0.17.9) final=True(S9)면 '변환' 으로 계획한 접근이 최종 결과에 남았는지(사후 검토 제외, 검증 취소, 되돌림) 보고 반영 / 반영 안 됨을 나눈다.
+    버퍼마다 선언 인식(선언 줄)과 집계(반영, 반영 안 됨, 정상 유지, 불일치·보류)를 적는다. 반영되지 않은 후보는 성공으로 세지 않는다."""
     res = getattr(ctx, "_sx_res", None)
     if res is None:
         return
     sx = _sx_structs(ctx)
+    fin = _sx_final_state(ctx) if final else {}
     L = ["# 구조 분석 결과(전문 버퍼의 필드 접근, 지역 병렬 배열의 묶음)", "",
+         "- 상태: %s" % ("최종 반영 상태(S9: 사후 검토·검증·되돌림 뒤)" if final else "계획 단계(S5). 최종 반영 상태는 실행이 끝나면 이 파일이 다시 쓰인다"),
          "- 본 함수 %d개. 읽지 못한 함수 %d개" % (res["functions"], res["unreadable"]),
          "- 글자 수준의 분석이다. 매크로로 감싼 접근, 포인터를 커서로 쓰는 꼴, 보조 함수가 위치를 올리는 꼴, 지역 변수가 아닌 커서는 읽지 못한다.",
          "- 위치는 버퍼의 처음을 0 으로 센 바이트다. `+10` 은 반복 한 바퀴 안의 상대 위치다.", ""]
@@ -14901,6 +14992,21 @@ def _sx_write_scan(ctx):
                     L.append("- 사유: %s%s" % (plan["why"], plan.get("hint") or ""))
                 if plan["cands"] and not plan["mode"]:
                     L.append("- 배치가 맞는 구조체 후보: %s" % ", ".join("`%s`" % c for c in plan["cands"]))
+            dls = sorted(fn._inner_decls(buf, None)) if fn.bufs[buf]["kind"] in ("local", "param") or buf in fn.multi_decl else []
+            if dls:                                            # (0.17.9) 선언 인식: 이 함수에서 찾은 선언(같은 이름이 여럿이면 모두)
+                L.append("- 선언 인식: %s" % "; ".join("%d줄 `%s`" % (_decl_line(fn.d, fn.s, p_), " ".join(fn.d.code[p_:fn.s.find(";", p_) if fn.s.find(";", p_) > 0 else p_ + 60].split())[:60])
+                                                     for p_ in dls[:6]))
+            elif fn.bufs[buf]["kind"] == "member":
+                L.append("- 선언 인식: 이 함수 안에서 선언을 찾지 못함(멤버·전역으로 봄)")
+            outs = []
+            for r in rows:
+                o_ = r.get("out") or "(요청 대상이 아님)"
+                if final and o_ == "변환":
+                    o_ = _sx_row_final(fin, f["rel"], r, fn.d)
+                outs.append(o_)
+            cat = collections.Counter(_sx_row_cat(o_) for o_ in outs)
+            L.append("- 집계: 반영 %d / 반영 안 됨 %d / 정상 유지 %d / 불일치·보류 %d%s" % (cat["반영"], cat["반영 안 됨"], cat["정상 유지"], cat["불일치·보류"],
+                                                                         "" if final else " (계획 단계. '반영' 은 계획한 변환이다)"))
             ft_ = _sx_field_table(rows)
             if ft_:
                 L.append("- 확정된 구간(위치): %s" % ft_)
@@ -14912,7 +15018,7 @@ def _sx_write_scan(ctx):
                         [(r["line"], {"W": "쓰기", "R": "읽기", "?": "모름"}[r["dir"]],
                           "?" if r["off"] is None else ("%s%d" % ("+" if r["off"][0] else "", r["off"][1])), "?" if r["len"] is None else r["len"],
                           "%s / %s" % (r["call"], r["form"]), "`%s`" % r["peer"].replace("|", "\\|")[:40] if r["peer"] else "",
-                          _SX_STATE[_sx_state(r)], (r.get("out") or "(요청 대상이 아님)").replace("|", "\\|")) for r in rows])
+                          _SX_STATE[_sx_state(r)], o_.replace("|", "\\|")) for r, o_ in zip(rows, outs)])
     if not n:
         L.append("- 위치로 접근하는 전문 버퍼를 찾지 못했다.")
     L += ["", "## 2. 지역 병렬 배열의 묶음", ""]
@@ -14921,7 +15027,7 @@ def _sx_write_scan(ctx):
         L += ["### %s:%d %s()" % (g["rel"], g["line"], g["func"]), "",
               "- 배열: %s" % ", ".join("`%s %s%s`" % (x["type"], x["name"], "".join("[%s]" % q for q in x["dims"])) for x in g["arrays"]),
               "- 레코드 수: `%s` / 사용처: %s" % (g["rows"], ", ".join("%s %d" % (lab[k], v) for k, v in g["counts"].items()) or "없음"),
-              "- 결과: %s" % (g.get("result") or ("바꿀 수 있음(요청 대상이 아님)" if not g["blocked"] else "바꿀 수 없음(요청 대상이 아님)"))]
+              "- 결과: %s" % _rg_final_result(ctx, g, final)]
         for line, why in (g.get("blocked_all") or g["blocked"]):
             L.append("  - %d번째 줄: %s" % (line, why))
         L += ["", "```cpp", g["definition"], "```", ""]
@@ -14955,6 +15061,22 @@ def _sx_write_scan(ctx):
     os.makedirs(ctx.p("out"), exist_ok=True)
     write_text(ctx.p("out", "struct_scan.md"), "\n".join(L) + "\n")
     LOG5.info("구조 분석 결과: %s" % ctx.p("out", "struct_scan.md"))
+
+
+def _rg_final_result(ctx, g, final):
+    """(0.17.9) 묶음의 결과 글. final 이면 계약의 묶음 수정(edit_ids)이 남았는지 보고 반영 / 반영 안 됨을 나눈다"""
+    base = g.get("result") or ("바꿀 수 있음(요청 대상이 아님)" if not g["blocked"] else "바꿀 수 없음(요청 대상이 아님)")
+    if not final or base != "바꿈":
+        return base
+    for c in ctx.store.get_meta("contracts", []) or []:
+        for g2 in (c.get("sx") or {}).get("groups") or []:
+            if g2.get("rel") == g["rel"] and g2.get("func") == g["func"] and g2.get("line") == g["line"]:
+                ids = g2.get("edit_ids") or []
+                live = sum(1 for i in ids if ctx.store.one("SELECT status FROM edits WHERE id=?", (i,)) in _LIVE)
+                if ids and live == len(ids):
+                    return "바꿈(반영됨: 수정 %d건)" % live
+                return "바꿈 후보였으나 반영 안 됨(수정 %d건 중 %d건 남음%s)" % (len(ids), live, ("; " + g2["excluded"][:160]) if g2.get("excluded") else "")
+    return base
 
 
 def _sx_names(res):
@@ -17225,7 +17347,7 @@ def _rg_contract_check(ctx, c):
             problems.append("%s: 최종 계약을 확인하지 못함(%s)" % (tag, type(e).__name__))
             continue
         if r["risk"]:
-            why = "최종 계약 검사: " + "; ".join(r["risk"][:3])
+            why = "최종 계약 검사에서 코드로 확인한 위험: " + "; ".join(r["risk"][:3])
             _rg_exclude(ctx, c["id"], g, why)
             g["excluded"] = why[:400]                           # 부르는 쪽이 계약 목록을 다시 저장해도 남게
             problems.append("%s: %s. 묶음째 뺌" % (tag, why))
@@ -22038,9 +22160,9 @@ def _rg_exclude(ctx, cid, g, why):
     ids = [int(x) for x in g.get("edit_ids") or []]
     if not ids:
         return
-    st.x("UPDATE edits SET status='rejected', note=? WHERE id IN (%s)" % ",".join(str(i) for i in ids), (("묶음 제외(코드로 확인한 위험): " + why)[:600],))
+    st.x("UPDATE edits SET status='rejected', note=? WHERE id IN (%s)" % ",".join(str(i) for i in ids), (("묶음 제외: " + why)[:600],))   # (0.17.9) 사유는 부르는 쪽이 적는다
     for iid in g.get("issue_ids") or []:
-        st.x("UPDATE issues SET status='manual', note=? WHERE id=?", (("병렬 배열 묶음(%s)을 반영에서 뺌. 코드로 확인한 위험: %s" % (", ".join(g["names"]), why))[:600], iid))
+        st.x("UPDATE issues SET status='manual', note=? WHERE id=?", (("병렬 배열 묶음(%s)을 반영에서 뺌. %s" % (", ".join(g["names"]), why))[:600], iid))
     d, text, _bad = build_merged(ctx, g["rel"])
     if not write_merged(ctx, g["rel"], d, text):
         st.x("UPDATE files SET status='변경없음' WHERE path=? AND status IN ('변경됨','부분수정')", (g["rel"],))
@@ -22066,7 +22188,7 @@ def _rg_post_flag(ctx, ent, msgs, stat):
     opinion = "; ".join(msgs)[:300]
     stat["rule_flag"] += 1
     if r["risk"]:
-        why = "; ".join(r["risk"][:3]) + " / sLLM 재검토 의견: " + opinion
+        why = "코드로 확인한 위험: " + "; ".join(r["risk"][:3]) + " / sLLM 재검토 의견: " + opinion
         _rg_exclude(ctx, cid, g, why)
         stat["group_excluded"] = stat.get("group_excluded", 0) + 1
         LOG6.warn("사후 검토가 지적한 병렬 배열 묶음(%s %s(): %s)을 코드로 확인해 반영에서 뺌: %s" % (g["rel"], g["func"], ", ".join(g["names"]), r["risk"][0][:160]))
@@ -25635,6 +25757,7 @@ def s9_report(ctx):
     out = ctx.p("out")
     _safe_lines(ctx, "최종 결과 기준 이슈 판정", _issue_final_recheck, ctx)   # (0.15.5) 보고서와 목록보다 먼저
     _safe_lines(ctx, "원본 컴파일 오류 다시 보기", build_error_recheck, ctx)   # (0.16.4) 고친 뒤에도 같은 오류가 남았는가
+    _safe_lines(ctx, "구조 분석 결과 문서(최종 반영 상태)", _sx_write_scan, ctx, True)   # (0.17.9) S5 에서 쓴 표를 최종 반영 상태로 다시 쓴다
     _safe_lines(ctx, "요청문 처리 추적 파일", _write_ask_trace, ctx, True)    # 요청문 -> 의도 -> 대상·수정 요청·미수정(최종 건수)
     _safe_lines(ctx, "집계 로그", _log_tallies, ctx)                           # 처리 단계별, 의도별 집계를 실행 로그에 적는다
     shutil.rmtree(os.path.join(out, "diff"), ignore_errors=True)
