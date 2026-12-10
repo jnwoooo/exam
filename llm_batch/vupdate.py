@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.17.6"
+VERSION = "0.17.7"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -12683,6 +12683,429 @@ def _sx_sites(d, arrs, a, b, consts, ctx=None):
     return out
 
 
+# ---- (0.17.7) 배열 한 칸(행)을 넘겨받은 곳이 몇 바이트를 읽고 쓰는지 따라간다
+# 묶음(병렬 배열 -> 구조체의 배열)은 메모리 배치를 바꾼다: 원본에서 szDate[i] 의 다음 바이트는 szDate[i+1] 이고, 바꾼 뒤에는 rec[i] 의 다음 필드다.
+# 그래서 한 칸보다 더 읽거나 쓰는 곳, 칸 안에 NUL 이 있다는 근거 없이 문자열 끝까지 읽는 곳, 포인터를 보관하는 곳이 있으면 묶음을 바꾸지 않는다.
+# 한 칸 안에서만 쓰는 곳(첫 1바이트 검사, 정확히 한 칸 복사)은 막지 않는다. 고정 길이 char 배열이라는 까닭만으로는 막지 않는다.
+_SX_TRACE_DEPTH = 4                                            # 함수 호출을 따라가는 깊이
+_SX_LIB = {                                                    # 이름: {인자 번호: [(종류, 길이 인자 번호 또는 None)]}  종류: r/w(바이트 수), nul_r(문자열 끝까지, 상한), nul_w(끝에 NUL 을 씀)
+    "memcpy": {0: [("w", 2)], 1: [("r", 2)]}, "memmove": {0: [("w", 2)], 1: [("r", 2)]}, "CopyMemory": {0: [("w", 2)], 1: [("r", 2)]},
+    "RtlCopyMemory": {0: [("w", 2)], 1: [("r", 2)]}, "MoveMemory": {0: [("w", 2)], 1: [("r", 2)]},
+    "memset": {0: [("w", 2)]}, "FillMemory": {0: [("w", 1)]}, "ZeroMemory": {0: [("w", 1)]}, "RtlZeroMemory": {0: [("w", 1)]},
+    "memcmp": {0: [("r", 2)], 1: [("r", 2)]}, "_memicmp": {0: [("r", 2)], 1: [("r", 2)]},
+    "strncpy": {0: [("w", 2)], 1: [("nul_r", 2)]}, "_tcsncpy": {0: [("w", 2)], 1: [("nul_r", 2)]}, "lstrcpyn": {0: [("w", 2)], 1: [("nul_r", 2)]},
+    "strcpy": {0: [("nul_w", None)], 1: [("nul_r", None)]}, "lstrcpy": {0: [("nul_w", None)], 1: [("nul_r", None)]},
+    "_tcscpy": {0: [("nul_w", None)], 1: [("nul_r", None)]}, "wcscpy": {0: [("nul_w", None)], 1: [("nul_r", None)]},
+    "strcat": {0: [("nul_r", None), ("nul_w", None)], 1: [("nul_r", None)]}, "lstrcat": {0: [("nul_r", None), ("nul_w", None)], 1: [("nul_r", None)]},
+    "_tcscat": {0: [("nul_r", None), ("nul_w", None)], 1: [("nul_r", None)]},
+    "strncat": {0: [("nul_r", None), ("nul_w", None)], 1: [("nul_r", 2)]},
+    "strncmp": {0: [("nul_r", 2)], 1: [("nul_r", 2)]}, "_strnicmp": {0: [("nul_r", 2)], 1: [("nul_r", 2)]}, "strnicmp": {0: [("nul_r", 2)], 1: [("nul_r", 2)]},
+    "_tcsncmp": {0: [("nul_r", 2)], 1: [("nul_r", 2)]}, "strnlen": {0: [("nul_r", 1)]},
+}
+for _n in ("strlen", "lstrlen", "_tcslen", "wcslen", "atoi", "atol", "atof", "_atoi64", "_ttoi", "_ttol", "strtol", "strtoul", "strtod",
+           "strchr", "strrchr", "_tcschr", "strdup", "_strdup", "puts"):
+    _SX_LIB[_n] = {0: [("nul_r", None)]}
+for _n in ("strcmp", "_stricmp", "stricmp", "lstrcmp", "lstrcmpi", "_tcscmp", "_tcsicmp", "strstr", "_tcsstr", "strspn", "strcspn", "strpbrk"):
+    _SX_LIB[_n] = {0: [("nul_r", None)], 1: [("nul_r", None)]}
+_SX_PRINTF = {"sprintf": (0, 1), "wsprintf": (0, 1), "wsprintfA": (0, 1), "_stprintf": (0, 1), "swprintf": (0, 1),
+              "printf": (None, 0), "_tprintf": (None, 0), "TRACE": (None, 0), "fprintf": (None, 1), "sscanf": ("in", 1), "_stscanf": ("in", 1),
+              "_snprintf": ("n", 2), "snprintf": ("n", 2), "_sntprintf": ("n", 2)}   # 이름: (출력 버퍼 인자 또는 None/in/n, 서식 인자)
+
+
+def _fn_defs(ctx):
+    """(0.17.7) 패키지의 함수 정의 색인 {짧은 이름: [(파일, 블록)]}. 처음 필요할 때 한 번 만든다"""
+    if getattr(ctx, "_fn_def_idx", None) is None:
+        idx = {}
+        for r in ctx.store.q("SELECT path FROM files WHERE kind='source' AND status IN ('대상','읽기전용') ORDER BY path"):
+            try:
+                d = get_doc(ctx, r["path"])
+            except Exception:
+                continue
+            if not d.ok:
+                continue
+            for blk in d.get_blocks():
+                if blk["kind"] == "func":
+                    idx.setdefault(blk["name"].split("::")[-1], []).append((r["path"], blk))
+        ctx._fn_def_idx = idx
+    return ctx._fn_def_idx
+
+
+def _sx_params(s, blk):
+    """(0.17.7) 함수 머리의 인자 이름 목록(이름을 못 읽은 인자는 빈 글)"""
+    head = s[blk["head"]:blk["open"]]
+    cl = head.rfind(")")
+    if cl < 0:
+        return []
+    op, dep = cl, 0
+    while op >= 0:
+        if head[op] == ")":
+            dep += 1
+        elif head[op] == "(":
+            dep -= 1
+            if dep == 0:
+                break
+        op -= 1
+    out = []
+    for a, b in _sx_split(head, op + 1, cl):
+        p_ = re.sub(r"=.*$", "", head[a:b], flags=re.S)
+        p_ = re.sub(r"\[[^\]]*\]", "", p_)
+        ws = re.findall(r"[A-Za-z_]\w*", p_)
+        out.append(ws[-1] if len(ws) >= 2 else "")
+    return out
+
+
+def _back_open(s, pos, lo):
+    """(0.17.7) pos 앞에서 닫히지 않은 '(' 의 위치. 문장 경계(; { })를 만나면 -1"""
+    dep = 0
+    i = pos - 1
+    while i >= lo:
+        c = s[i]
+        if c in ")]":
+            dep += 1
+        elif c in "([":
+            if dep == 0:
+                return i if c == "(" else -1
+            dep -= 1
+        elif c in ";{}" and dep == 0:
+            return -1
+        i -= 1
+    return -1
+
+
+def _sx_len(txt, consts):
+    """(0.17.7) 길이 인자의 값(상수식, sizeof(기본 타입) 포함). 모르면 None"""
+    t_ = re.sub(r"\bsizeof\s*\(\s*(\w+)\s*\)", lambda q: str(_SX_SIZES.get(q.group(1), q.group(0))), txt)
+    return const_value(t_, consts)
+
+
+def _sx_fmt_convs(fmt):
+    """(0.17.7) 서식 글의 변환 목록 [(문자, 정밀도 또는 폭 또는 None)]. %% 는 건너뛴다"""
+    out = []
+    for m in re.finditer(r"%(%|[-+ #0]*(\*|\d+)?(?:\.(\*|\d+))?(?:hh|h|ll|l|L|I64|I32|w)?([a-zA-Z]))", fmt):
+        if m.group(1) == "%":
+            continue
+        if m.group(2) == "*":
+            out.append(("*", None))
+        if m.group(3) == "*":
+            out.append(("*", None))
+        out.append((m.group(4), int(m.group(3)) if (m.group(3) or "").isdigit() else (int(m.group(2)) if (m.group(2) or "").isdigit() else None)))
+    return out
+
+
+def _sx_lib_acts(d, name, i, args, consts, k, via):
+    """(0.17.7) 라이브러리 호출의 인자 i 로 넘긴 포인터(+k 바이트)의 쓰임"""
+    acts = []
+    if name in _SX_LIB:
+        for kind, li in _SX_LIB[name].get(i, []):
+            if kind in ("r", "w"):
+                ltxt = d.code[args[li][0]:args[li][1]] if li is not None and li < len(args) else ""
+                n = _sx_len(ltxt, consts) if ltxt else None
+                sm = re.match(r"^\s*sizeof\s*\(\s*(.+?)\s*\)\s*$", ltxt, re.S)
+                if n is None and sm and k == 0 and re.sub(r"\s+", "", sm.group(1)) == re.sub(r"\s+|^&", "", d.code[args[i][0]:args[i][1]]):
+                    n = "self"                                 # 길이가 그 칸 자신의 크기: memset(p, 0, sizeof(p)) — 판정에서 칸 크기로 본다
+                zero = (name in ("ZeroMemory", "RtlZeroMemory") or (name == "memset" and len(args) > 1 and const_value(d.code[args[1][0]:args[1][1]], consts) == 0))
+                acts.append({"kind": kind if n is not None else "unknown", "n": (n + k) if isinstance(n, int) else n, "zero": kind == "w" and zero,
+                             "via": via + ("(%s)" % " ".join(ltxt.split())[:30] if ltxt else "")})
+            elif kind == "nul_r":
+                n = _sx_len(d.code[args[li][0]:args[li][1]], consts) if li is not None and li < len(args) else None
+                acts.append({"kind": "nul_r", "n": (n + k) if n is not None else None, "via": via})
+            else:
+                acts.append({"kind": "nul_w", "n": None, "via": via})
+        return acts
+    out_i, fmt_i = _SX_PRINTF[name]
+    if i == out_i:
+        return [{"kind": "nul_w", "n": None, "via": via}]
+    if out_i == "n" and i == 0:
+        n = _sx_len(d.code[args[1][0]:args[1][1]], consts) if len(args) > 1 else None
+        return [{"kind": "w" if n is not None else "unknown", "n": (n + k) if n is not None else None, "via": via}]
+    if out_i == "in" and i == 0:
+        return [{"kind": "nul_r", "n": None, "via": via}]
+    if i <= fmt_i or fmt_i >= len(args):
+        return [{"kind": "unknown", "n": None, "via": via + "(서식 글)"}]
+    fm = re.match(r'\s*(?:L|_T\s*\(\s*)?"((?:[^"\\]|\\.)*)"', d.text[args[fmt_i][0]:args[fmt_i][1]])
+    if not fm:
+        return [{"kind": "unknown", "n": None, "via": via + "(서식이 문자열 상수가 아님)"}]
+    conv = _sx_fmt_convs(fm.group(1))
+    j = i - fmt_i - 1
+    if j >= len(conv):
+        return [{"kind": "unknown", "n": None, "via": via + "(서식과 인자 수가 다름)"}]
+    c, prec = conv[j]
+    if c in "sS":
+        if out_i == "in":                                      # sscanf 의 %s 출력: 폭이 있으면 폭+1(NUL) 바이트를 쓴다
+            return [{"kind": "w", "n": prec + 1 + k, "via": via}] if prec is not None else [{"kind": "nul_w", "n": None, "via": via + "(폭 없는 %s 출력)"}]
+        return [{"kind": "nul_r", "n": (prec + k) if prec is not None else None, "via": via}]
+    if c in "pn":
+        return [{"kind": "unknown", "n": None, "via": via + "(%%%s)" % c}]
+    return [{"kind": "unknown", "n": None, "via": via + "(%%%s 에 포인터를 넘김)" % c}]
+
+
+def _sx_expr_use(ctx, d, a, b, lo, hi, depth, seen, k=0, via="", maxd=None):
+    """(0.17.7) d.struct[a:b] 가 가리키는 바이트(+k)를 그 자리의 문맥(함수 lo..hi 안)이 어떻게 쓰는지.
+    돌려주는 값: [{"kind": r|w|nul_r|nul_w|keep|unknown|none, "n": 바이트 수(nul_r 은 상한, 없으면 None), "via": 경로}]"""
+    s, consts = d.struct, _sx_consts(ctx)
+    j = b
+    while j < len(s) and s[j] in " \t\r\n":
+        j += 1
+    if j < len(s) and s[j] == "[":                            # 한 바이트 접근: p[k] / p[i]
+        c = _match_fwd(s, j, "[", "]", 4000)
+        if c < 0:
+            return [{"kind": "unknown", "n": None, "via": via + "(첨자를 읽지 못함)"}]
+        it = " ".join(s[j + 1:c].split())
+        v = const_value(it, consts)
+        w_ = re.match(r"\s*(?:[-+*/%|&^]?=(?!=)|\+\+|--)", s[c + 1:c + 4])
+        if v is not None:
+            return [{"kind": "w" if w_ else "r", "n": v + 1 + k, "via": via + "[%d]" % v}]
+        if re.match(r"^[A-Za-z_]\w*$", it):                  # 첨자 변수를 정한 반복문: for (...; i < N ...; ...) 의 몸 안
+            for m in reversed(list(re.finditer(r"\bfor\s*\(", s[lo:a]))):
+                fo = lo + m.end() - 1
+                fc = _match_fwd(s, fo, "(", ")", 4000)
+                if fc < 0:
+                    continue
+                q = fc + 1
+                while q < len(s) and s[q] in " \t\r\n":
+                    q += 1
+                end_ = _match_fwd(s, q, "{", "}", 400000) if q < len(s) and s[q] == "{" else s.find(";", q)
+                if not (fc < a < end_):
+                    continue
+                parts = s[fo + 1:fc].split(";")
+                cond = parts[1] if len(parts) == 3 else ""
+                bm = re.search(r"(?<![\w$])%s\s*(<=?)\s*([^&|;]+)" % re.escape(it), cond)
+                if not bm:
+                    break
+                nv = const_value(bm.group(2).strip(), consts)
+                if nv is None:
+                    break
+                nv += 1 if bm.group(1) == "<=" else 0
+                nul = re.search(r"(?<![\w$])%s\s*\[\s*%s\s*\]" % (re.escape(" ".join(s[a:b].split())), re.escape(it)), cond) is not None
+                return [{"kind": "nul_r" if nul else ("w" if w_ else "r"), "n": nv + k, "via": via + "[%s<%d]" % (it, nv)}]
+        return [{"kind": "unknown", "n": None, "via": via + "[%s](첨자의 범위를 모름)" % it}]
+    p = a - 1
+    while p >= lo and s[p] in " \t\r\n":
+        p -= 1
+    prev = s[lo:p].rstrip()[-1:] if p >= lo else ";"           # 연산자 앞의 글자: 이름·닫는 괄호면 이항 연산(곱, 비트 and)이다
+    if p >= lo and s[p] == "*" and not re.match(r"[\w)\]]", prev or ";"):
+        w_ = re.match(r"\s*(?:[-+*/%|&^]?=(?!=)|\+\+|--)", s[j:j + 3])
+        return [{"kind": "w" if w_ else "r", "n": 1 + k, "via": via + "*"}]
+    if p >= lo and s[p] == "&" and (p - 1 < lo or s[p - 1] != "&") and not re.match(r"[\w)\]]", prev or ";"):
+        return _sx_expr_use(ctx, d, p, b, lo, hi, depth, seen, k, via, maxd)   # &p[i] 처럼 주소를 다시 딴 꼴: 같은 포인터
+    if re.search(r"\bsizeof\s*\(\s*$", s[max(lo, a - 24):a]):
+        return [{"kind": "none", "n": None, "via": via}]
+    op = _back_open(s, a, lo)
+    if op >= 0:                                                # 호출의 인자
+        nm = re.search(r"([A-Za-z_]\w*)\s*$", s[max(lo, op - 80):op])
+        cl = _match_fwd(s, op, "(", ")", 400000)
+        if nm and cl > 0 and nm.group(1) not in _CALL_SKIP:
+            name = nm.group(1)
+            args = _sx_split(s, op + 1, cl)
+            for i, (x0, y0) in enumerate(args):
+                if x0 <= a and b <= y0:
+                    ta, tb = _sx_trim(s, x0, y0)
+                    pre = s[ta:a]
+                    post = " ".join(s[b:tb].split())
+                    kk = 0
+                    if post:
+                        pm = re.match(r"^\+\s*(.+)$", post)
+                        kk = const_value(pm.group(1), consts) if pm else None
+                        if kk is None:
+                            return [{"kind": "unknown", "n": None, "via": via + "%s(인자 %d: %s)" % (name, i + 1, " ".join(s[ta:tb].split())[:40])}]
+                    if pre.strip() and not re.match(r"^\s*(?:\(\s*(?:const\s+)?(?:unsigned\s+)?(?:char|BYTE|TCHAR|void|LPSTR|LPCSTR|LPBYTE|LPVOID|LPCTSTR|LPTSTR)\s*\*?\s*\)\s*)*$", pre):
+                        return [{"kind": "unknown", "n": None, "via": via + "%s(인자 %d: %s)" % (name, i + 1, " ".join(s[ta:tb].split())[:40])}]
+                    tag = via + ("%s(인자 %d)" % (name, i + 1))
+                    if name in _SX_LIB or name in _SX_PRINTF:
+                        return _sx_lib_acts(d, name, i, args, consts, k + kk, tag)
+                    return _sx_call_acts(ctx, d, name, i, op, cl, lo, hi, depth, seen, k + kk, tag, maxd)
+            return [{"kind": "unknown", "n": None, "via": via + "%s(인자를 읽지 못함)" % name}]
+    st0 = max(s.rfind(";", lo, a), s.rfind("{", lo, a), s.rfind("}", lo, a)) + 1
+    st1 = s.find(";", b)
+    stmt = s[st0:st1 if st1 > 0 else b]
+    if re.match(r"^\s*return\s*$", s[st0:a]) and not s[b:st1].strip():
+        return [{"kind": "ret", "n": None, "k": k, "via": via + "return"}]
+    am = re.match(r"^\s*(?:[A-Za-z_][\w:<>\s]*?[\s*&]+)?\*?\s*([A-Za-z_]\w*)\s*=\s*$", s[st0:a])
+    if am and not s[b:st1].strip():                            # 다른 변수에 담음: 지역 포인터면 그 변수의 쓰임을 따라간다
+        x = am.group(1)
+        dc = find_decl(s, a, x)
+        if dc and dc.get("kind") == "local" and depth < (maxd or _SX_TRACE_DEPTH):
+            acts = []
+            for m in re.finditer(r"(?<![\w$.>])%s(?![\w$])" % re.escape(x), s[st1 + 1:hi] if st1 > 0 else ""):
+                q = st1 + 1 + m.start()
+                if re.match(r"\s*(?:[-+]?=(?!=)|\+\+|--)", s[q + len(x):q + len(x) + 3]):
+                    return acts + [{"kind": "unknown", "n": None, "via": via + "%s 를 옮김" % x}]
+                acts += _sx_expr_use(ctx, d, q, q + len(x), lo, hi, depth + 1, seen, k, via + "%s > " % x, maxd)
+                if len(acts) > 40:
+                    break
+            return acts or [{"kind": "none", "n": None, "via": via}]
+        return [{"kind": "keep", "n": None, "via": via + "%s 에 담음(지역 변수가 아님)" % x}]
+    if re.search(r"(?:==|!=)\s*$", s[st0:a]) or re.match(r"^\s*(?:==|!=)", s[b:b + 3]):
+        return [{"kind": "none", "n": None, "via": via}]
+    return [{"kind": "unknown", "n": None, "via": via + "(쓰임을 읽지 못함: %s)" % " ".join(stmt.split())[:50]}]
+
+
+def _sx_call_acts(ctx, d, name, i, op, cl, lo, hi, depth, seen, k, via, maxd=None):
+    """(0.17.7) 사용자 함수 name 의 인자 i 로 넘긴 포인터(+k): 소스가 있으면 그 인자를 따라간다. 돌려준 포인터는 호출한 자리의 쓰임을 다시 본다"""
+    defs = _fn_defs(ctx).get(name) or []
+    if not defs:
+        return [{"kind": "unknown", "n": None, "via": via + "(소스 없음)"}]
+    if depth >= (maxd or _SX_TRACE_DEPTH):
+        return [{"kind": "unknown", "n": None, "via": via + "(따라가는 깊이 %d 초과)" % (maxd or _SX_TRACE_DEPTH)}]
+    acts = []
+    for rel, blk in defs[:3]:
+        key = (rel, blk["head"], i)
+        if key in seen:
+            acts.append({"kind": "unknown", "n": None, "via": via + "(재귀)"})
+            continue
+        seen = seen | {key}
+        d2 = get_doc(ctx, rel)
+        s2 = d2.struct
+        ps = _sx_params(s2, blk)
+        if i >= len(ps) or not ps[i]:
+            acts.append({"kind": "unknown", "n": None, "via": via + "(인자 이름을 읽지 못함)"})
+            continue
+        pn = ps[i]
+        hits = 0
+        for m in re.compile(r"(?<![\w$.>])%s(?![\w$])" % re.escape(pn)).finditer(s2, blk["open"], blk["close"]):
+            q = m.start()
+            if re.match(r"\s*(?:[-+]?=(?!=)|\+\+|--)", s2[m.end():m.end() + 3]) or re.search(r"(?:\+\+|--)\s*$", s2[max(blk["open"], q - 3):q]):
+                acts.append({"kind": "unknown", "n": None, "via": via + " > %s: 인자 %s 를 옮김" % (name, pn)})
+                continue
+            hits += 1
+            sub = _sx_expr_use(ctx, d2, q, m.end(), blk["open"], blk["close"], depth + 1, seen, k, via + " > %s: " % name, maxd)
+            for x in sub:
+                if x["kind"] == "ret":                         # 받은 포인터를 돌려준다: 호출한 자리에서 그 반환값의 쓰임을 본다
+                    acts += _sx_expr_use(ctx, d, _call_start(d.struct, op), cl + 1, lo, hi, depth + 1, seen, x.get("k", k), via + " > %s 의 반환값 > " % name, maxd)
+                else:
+                    acts.append(x)
+            if len(acts) > 60:
+                break
+        if not hits:
+            acts.append({"kind": "none", "n": None, "via": via + " > %s: 인자를 쓰지 않음" % name})
+    return acts
+
+
+def _call_start(s, op):
+    """(0.17.7) 여는 괄호 op 앞의 호출 이름의 시작"""
+    i = op
+    while i > 0 and s[i - 1] in " \t":
+        i -= 1
+    while i > 0 and (s[i - 1].isalnum() or s[i - 1] in "_:"):
+        i -= 1
+    return i
+
+
+def _sx_judge(n, cap, acts_all, zeroed):
+    """(0.17.7) 배열(필드) n 의 한 칸(cap 바이트)을 넘긴 곳들의 쓰임 [(줄, 첨자, 쓰임)] 을 판정한다. 돌려주는 값: (막는 사유 [(줄, 글)], 근거 [dict])"""
+    blocked, evid = [], []
+    acts_all = [(l_, i_, dict(a_, n=cap) if a_.get("n") == "self" else a_) for l_, i_, a_ in acts_all]   # 칸 자신의 크기(sizeof(칸))
+    zeroed = zeroed or any(a_.get("zero") and isinstance(a_["n"], int) and a_["n"] >= cap for _l, _i, a_ in acts_all)   # 칸 전체를 0 으로 지움
+    writes = [a_ for _l, _i, a_ in acts_all if a_["kind"] in ("w", "nul_w") and not (a_.get("zero") and isinstance(a_["n"], int) and a_["n"] >= cap)]
+    unk = [a_ for _l, _i, a_ in acts_all if a_["kind"] == "unknown"]
+    term = (bool(writes) or zeroed) and not unk and all(a_["kind"] == "nul_w" or (zeroed and a_["n"] is not None and a_["n"] < cap) for a_ in writes)
+    if term:
+        why_t = "칸 안의 NUL: " + ("끝에 NUL 을 쓰는 쓰기만 있음" if writes and all(a_["kind"] == "nul_w" for a_ in writes) else "0 으로 지운 뒤 칸보다 짧게만 씀")
+    else:
+        full = sorted({"%s %d바이트" % (a_["via"], a_["n"]) for a_ in writes if a_["kind"] == "w" and a_["n"] is not None and a_["n"] >= cap})
+        why_t = "칸 안의 NUL 근거 없음(" + (", ".join(full) or ("추적하지 못한 쓰임이 있음" if unk else ("쓰는 곳이 없음" if not writes else "0 으로 지우지 않음"))) + ")"
+    for line, idx, a_ in acts_all:
+        bad = ""
+        if a_["kind"] in ("r", "w") and a_["n"] is not None and a_["n"] > cap:
+            bad = "%s[%s] 은 한 칸 %d바이트인데 %s 이(가) %d바이트를 %s" % (n, idx, cap, a_["via"], a_["n"], "읽음" if a_["kind"] == "r" else "씀")
+        elif a_["kind"] == "nul_r" and (a_["n"] is None or a_["n"] > cap) and not term:
+            bad = "%s[%s] 은 한 칸 %d바이트인데 %s 이(가) 문자열 끝(NUL)까지 %s 읽음. %s" % (
+                n, idx, cap, a_["via"], "최대 %d바이트를" % a_["n"] if a_["n"] is not None else "길이 제한 없이", why_t)
+        elif a_["kind"] == "keep":
+            bad = "%s[%s] 의 포인터를 보관함(%s). 나중에 몇 바이트를 읽는지 알 수 없음" % (n, idx, a_["via"])
+        evid.append({"line": line, "name": n, "idx": idx, "cap": cap, "kind": a_["kind"], "n": a_["n"], "via": a_["via"],
+                     "verdict": "위험" if bad else ("추적 못함" if a_["kind"] == "unknown" else "범위 안")})
+        if bad:
+            blocked.append((line, "배치가 바뀌면 다른 필드를 읽게 됨: " + bad))
+    return list(OrderedDict.fromkeys(blocked)), evid
+
+
+def _sx_row_safety(ctx, d, blk, by_name, sites, consts, maxd=None):
+    """(0.17.7) 묶음의 배열마다 한 칸(행)을 넘긴 곳의 쓰임을 따라가 판정한다. 돌려주는 값: (막는 사유 [(줄, 글)], 근거 [dict])
+    막는 경우: 한 칸보다 더 읽거나 씀 / 칸 안에 NUL 이 있다는 근거 없이 문자열 끝까지 읽음 / 포인터를 보관함. 추적하지 못한 곳은 근거에만 적는다."""
+    blocked, evid = [], []
+    for n, arr in by_name.items():
+        if len(arr["dims"]) < 2 or _sx_base_size(arr["type"]) != 1:
+            continue                                           # 글자(1바이트) 행만 본다. 다른 타입의 행은 이전 검사(행보다 긴 길이)만 한다
+        cap = 1
+        for dim in arr["dims"][1:]:
+            v = const_value(dim, consts)
+            cap = None if (cap is None or v is None) else cap * v
+        if cap is None:
+            continue
+        acts_all = []
+        for x in sites.get(n, []):
+            if x["cls"] != "sub":
+                continue
+            try:
+                acts = _sx_expr_use(ctx, d, x["a"], x["b"], blk["open"], blk["close"], 0, frozenset(), maxd=maxd)
+            except Exception as e:                             # 따라가다 실패: 추적하지 못한 것으로 둔다(막지 않는다)
+                acts = [{"kind": "unknown", "n": None, "via": "(분석 오류 %s)" % type(e).__name__}]
+            acts_all += [(x["line"], x["idx"], a_) for a_ in acts]
+        zeroed = any(x["cls"] == "zero" for x in sites.get(n, [])) or bool(arr.get("init") and _SX_ZERO_INIT.match(" ".join(arr["init"].split())))
+        b_, e_ = _sx_judge(n, cap, acts_all, zeroed)
+        blocked += b_
+        evid += e_
+    return list(OrderedDict.fromkeys(blocked)), evid
+
+
+def _rg_check_merged(ctx, grp, maxd=None):
+    """(0.17.7) 병합한 결과에서 묶음 grp 의 계약을 본다: 같은 레코드·필드(var[i].이름)를 칸 안에서 쓰는가, 옛 배열 이름이 남았는가, 접근 수가 맞는가.
+    절대 위치(오프셋)는 견주지 않는다(구조체화는 배치를 일부러 바꾼다). 돌려주는 값: {"risk": [글], "untraced": [글], "contract": [글]}"""
+    out = {"risk": [], "untraced": [], "contract": []}
+    rel = grp["rel"]
+    d0 = get_doc(ctx, rel)
+    _d, text, _bad = build_merged(ctx, rel)
+    dm = make_doc(rel, encode_work(d0, text))
+    s = dm.struct
+    blks = [b for b in dm.get_blocks() if b["kind"] == "func" and b["name"] == grp["func"]]
+    blk = next((b for b in blks if re.search(r"\bstruct\s+%s\b" % re.escape(grp["tag"]), s[b["open"]:b["close"]])), None)
+    if blk is None:
+        out["contract"].append("%s() 에서 묶음의 구조체 정의(struct %s)를 찾지 못함" % (grp["func"], grp["tag"]))
+        return out
+    lo, hi = blk["open"], blk["close"]
+    dm_ = re.search(r"\bstruct\s+%s\s*\{" % re.escape(grp["tag"]), s[lo:hi])
+    de = _match_fwd(s, lo + dm_.end() - 1, "{", "}", 400000) if dm_ else -1
+    defspan = (lo + dm_.start(), de + 1) if dm_ and de > 0 else (lo, lo)
+    zeroed = re.search(r"\b%s\s*\[[^\]]*\]\s*=\s*\{\s*0\s*\}" % re.escape(grp["var"]), s[lo:hi]) is not None \
+        or re.search(r"\b(?:memset|ZeroMemory)\s*\(\s*&?\s*%s\s*," % re.escape(grp["var"]), s[lo:hi]) is not None
+    rx = re.compile(r"(?<![\w$.>])%s\s*\[" % re.escape(grp["var"]))
+    for n in grp["names"]:
+        old = [m.start() for m in re.finditer(r"(?<![\w$.>])%s(?![\w$])" % re.escape(n), s[lo:hi]) if not (defspan[0] <= lo + m.start() < defspan[1])]
+        if old:
+            out["contract"].append("옛 배열 이름 %s 이(가) %d곳 남음(줄 %s)" % (n, len(old), ", ".join(str(dm.line_of(lo + x)) for x in old[:6])))
+    cnt = collections.Counter()
+    acts_by = {}
+    for m in rx.finditer(s, lo, hi):
+        c = _match_fwd(s, m.end() - 1, "[", "]", 4000)
+        if c < 0:
+            continue
+        fm = re.match(r"\s*\.\s*([A-Za-z_]\w*)", s[c + 1:c + 80])
+        if not fm or fm.group(1) not in grp["names"]:
+            continue
+        n = fm.group(1)
+        cnt[n] += 1
+        b = c + 1 + fm.end()
+        cap = (grp.get("caps") or {}).get(n)
+        if not cap or re.search(r"\bsizeof\s*\(\s*$", s[max(lo, m.start() - 24):m.start()]):
+            continue
+        try:
+            acts = _sx_expr_use(ctx, dm, m.start(), b, lo, hi, 0, frozenset(), maxd=maxd)
+        except Exception as e:
+            acts = [{"kind": "unknown", "n": None, "via": "(분석 오류 %s)" % type(e).__name__}]
+        idx = " ".join(s[m.end():c].split())
+        acts_by.setdefault(n, []).extend((dm.line_of(m.start()), idx, a_) for a_ in acts)
+    for n in grp["names"]:
+        want = (grp.get("subs") or {}).get(n)
+        if want is not None and cnt[n] < want:
+            out["contract"].append("레코드·필드 접근 %s[..].%s 이(가) %d곳(예상 %d곳)" % (grp["var"], n, cnt[n], want))
+        if n in acts_by and (grp.get("caps") or {}).get(n):
+            b_, e_ = _sx_judge("%s[..].%s" % (grp["var"], n), grp["caps"][n], acts_by[n], zeroed)
+            out["risk"] += ["%d번째 줄: %s" % x for x in b_]
+            out["untraced"] += ["%d줄 %s" % (e["line"], e["via"]) for e in e_ if e["verdict"] == "추적 못함"]
+    return out
+
+
 def _sx_line_comment(d, b):
     """문장 끝(b) 뒤, 같은 줄에 있는 주석의 글. 그 줄에서 끝나는 주석 하나일 때만 돌려준다(여러 줄 주석의 첫 줄이면 빈 글)."""
     le = d.text.find("\n", b)
@@ -12762,6 +13185,11 @@ def _sx_plan_group(ctx, d, blk, blocks, arrs, sites, dup_names, opts):
                 val = const_value(re.sub(r"\bsizeof\s*\(\s*(\w+)\s*\)", lambda q: str(_SX_SIZES.get(q.group(1), q.group(0))), ln), consts)
                 if whole or (val is not None and row is not None and val > row):
                     blocked.append((x["line"], "행 하나(%s)에 행보다 긴 길이를 줌. 배열 전체를 이어진 메모리로 다루는 문장이라 묶으면 동작이 달라진다" % n))
+    try:                                                       # (0.17.7) 한 칸을 넘겨받은 곳이 몇 바이트를 읽고 쓰는지 따라간다(배치가 바뀌면 다른 필드를 읽게 되는 묶음만 막는다)
+        sb_, g["safety"] = _sx_row_safety(ctx, d, blk, by_name, sites, consts)
+        blocked += sb_
+    except Exception as e:
+        g["safety"] = [{"line": g["line"], "name": "", "idx": "", "cap": 0, "kind": "unknown", "n": None, "via": "(분석 오류 %s: %s)" % (type(e).__name__, e), "verdict": "추적 못함"}]
     zero.sort(key=lambda x: x["a"])
     clusters = []
     name_rx = re.compile(r"(?<!\w)(?:%s)(?!\w)" % "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True)))
@@ -13995,6 +14423,7 @@ def _sx_request(ctx, ft, files):
         ce = st.x(sql_e, (rel, "snapshot", a, b, d.text[a:b], after, "request", ft["id"], str(cur.lastrowid), 1, "accepted", note[:300]))
         cats[str(ce.lastrowid)] = cat
         spans_of(rel).append((a, b))
+        return ce.lastrowid, cur.lastrowid                     # (0.17.7) 묶음별 수정 id 를 모은다(사후 검토·최종 계약 검사가 묶음 단위로 본다)
 
     def manual(rel, a, line, title, detail, note):
         st.x(sql_i, (rel, a, a, line, "request", ft["id"], "T3", 0, title, detail[:300], None, 0, "manual", note[:600]))
@@ -14228,6 +14657,7 @@ def _sx_request(ctx, ft, files):
         st.set_meta("sx_llm_fix", llm_meta)                   # sLLM 에 맡긴 접근: 지침(_sx_fix_guidance)과 답의 검사(_sx_llm_check)가 쓴다
     else:
         opts, renamed = {"var_name": ft.get("var_name"), "struct_name": ft.get("struct_name")}, {}
+        rg_groups = stat.setdefault("groups", [])               # (0.17.7) 묶음별: 수정 id, 이슈 id, 안전성 근거(최종 계약 검사와 사후 검토가 쓴다)
         for g in res["groups"]:
             names = [x["name"] for x in g["arrays"]]
             bump("base", "묶음")
@@ -14291,11 +14721,27 @@ def _sx_request(ctx, ft, files):
                 g["result"] = "바꿀 수 있음(요청의 apply 가 꺼져 있어 바꾸지 않음)"
                 continue
             title = "요청사항: 병렬 배열 %d개(%s)를 구조체의 배열 %s 로" % (len(names), ", ".join(names), g["var"])
+            eids, iids = [], []
             for a, b, new, what in g["edits"]:
-                put(g["rel"], d, a, b, new, "%s(%s)" % (title, what), "레코드 번호는 그대로이고 배열 이름이 필드가 된다. 메모리 배치는 달라진다(배열별 -> 레코드별)")
+                ei, ii = put(g["rel"], d, a, b, new, "%s(%s)" % (title, what), "레코드 번호는 그대로이고 배열 이름이 필드가 된다. 메모리 배치는 달라진다(배열별 -> 레코드별)")
+                eids.append(ei)
+                iids.append(ii)
                 bump("done", what)
             bump("done", "묶음")
             g["result"] = "바꿈"
+            caps = {}
+            for x in g["arrays"]:                              # 필드(배열 이름)마다 한 칸의 크기
+                cap = _sx_base_size(x["type"])
+                for dim in x["dims"][1:]:
+                    v = const_value(dim, _sx_consts(ctx))
+                    cap = None if (cap is None or v is None) else cap * v
+                caps[x["name"]] = cap
+            sev = g.get("safety") or []
+            rg_groups.append({"rel": g["rel"], "func": g["func"], "line": g["line"], "var": g["var"], "tag": g["tag"], "names": names,
+                              "caps": caps, "subs": {n: sum(1 for x in g["sites"][n] if x["cls"] in ("sub", "sizeof")) for n in names},
+                              "edit_ids": eids, "issue_ids": iids,
+                              "safety": {"범위 안": sum(1 for e in sev if e["verdict"] == "범위 안"), "추적 못함": sum(1 for e in sev if e["verdict"] == "추적 못함"),
+                                         "untraced": sorted({"%d줄 %s: %s" % (e["line"], e["name"], e["via"]) for e in sev if e["verdict"] == "추적 못함"})[:10]}})
     st.set_meta("sx_edit_cat", cats)
     st.commit()
     LOG5.info("요청 %s (%s): 기준 %s / 대상 %s / 규칙으로 바꿈 %s / 바꾸지 않음 %s"
@@ -16675,6 +17121,66 @@ def _requests_finalize(ctx):
         st.commit()
 
 
+def _rg_contract_check(ctx, c):
+    """(0.17.7) 병렬 배열 묶음(record_group) 요청의 최종 계약 검사(병합·검증 뒤). 묶음마다:
+      (1) 묶음의 수정(선언, 초기화, 사용처)이 모두 남았는가. 일부만 남았으면 결과가 깨지므로 묶음째 뺀다
+      (2) 같은 레코드·필드(var[i].이름)를 칸 안에서 쓰는가(_rg_check_merged). 코드로 위험이 확인되면 묶음째 뺀다
+      (3) 옛 배열 이름이 남지 않았고 레코드·필드 접근 수가 예상과 같은가(어긋나면 경고)
+    절대 위치는 견주지 않는다(구조체화는 메모리 배치를 일부러 바꾼다). 돌려주는 값: 계약(c)을 바꿨는가"""
+    st = ctx.store
+    problems, notes, changed = [], [], False
+    for g in (c.get("sx") or {}).get("groups") or []:
+        tag = "%s %s() 묶음(%s)" % (g["rel"], g["func"], ", ".join(g["names"]))
+        ids = [int(x) for x in g.get("edit_ids") or []]
+        if not ids:
+            continue
+        stv = [st.one("SELECT status FROM edits WHERE id=?", (i,)) for i in ids]
+        live = sum(1 for x in stv if x in _LIVE)
+        if g.get("excluded"):
+            if live:
+                problems.append("%s: 뺀 묶음의 수정 %d건이 남음" % (tag, live))
+            else:
+                notes.append("%s: 사후 검토에서 코드로 위험을 확인해 뺌" % tag)
+            continue
+        if live == 0:
+            problems.append("%s: 묶음의 수정 %d건이 모두 병합·검증에서 빠짐" % (tag, len(ids)))
+            continue
+        if live < len(ids):
+            why = "묶음의 수정 %d건 중 %d건만 남음(병합·검증에서 일부가 빠져 결과가 깨짐)" % (len(ids), live)
+            _rg_exclude(ctx, c["id"], g, why)
+            g["excluded"] = why[:400]                           # 부르는 쪽이 계약 목록을 다시 저장해도 남게
+            problems.append("%s: %s. 묶음째 뺌" % (tag, why))
+            changed = True
+            continue
+        try:
+            r = _rg_check_merged(ctx, g)
+        except Exception as e:
+            problems.append("%s: 최종 계약을 확인하지 못함(%s)" % (tag, type(e).__name__))
+            continue
+        if r["risk"]:
+            why = "최종 계약 검사: " + "; ".join(r["risk"][:3])
+            _rg_exclude(ctx, c["id"], g, why)
+            g["excluded"] = why[:400]                           # 부르는 쪽이 계약 목록을 다시 저장해도 남게
+            problems.append("%s: %s. 묶음째 뺌" % (tag, why))
+            changed = True
+            continue
+        if r["contract"]:
+            problems.append("%s: %s" % (tag, "; ".join(r["contract"][:4])))
+        else:
+            notes.append("%s: 수정 %d건 유지, 레코드·필드 접근이 칸 안%s" % (tag, len(ids), (" (추적 못함 %d곳)" % len(r["untraced"])) if r["untraced"] else ""))
+    st.x("INSERT INTO verifications(path,level,result,detail) VALUES(?,?,?,?)",
+         ("(요청 %s)" % c["id"], "E4", "불합격" if problems else "통과", ("; ".join(problems) or "; ".join(notes) or "확인할 묶음 없음")[:1000]))
+    if problems:
+        c["broken"] = "; ".join(problems)[:600]
+        LOG8.error("요청 %s(병렬 배열 묶음)의 결과가 계약과 어긋납니다: %s" % (c["id"], c["broken"]))
+        st.x("INSERT INTO issues(path,start,end,line,source,rule_id,tier,llm,title,detail,review,status,note) "
+             "VALUES('',0,0,0,'request',?,'T3',0,?,?,0,'manual',?)",
+             (c["id"], "요청사항: 병렬 배열 묶음의 최종 계약 검사가 어긋남", c["broken"][:300], "뺀 묶음은 원래 코드다. 남은 경고는 diff 와 사용처를 보고 사람이 확인한다"))
+        return True
+    LOG8.info("요청 %s: 병렬 배열 묶음의 최종 계약 검사 통과(%s)" % (c["id"], "; ".join(notes)[:200] or "묶음 없음"))
+    return changed
+
+
 def _requests_check(ctx):
     """검증(S8) 끝에서 부른다. 적용한 계약 요청마다 두 가지를 본다(요구사항 E4).
       (1) 병합이나 검증에서 빠진 수정이 있는가  (2) 옛 접근 꼴(이름[..])이 예상보다 많이 남았는가
@@ -16683,6 +17189,9 @@ def _requests_check(ctx):
     cons = st.get_meta("contracts", []) or []
     touched = False
     for c in cons:
+        if c.get("type") == "record_group" and c.get("applied") and not c.get("held"):
+            touched = _rg_contract_check(ctx, c) or touched   # (0.17.7) 병렬 배열 묶음의 최종 계약 검사
+            continue
         if c.get("type") != "array_to_struct" or not c.get("applied") or c.get("held"):
             continue                              # 대기 중이라 결과에서 빼 둔 요청은 확인할 것이 없다
         problems = []
@@ -21444,6 +21953,69 @@ def _post_keep_rest(ctx, t, errs_by_edit, msgs, why):
     return True
 
 
+def _rg_groups_by_edit(ctx):
+    """(0.17.7) 수정 id -> (계약 id, 묶음 열쇠, 묶음). 병렬 배열 묶음(record_group)의 수정만"""
+    out = {}
+    for c in ctx.store.get_meta("contracts", []) or []:
+        if c.get("type") != "record_group":
+            continue
+        for k, g in enumerate((c.get("sx") or {}).get("groups") or []):
+            for eid in g.get("edit_ids") or []:
+                out[eid] = (c["id"], (c["id"], k), g)
+    return out
+
+
+def _rg_exclude(ctx, cid, g, why):
+    """(0.17.7) 묶음 g 의 수정(선언, 초기화, 사용처)을 함께 반영에서 뺀다. 결과본을 다시 만들고, 계약에 뺀 사유를 적는다"""
+    st = ctx.store
+    ids = [int(x) for x in g.get("edit_ids") or []]
+    if not ids:
+        return
+    st.x("UPDATE edits SET status='rejected', note=? WHERE id IN (%s)" % ",".join(str(i) for i in ids), (("묶음 제외(코드로 확인한 위험): " + why)[:600],))
+    for iid in g.get("issue_ids") or []:
+        st.x("UPDATE issues SET status='manual', note=? WHERE id=?", (("병렬 배열 묶음(%s)을 반영에서 뺌. 코드로 확인한 위험: %s" % (", ".join(g["names"]), why))[:600], iid))
+    d, text, _bad = build_merged(ctx, g["rel"])
+    if not write_merged(ctx, g["rel"], d, text):
+        st.x("UPDATE files SET status='변경없음' WHERE path=? AND status IN ('변경됨','부분수정')", (g["rel"],))
+    cons = st.get_meta("contracts", []) or []
+    for c in cons:
+        if c.get("id") == cid:
+            for g2 in (c.get("sx") or {}).get("groups") or []:
+                if g2.get("edit_ids") == g.get("edit_ids"):
+                    g2["excluded"] = why[:400]
+    st.set_meta("contracts", cons)
+    st.commit()
+
+
+def _rg_post_flag(ctx, ent, msgs, stat):
+    """(0.17.7) 사후 검토가 묶음의 수정을 지적함: 병합한 결과로 그 묶음의 쓰임을 더 깊이(따라가는 깊이 2배) 따라가
+    코드로 위험(칸보다 더 읽거나 씀, NUL 근거 없는 문자열 읽기, 포인터 보관)이 확인되면 묶음째 뺀다. 확인되지 않으면 두고 의견만 남긴다(모든 지적을 기각하지도, 받지도 않는다)."""
+    st = ctx.store
+    cid, _key, g = ent
+    try:
+        r = _rg_check_merged(ctx, g, maxd=_SX_TRACE_DEPTH * 2)
+    except Exception as e:
+        r = {"risk": [], "untraced": ["(분석 오류 %s: %s)" % (type(e).__name__, e)], "contract": []}
+    opinion = "; ".join(msgs)[:300]
+    stat["rule_flag"] += 1
+    if r["risk"]:
+        why = "; ".join(r["risk"][:3]) + " / sLLM 재검토 의견: " + opinion
+        _rg_exclude(ctx, cid, g, why)
+        stat["group_excluded"] = stat.get("group_excluded", 0) + 1
+        LOG6.warn("사후 검토가 지적한 병렬 배열 묶음(%s %s(): %s)을 코드로 확인해 반영에서 뺌: %s" % (g["rel"], g["func"], ", ".join(g["names"]), r["risk"][0][:160]))
+        return
+    stat["group_kept"] = stat.get("group_kept", 0) + 1
+    basis = ("따라간 쓰임이 모두 칸 안" if not r["untraced"] else "칸 밖 쓰임은 찾지 못함, 추적하지 못한 곳 %d곳(%s)" % (len(r["untraced"]), "; ".join(r["untraced"][:3])))
+    for eid in g.get("edit_ids") or []:
+        row = st.q("SELECT note FROM edits WHERE id=?", (eid,))
+        note = (row[0]["note"] if row else "") or ""
+        if "sLLM 재검토 의견" not in note:
+            st.x("UPDATE edits SET review=1, note=? WHERE id=?", (((note + "; " if note else "") + "sLLM 재검토 의견(코드로 확인되지 않아 수정은 둠: %s): %s" % (basis, opinion))[:600], eid))
+    for iid in g.get("issue_ids") or []:
+        st.x("UPDATE issues SET status='manual', note=? WHERE id=?",
+             (("병렬 배열 묶음 수정은 넣었음. 수정 뒤 검사(sLLM)가 문제를 지적했으나 코드로는 확인되지 않음(%s). 의견: %s" % (basis, opinion))[:600], iid))
+
+
 def _post_check(ctx, all_tasks):
     """수정 뒤 검사(고정 로직). 이번에 끝난 sLLM 작업의 수정을 병합한 결과로 검사하고, 걸린 작업은 오류를 붙여 다시 보낸다.
     검사: 컴파일할 수 있는 파일은 cl 로(새 오류만), 할 수 없는 파일은 --post-check true 일 때 sLLM 재검토로.
@@ -21502,11 +22074,18 @@ def _post_check(ctx, all_tasks):
     if not errs_by_edit:
         return []
     retry, by_task = [], {}
+    rg_of, rg_done = _rg_groups_by_edit(ctx), set()
     for eid, msgs in errs_by_edit.items():
-        row = st.q("SELECT id, origin, ref, issue_ids, note FROM edits WHERE id=?", (eid,))
+        row = st.q("SELECT id, origin, ref, issue_ids, note, status FROM edits WHERE id=?", (eid,))
         if not row:
             continue
         e = row[0]
+        if e["origin"] != "llm" and eid in rg_of:              # (0.17.7) 병렬 배열 묶음의 수정: 지적을 코드로 확인해 묶음째 빼거나, 확인되지 않으면 두고 의견만 남긴다
+            key = rg_of[eid][1]
+            if key not in rg_done:
+                rg_done.add(key)
+                _rg_post_flag(ctx, rg_of[eid], msgs, stat)
+            continue
         if e["origin"] != "llm":                               # 규칙·요청사항 수정: 같은 입력이면 같은 결과라 다시 시킬 수 없다. 의견을 남긴다
             stat["rule_flag"] += 1
             note = (e["note"] or "")
@@ -21684,7 +22263,8 @@ def _impact_finish(ctx):
                                                           ("; " + "; ".join(ps["review_skip"][:3])) if ps["review_skip"] else ""),
           "- 재시도(고정 %d회): 보낸 작업 %d건, 재시도로 고친 것 %d건, 재시도 뒤에도 실패한 것 %d건(그 가운데 원인 수정만 빼고 나머지를 둔 것 %d건)"
           % (POST_RETRY_ROUNDS, ps["retried"], n_retry_ok, ps["failed"], ps.get("kept_rest", 0)),
-          "- 규칙·요청사항 수정에 문제가 지적된 것: %d건(수정은 넣고 수동 검토로)" % ps["rule_flag"],
+          "- 규칙·요청사항 수정에 문제가 지적된 것: %d건(수정은 넣고 수동 검토로. 병렬 배열 묶음은 코드로 위험을 확인해 묶음째 뺀 것 %d, 확인되지 않아 둔 것 %d)"
+          % (ps["rule_flag"], ps.get("group_excluded", 0), ps.get("group_kept", 0)),
           "- 인자 수 정합 검사(0.11.2): 맞지 않아 뺀 sLLM 수정 %d건" % len(getattr(ctx, "_arity_rejected", []) or [])]
     for w in (getattr(ctx, "_arity_rejected", []) or [])[:20]:
         L.append("  - " + w[:300])
@@ -22280,6 +22860,11 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
     n_open = st.one("SELECT COUNT(*) FROM issues WHERE tier='T3' AND llm=1 AND status='open'")
     if not n_open:
         _explain_no_calls(ctx, n_off)
+        if post_check_on(ctx) and llm.get("endpoint") and not ctx.opts.get("no_llm"):   # (0.17.7) 보낼 작업이 없어도 규칙·요청사항 수정의 재검토는 한다
+            try:
+                _post_check(ctx, {})
+            except Exception as ex:
+                LOG6.warn("수정 뒤 재검토를 하지 못함(%s: %s)" % (type(ex).__name__, ex))
         return
     skip = ""
     if ctx.opts.get("no_llm"):
