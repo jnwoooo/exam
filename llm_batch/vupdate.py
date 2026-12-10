@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.17.7"
+VERSION = "0.17.8"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -12779,16 +12779,22 @@ def _sx_len(txt, consts):
 
 
 def _sx_fmt_convs(fmt):
-    """(0.17.7) 서식 글의 변환 목록 [(문자, 정밀도 또는 폭 또는 None)]. %% 는 건너뛴다"""
+    """(0.17.7, 0.17.8) 서식 글의 변환 목록 [(문자, 폭, 정밀도)]. %% 는 건너뛴다. '*' 로 받는 폭·정밀도는 인자를 하나씩 먹으므로 ("*", None, None) 을 먼저 넣는다.
+    (0.17.8) 폭과 정밀도를 나눈다: printf 의 %Ns 에서 N 은 최소 출력 폭이라 문자열을 끝(NUL)까지 읽는다. 읽는 상한은 정밀도(%.Ns)뿐이다.
+    scanf 의 %Ns 에서 N 은 읽어 쓸 최대 글자 수(폭)다. 폭·정밀도가 '*' 면 "*" 로 둔다."""
     out = []
-    for m in re.finditer(r"%(%|[-+ #0]*(\*|\d+)?(?:\.(\*|\d+))?(?:hh|h|ll|l|L|I64|I32|w)?([a-zA-Z]))", fmt):
+    for m in re.finditer(r"%(%|[-+ #0]*(\*|\d+)?(?:\.(\*|\d*))?(?:hh|h|ll|l|L|I64|I32|w)?([a-zA-Z]))", fmt):
         if m.group(1) == "%":
             continue
         if m.group(2) == "*":
-            out.append(("*", None))
+            out.append(("*", None, None))
         if m.group(3) == "*":
-            out.append(("*", None))
-        out.append((m.group(4), int(m.group(3)) if (m.group(3) or "").isdigit() else (int(m.group(2)) if (m.group(2) or "").isdigit() else None)))
+            out.append(("*", None, None))
+        w_ = m.group(2)
+        p_ = m.group(3)
+        width = int(w_) if (w_ or "").isdigit() else ("*" if w_ == "*" else None)
+        prec = (int(p_) if p_.isdigit() else ("*" if p_ == "*" else 0)) if p_ is not None else None   # '%.s' 는 정밀도 0
+        out.append((m.group(4), width, prec))
     return out
 
 
@@ -12829,11 +12835,18 @@ def _sx_lib_acts(d, name, i, args, consts, k, via):
     j = i - fmt_i - 1
     if j >= len(conv):
         return [{"kind": "unknown", "n": None, "via": via + "(서식과 인자 수가 다름)"}]
-    c, prec = conv[j]
+    c, width, prec = conv[j]
     if c in "sS":
-        if out_i == "in":                                      # sscanf 의 %s 출력: 폭이 있으면 폭+1(NUL) 바이트를 쓴다
-            return [{"kind": "w", "n": prec + 1 + k, "via": via}] if prec is not None else [{"kind": "nul_w", "n": None, "via": via + "(폭 없는 %s 출력)"}]
-        return [{"kind": "nul_r", "n": (prec + k) if prec is not None else None, "via": via}]
+        if out_i == "in":                                      # sscanf 의 %Ns 출력: 폭 N 은 읽어 쓸 최대 글자 수라 N+1(NUL) 바이트를 쓴다
+            if isinstance(width, int):                         # 끝에 NUL 을 쓴다(최대 N+1 바이트)
+                return [{"kind": "nul_w", "n": width + 1 + k, "via": via + "(%%%ds)" % width}]
+            return [{"kind": "nul_w", "n": None, "via": via + "(폭 없는 %s 출력)"}]
+        if prec == "*":                                        # (0.17.8) %.*s: 정밀도는 바로 앞 인자의 값
+            pv = const_value(d.code[args[i - 1][0]:args[i - 1][1]], consts) if i >= 1 else None
+            return [{"kind": "nul_r", "n": (pv + k) if isinstance(pv, int) else None, "via": via + "(%.*s)"}]
+        if isinstance(prec, int):                              # %.Ns: 끝(NUL) 또는 N 바이트 가운데 먼저 오는 곳까지 읽는다
+            return [{"kind": "nul_r", "n": prec + k, "via": via + "(%%.%ds)" % prec}]
+        return [{"kind": "nul_r", "n": None, "via": via + (("(%%%ss: 폭은 최소 출력 폭이라 읽는 상한이 아님)" % width) if width is not None else "")}]   # %s, %Ns: 끝까지 읽는다
     if c in "pn":
         return [{"kind": "unknown", "n": None, "via": via + "(%%%s)" % c}]
     return [{"kind": "unknown", "n": None, "via": via + "(%%%s 에 포인터를 넘김)" % c}]
@@ -12991,26 +13004,78 @@ def _call_start(s, op):
     return i
 
 
-def _sx_judge(n, cap, acts_all, zeroed):
-    """(0.17.7) 배열(필드) n 의 한 칸(cap 바이트)을 넘긴 곳들의 쓰임 [(줄, 첨자, 쓰임)] 을 판정한다. 돌려주는 값: (막는 사유 [(줄, 글)], 근거 [dict])"""
+def _sx_before(s, lo, ev, rd):
+    """(0.17.8) ev 위치의 문장(0 으로 지우기, NUL 을 쓰는 쓰기)이 rd 위치의 읽기보다 먼저 늘 실행된다고 볼 수 있는가.
+    글 순서로 앞서야 하고(뒤에 있는 지우기·쓰기는 앞선 읽기의 근거가 아니다), rd 를 품지 않는 if/else/switch/while/do/case 블록
+    또는 중괄호 없는 if/else 문 안에 있으면 실행이 보장되지 않아 근거로 쓰지 않는다. for 반복문 안은 행 전체를 도는 것으로 보고 쓴다."""
+    if ev < 0:
+        return True                                            # 선언의 0 초기화: 늘 먼저
+    if ev >= rd:
+        return False
+    i, dep = ev - 1, 0
+    while i >= lo:                                             # ev 를 품는 블록을 바깥쪽으로 훑는다
+        c = s[i]
+        if c == "}":
+            dep += 1
+        elif c == "{":
+            if dep == 0:
+                close = _match_fwd(s, i, "{", "}", 400000)
+                if close < 0 or close < rd:                    # rd 를 품지 않는 블록: 머리가 조건이면 근거가 아니다
+                    head = s[max(lo, i - 200):i]
+                    hm = re.search(r"(?:\b(if|while|switch|for)\s*\((?:[^()]|\([^()]*\))*\)|\b(else|do)|\bcase\b[^:]*:|\bdefault\s*:)\s*$", head)
+                    if hm and (hm.group(1) or hm.group(2)) != "for":
+                        return False
+                    if hm is None and re.search(r"\b(?:case\b[^:]*|default\s*):[^;{}]*$", head):
+                        return False
+                if i <= lo:
+                    break
+            else:
+                dep -= 1
+        i -= 1
+    st0 = max(s.rfind(";", lo, ev), s.rfind("{", lo, ev), s.rfind("}", lo, ev)) + 1   # 중괄호 없는 if/else/while 의 몸: if (c) memset(...);
+    if re.match(r"\s*(?:else\b|(?:if|while|switch)\s*\()", s[st0:ev]) or re.search(r"\bcase\b[^;{}]*:\s*$|\bdefault\s*:\s*$", s[st0:ev]):
+        return False
+    return True
+
+
+def _sx_judge(n, cap, acts_all, zero_at, before=None):
+    """(0.17.7) 배열(필드) n 의 한 칸(cap 바이트)을 넘긴 곳들의 쓰임 [(줄, 첨자, 쓰임, 위치)] 을 판정한다. 돌려주는 값: (막는 사유 [(줄, 글)], 근거 [dict])
+    (0.17.8) 문자열 끝까지 읽는 곳마다 그 읽기보다 먼저 늘 실행되는 근거(0 으로 지우기 zero_at, 끝에 NUL 을 쓰는 쓰기)만 칸 안 NUL 의 근거로 쓴다.
+    before(근거 위치, 읽기 위치) 가 그 판정이다(없으면 글 순서만 본다). 칸 크기보다 길게 쓰는 쓰기, 추적하지 못한 쓰임은 위치와 상관없이 근거를 깬다."""
     blocked, evid = [], []
-    acts_all = [(l_, i_, dict(a_, n=cap) if a_.get("n") == "self" else a_) for l_, i_, a_ in acts_all]   # 칸 자신의 크기(sizeof(칸))
-    zeroed = zeroed or any(a_.get("zero") and isinstance(a_["n"], int) and a_["n"] >= cap for _l, _i, a_ in acts_all)   # 칸 전체를 0 으로 지움
-    writes = [a_ for _l, _i, a_ in acts_all if a_["kind"] in ("w", "nul_w") and not (a_.get("zero") and isinstance(a_["n"], int) and a_["n"] >= cap)]
-    unk = [a_ for _l, _i, a_ in acts_all if a_["kind"] == "unknown"]
-    term = (bool(writes) or zeroed) and not unk and all(a_["kind"] == "nul_w" or (zeroed and a_["n"] is not None and a_["n"] < cap) for a_ in writes)
-    if term:
-        why_t = "칸 안의 NUL: " + ("끝에 NUL 을 쓰는 쓰기만 있음" if writes and all(a_["kind"] == "nul_w" for a_ in writes) else "0 으로 지운 뒤 칸보다 짧게만 씀")
-    else:
-        full = sorted({"%s %d바이트" % (a_["via"], a_["n"]) for a_ in writes if a_["kind"] == "w" and a_["n"] is not None and a_["n"] >= cap})
-        why_t = "칸 안의 NUL 근거 없음(" + (", ".join(full) or ("추적하지 못한 쓰임이 있음" if unk else ("쓰는 곳이 없음" if not writes else "0 으로 지우지 않음"))) + ")"
-    for line, idx, a_ in acts_all:
+    before = before or (lambda ev, rd: ev < rd)
+    acts_all = [(l_, i_, dict(a_, n=cap) if a_.get("n") == "self" else a_, p_) for l_, i_, a_, p_ in acts_all]   # 칸 자신의 크기(sizeof(칸))
+    zfull = lambda a_: a_.get("zero") and isinstance(a_["n"], int) and a_["n"] >= cap
+    zeros = list(zero_at) + [p_ for _l, _i, a_, p_ in acts_all if zfull(a_)]   # 칸 전체를 0 으로 지우는 곳
+    writes = [(a_, p_) for _l, _i, a_, p_ in acts_all if a_["kind"] in ("w", "nul_w") and not zfull(a_)]
+    unk = [a_ for _l, _i, a_, _p in acts_all if a_["kind"] == "unknown"]
+
+    def term_at(rd):
+        """rd 의 읽기에 칸 안 NUL 근거가 있는가, 그 설명"""
+        z = any(before(zp, rd) for zp in zeros)
+        good_before = [a_ for a_, p_ in writes if before(p_, rd) and a_["kind"] == "nul_w"]
+        if unk:
+            return False, "칸 안의 NUL 근거 없음(추적하지 못한 쓰임이 있음)"
+        full = sorted({"%s %d바이트" % (a_["via"], a_["n"]) for a_, _p in writes if a_["kind"] == "w" and (a_["n"] is None or a_["n"] >= cap)})
+        if full:
+            return False, "칸 안의 NUL 근거 없음(%s)" % ", ".join(full)
+        if not z and any(a_["kind"] == "w" for a_, _p in writes):
+            return False, "칸 안의 NUL 근거 없음(읽기 전에 0 으로 지우지 않고 NUL 없이 씀)"
+        if z:
+            return True, "칸 안의 NUL: 읽기 전에 0 으로 지우고 칸보다 짧게만 씀"
+        if good_before:
+            return True, "칸 안의 NUL: 읽기 전에 끝에 NUL 을 쓰는 쓰기가 있음"
+        late = [p_ for p_ in zeros] + [p_ for a_, p_ in writes]
+        return False, "칸 안의 NUL 근거 없음(%s)" % ("0 으로 지우기·NUL 쓰기가 읽기 뒤에 있거나 조건 안에 있음" if late else "쓰는 곳이 없음")
+    for line, idx, a_, pos in acts_all:
         bad = ""
-        if a_["kind"] in ("r", "w") and a_["n"] is not None and a_["n"] > cap:
+        if a_["kind"] in ("r", "w", "nul_w") and isinstance(a_["n"], int) and a_["n"] > cap:   # (0.17.8) 상한이 있는 NUL 쓰기(scanf %Ns)도 칸보다 길면 넘친다
             bad = "%s[%s] 은 한 칸 %d바이트인데 %s 이(가) %d바이트를 %s" % (n, idx, cap, a_["via"], a_["n"], "읽음" if a_["kind"] == "r" else "씀")
-        elif a_["kind"] == "nul_r" and (a_["n"] is None or a_["n"] > cap) and not term:
-            bad = "%s[%s] 은 한 칸 %d바이트인데 %s 이(가) 문자열 끝(NUL)까지 %s 읽음. %s" % (
-                n, idx, cap, a_["via"], "최대 %d바이트를" % a_["n"] if a_["n"] is not None else "길이 제한 없이", why_t)
+        elif a_["kind"] == "nul_r" and (a_["n"] is None or a_["n"] > cap):
+            ok, why_t = term_at(pos)
+            if not ok:
+                bad = "%s[%s] 은 한 칸 %d바이트인데 %s 이(가) 문자열 끝(NUL)까지 %s 읽음. %s" % (
+                    n, idx, cap, a_["via"], "최대 %d바이트를" % a_["n"] if a_["n"] is not None else "길이 제한 없이", why_t)
         elif a_["kind"] == "keep":
             bad = "%s[%s] 의 포인터를 보관함(%s). 나중에 몇 바이트를 읽는지 알 수 없음" % (n, idx, a_["via"])
         evid.append({"line": line, "name": n, "idx": idx, "cap": cap, "kind": a_["kind"], "n": a_["n"], "via": a_["via"],
@@ -13041,9 +13106,11 @@ def _sx_row_safety(ctx, d, blk, by_name, sites, consts, maxd=None):
                 acts = _sx_expr_use(ctx, d, x["a"], x["b"], blk["open"], blk["close"], 0, frozenset(), maxd=maxd)
             except Exception as e:                             # 따라가다 실패: 추적하지 못한 것으로 둔다(막지 않는다)
                 acts = [{"kind": "unknown", "n": None, "via": "(분석 오류 %s)" % type(e).__name__}]
-            acts_all += [(x["line"], x["idx"], a_) for a_ in acts]
-        zeroed = any(x["cls"] == "zero" for x in sites.get(n, [])) or bool(arr.get("init") and _SX_ZERO_INIT.match(" ".join(arr["init"].split())))
-        b_, e_ = _sx_judge(n, cap, acts_all, zeroed)
+            acts_all += [(x["line"], x["idx"], a_, x["a"]) for a_ in acts]
+        zero_at = [x["a"] for x in sites.get(n, []) if x["cls"] == "zero"]   # (0.17.8) 0 으로 지우는 곳의 위치(읽기보다 앞선 것만 근거)
+        if arr.get("init") and _SX_ZERO_INIT.match(" ".join(arr["init"].split())):
+            zero_at.append(-1)
+        b_, e_ = _sx_judge(n, cap, acts_all, zero_at, lambda ev, rd: _sx_before(d.struct, blk["open"] + 1, ev, rd))
         blocked += b_
         evid += e_
     return list(OrderedDict.fromkeys(blocked)), evid
@@ -13067,8 +13134,8 @@ def _rg_check_merged(ctx, grp, maxd=None):
     dm_ = re.search(r"\bstruct\s+%s\s*\{" % re.escape(grp["tag"]), s[lo:hi])
     de = _match_fwd(s, lo + dm_.end() - 1, "{", "}", 400000) if dm_ else -1
     defspan = (lo + dm_.start(), de + 1) if dm_ and de > 0 else (lo, lo)
-    zeroed = re.search(r"\b%s\s*\[[^\]]*\]\s*=\s*\{\s*0\s*\}" % re.escape(grp["var"]), s[lo:hi]) is not None \
-        or re.search(r"\b(?:memset|ZeroMemory)\s*\(\s*&?\s*%s\s*," % re.escape(grp["var"]), s[lo:hi]) is not None
+    zero_at = [-1] if re.search(r"\b%s\s*\[[^\]]*\]\s*=\s*\{\s*0\s*\}" % re.escape(grp["var"]), s[lo:hi]) else []   # (0.17.8) 위치를 남긴다
+    zero_at += [lo + m.start() for m in re.finditer(r"\b(?:memset\s*\(\s*&?\s*%s\s*,\s*0\s*,|ZeroMemory\s*\(\s*&?\s*%s\s*,)" % (re.escape(grp["var"]), re.escape(grp["var"])), s[lo:hi])]
     rx = re.compile(r"(?<![\w$.>])%s\s*\[" % re.escape(grp["var"]))
     for n in grp["names"]:
         old = [m.start() for m in re.finditer(r"(?<![\w$.>])%s(?![\w$])" % re.escape(n), s[lo:hi]) if not (defspan[0] <= lo + m.start() < defspan[1])]
@@ -13094,13 +13161,13 @@ def _rg_check_merged(ctx, grp, maxd=None):
         except Exception as e:
             acts = [{"kind": "unknown", "n": None, "via": "(분석 오류 %s)" % type(e).__name__}]
         idx = " ".join(s[m.end():c].split())
-        acts_by.setdefault(n, []).extend((dm.line_of(m.start()), idx, a_) for a_ in acts)
+        acts_by.setdefault(n, []).extend((dm.line_of(m.start()), idx, a_, m.start()) for a_ in acts)
     for n in grp["names"]:
         want = (grp.get("subs") or {}).get(n)
         if want is not None and cnt[n] < want:
             out["contract"].append("레코드·필드 접근 %s[..].%s 이(가) %d곳(예상 %d곳)" % (grp["var"], n, cnt[n], want))
         if n in acts_by and (grp.get("caps") or {}).get(n):
-            b_, e_ = _sx_judge("%s[..].%s" % (grp["var"], n), grp["caps"][n], acts_by[n], zeroed)
+            b_, e_ = _sx_judge("%s[..].%s" % (grp["var"], n), grp["caps"][n], acts_by[n], zero_at, lambda ev, rd: _sx_before(s, lo + 1, ev, rd))
             out["risk"] += ["%d번째 줄: %s" % x for x in b_]
             out["untraced"] += ["%d줄 %s" % (e["line"], e["via"]) for e in e_ if e["verdict"] == "추적 못함"]
     return out
