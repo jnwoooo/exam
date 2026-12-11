@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.18.6"
+VERSION = "0.18.7"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -11941,7 +11941,9 @@ def _ask_cursor_scope(text, names=(), funcs=()):
     - 대상: 절에 나온 이름(names 가운데). 없으면 같은 문장의 앞 절의 이름이 하나뿐이면 그것, 아니면 공통.
     - 같은 대상(또는 공통)에 허용과 금지가 섞이거나 불명확이 있으면 keep 으로 두고 사유를 남긴다. 대상별 정책이 공통보다 앞선다(대상별 예외).
     (0.18.5) 나열한 대상(A와 B, A/B, A 및 B, A, B)은 이름 사이에서 절을 나누지 않고 한 묶음으로 두어 뒤의 정책을 묶음 전체에 건다.
-    funcs(함수 이름)가 함께 적힌 버퍼 이름은 '함수:버퍼' 로 한정한다(같은 이름의 다른 함수 버퍼에는 걸지 않음). 같은 문장 앞에서 함수 하나만 말했으면 그 함수로 한정한다."""
+    funcs(함수 이름)가 함께 적힌 버퍼 이름은 '함수:버퍼' 로 한정한다(같은 이름의 다른 함수 버퍼에는 걸지 않음). 같은 문장 앞에서 함수 하나만 말했으면 그 함수로 한정한다.
+    (0.18.7) 바로 앞 절에 함수를 여럿 나열했으면(A와 B 함수의 buf) 그 묶음의 함수마다 한정한다(A|buf, B|buf). 앞에서 말한 함수가 여럿인데 소유 함수인지 알 수 없으면 유지.
+    명시한 대상은 각각 정책을 받고, 여러 함수와 맞는 축약 이름의 후보만 범위 불명확(유지)으로 둔다."""
     fset = set(funcs or ())                                    # (0.18.6) 함수의 전체 한정 이름(A::consume, 전역 함수는 이름 그대로)
     short_map = OrderedDict()                                  # 축약 이름 -> 전체 이름들
     for fq in sorted(fset):
@@ -11975,53 +11977,70 @@ def _ask_cursor_scope(text, names=(), funcs=()):
                 prev_end = m.end()
             cuts = {c for c in cuts if not any(a_ <= c < b_ for a_, b_ in joins)}
         cuts = sorted(cuts)
-        prev_topic, sent_names, cur_named = False, [], set()   # cur_named: 이 문장에서 이미 커서 정책을 받은 대상
+        prev_topic, sent_names, cur_named = False, [], set()   # cur_named: 이 문장에서 이미 커서 정책을 받은 대상. sent_names: [(대상, 불명확 사유)]
+        prev_grp = None                                        # (0.18.7) 바로 앞 절이 커서 정책 없이 함수 이름만 적은 절이면 그 함수 묶음(버퍼의 소유 함수)
         for i in range(len(cuts) - 1):
             seg = sent[cuts[i]:cuts[i + 1]]
             if not seg.strip():
                 continue
-            tn, amb_ = [], ""
+            toks = []                                          # (0.18.7) [(대상, 불명확 사유)]: 명시한 대상은 사유 없음, 축약 이름의 후보는 사유 있음
             for m_ in (name_rx.finditer(seg) if name_rx else ()):
                 got_, why_ = resolve(m_.group(1), seg)          # (0.18.6) 축약 이름은 함수 하나로 정해질 때만
-                tn += got_
-                amb_ = amb_ or why_
-            tn = list(OrderedDict.fromkeys(tn))
+                toks += [(g_, why_) for g_ in got_]
+            toks = list(OrderedDict.fromkeys(toks))
+            tn = list(OrderedDict.fromkeys(t_ for t_, _w in toks))
+            fn_toks = [(t_, w_) for t_, w_ in toks if t_ in fset]   # 이 절의 함수(명시·후보)
             has_cur = bool(_ASK_CUR_RX.search(seg))
             neg, yes, unsure = bool(_ASK_CUR_NO.search(seg)), bool(_ASK_CUR_YES.search(seg)), bool(_ASK_CUR_UNSURE.search(seg))
             if not has_cur and prev_topic and tn and (neg or yes) and not _ASK_OTHER_OBJ.search(seg):
                 has_cur = True                                 # '커서는 모두 치환하되 B 는 유지' 의 뒤 절
+            adj_grp, prev_grp = prev_grp, None                 # 앞 절의 소유 함수 묶음(이 절에만 쓴다)
             if not has_cur:
                 prev_topic = False
-                sent_names += tn
+                sent_names += toks
+                prev_grp = fn_toks or None
                 continue
             prev_topic = True
             pol = "unsure" if unsure else ("keep" if neg else ("replace" if yes else None))
             if pol is None:
                 continue                                       # 커서를 말했지만 정책 말이 없다
-            if amb_:                                           # 범위 불명확: 맞는 함수들은 유지(임의로 넓혀 바꾸지 않음), 사유를 남김
-                notes.append(amb_)
-                pol = "unsure"
-            t_fn = [n for n in tn if n in fset]
             t_buf = [n for n in tn if n not in fset]
-            prev_fn = list(OrderedDict.fromkeys(n for n in sent_names if n in fset))
-            if t_buf and (t_fn or len(prev_fn) == 1):          # (0.18.5) 함수가 함께 적힌 버퍼: 그 함수의 버퍼로 한정
-                tn = ["%s|%s" % (f_, b_) for f_ in (t_fn or prev_fn) for b_ in t_buf]   # (0.18.6) 함수|버퍼(함수 이름의 :: 와 섞이지 않게)
-            if tn:
-                targets = tn
-            elif len(set(sent_names)) == 1:
-                targets = list(set(sent_names))                # 같은 문장 앞에서 말한 대상 하나(그 대상의 절)
+            all_fn = list(OrderedDict.fromkeys(t_ for t_, _w in sent_names if t_ in fset))
+            if t_buf and fn_toks:                              # (0.18.5) 함수가 함께 적힌 버퍼: 그 함수(들)의 버퍼로 한정
+                own = fn_toks
+            elif t_buf and adj_grp:                            # (0.18.7) 바로 앞 절에 나열한 함수 묶음: 묶음의 함수마다 한정(A|buf, B|buf)
+                own = adj_grp
+            elif t_buf and len(all_fn) == 1:                   # (0.18.5) 같은 문장 앞에서 함수를 하나만 말함
+                own = [x for x in sent_names if x[0] == all_fn[0]][:1]
+            elif t_buf and all_fn:                             # (0.18.7) 앞에서 말한 함수가 여럿이고 이 버퍼의 소유 함수인지 알 수 없음: 넓혀 쓰지 않고 유지
+                own = None
+                notes.append("'%s' 의 버퍼 %s 가 같은 문장의 함수(%s) 가운데 어느 함수의 버퍼인지 정하지 못해 쓰지 않음(함수 이름을 버퍼 바로 앞에 적으면 그 함수에만 적용)"
+                             % (seg.strip()[:40], ", ".join(t_buf), ", ".join(all_fn[:4])))
+            else:
+                own = []
+            if own is None:
+                tgt = [(b_, "") for b_ in t_buf]
+                pol = "unsure"
+            elif own:
+                tgt = [("%s|%s" % (f_, b_), w_) for f_, w_ in own for b_ in t_buf]   # (0.18.6) 함수|버퍼(함수 이름의 :: 와 섞이지 않게)
+            elif toks:
+                tgt = toks
+            elif len({t_ for t_, _w in sent_names}) == 1:
+                tgt = sent_names[:1]                           # 같은 문장 앞에서 말한 대상 하나(그 대상의 절)
             elif sent_names and not cur_named:
-                targets = list(OrderedDict.fromkeys(sent_names))   # 'A, B 의 … 커서도 치환' : 함께 나열한 대상 모두
+                tgt = list(OrderedDict.fromkeys(sent_names))   # 'A, B 의 … 커서도 치환' : 함께 나열한 대상 모두
             elif sent_names:
-                targets = [None]
-                notes.append("'%s' 은(는) 같은 문장에 정책이 다른 대상이 여럿(%s)이라 어느 대상의 정책인지 정하지 못해 쓰지 않음" % (seg.strip()[:40], ", ".join(OrderedDict.fromkeys(sent_names))))
+                tgt = [(None, "")]
+                notes.append("'%s' 은(는) 같은 문장에 정책이 다른 대상이 여럿(%s)이라 어느 대상의 정책인지 정하지 못해 쓰지 않음" % (seg.strip()[:40], ", ".join(OrderedDict.fromkeys(t_ for t_, _w in sent_names))))
                 pol = "unsure"
             else:
-                targets = [None]
-            for t in targets:
-                ev.append({"s": sa + cuts[i], "e": sa + cuts[i + 1], "text": seg.strip()[:80], "pol": pol, "target": t})
-            sent_names += tn
-            cur_named.update(t for t in targets if t)
+                tgt = [(None, "")]
+            for t, w in tgt:                                   # (0.18.7) 명시한 대상은 각각 정책을 받고, 축약 이름의 후보 묶음만 범위 불명확(유지)
+                if w and w not in notes:
+                    notes.append(w)
+                ev.append({"s": sa + cuts[i], "e": sa + cuts[i + 1], "text": seg.strip()[:80], "pol": "unsure" if w else pol, "target": t})
+            sent_names += toks
+            cur_named.update(t for t, _w in tgt if t)
 
     def decide(items, who):
         pols = {x["pol"] for x in items}
@@ -15410,11 +15429,19 @@ def _sx_units(ctx, f, fn, buf):
         u.rows = [r for r in fn.rows if r["buf"] != buf] + [r for r, o in zip(rows, ords) if o is None]
         out.append((dict(f, fn=u, plans={}), u, "(선언을 정하지 못한 접근 %d곳)" % sum(1 for o in ords if o is None)))
     blocks = fn.d.get_blocks()
+    prev = {(r["buf"], r["_unit"], r["pos"], r["a"], r["b"]): r for r in rows if r.get("_unit") is not None}   # (0.18.7) 앞 요청이 선언별로 재분석한 접근(요청 기록이 든 행)
     for k in sorted(set(o for o in ords if o is not None)):
         g = _SxFn(ctx, fn.d, fn.blk, fn.sx)
         g.pick = {buf: k}
         g.run(blocks)
         g.rows = [r for r in g.rows if r["buf"] != buf or g.decl_ordinal(buf, r["pos"]) == k]
+        for r in g.rows:
+            if r["buf"] != buf:
+                continue
+            r["_unit"] = k                                     # (0.18.7) 선언 번호(다음 요청의 재분석과 대응시키는 식별자)
+            old = prev.get((buf, k, r["pos"], r["a"], r["b"]))
+            if old is not None:                                # 같은 접근: 앞 요청까지의 판정·요청별 기록(by_req)을 이어받는다(나누지 않은 버퍼의 행이 요청을 건너 남는 것과 같게)
+                r.update(old)
         g.multi_decl.pop(buf, None)
         out.append((dict(f, fn=g, plans={}), g, "(%d줄 선언)" % fn.multi_decl[buf][k] if k < len(fn.multi_decl[buf]) else ""))
     return out
@@ -15863,8 +15890,13 @@ def _sx_request(ctx, ft, files):
                   stat.setdefault("access", OrderedDict())[ck] = stat.setdefault("access", OrderedDict()).get(ck, 0) + 1
               if len(units) > 1:                                  # (0.17.6) 나눈 결과를 함수 단위 기록에 모은다(구조 분석 보고서가 선언별로 적는다)
                   fn0.rows = [r for r in fn0.rows if r["buf"] != buf] + [r for _f, g, _l in units for r in g.rows if r["buf"] == buf]
-                  f0.setdefault("split", {})[buf] = [(lab, (uf.get("plans") or {}).get(buf)) for uf, _g, lab in units]
-                  f0["plans"][buf] = next((p_ for _l, p_ in f0["split"][buf] if p_ is not None), None)
+                  old_sp = OrderedDict((f0.get("split") or {}).get(buf) or [])   # (0.18.7) 앞 요청의 선언별 계획
+                  f0.setdefault("split", {})[buf] = [(lab, (uf.get("plans") or {}).get(buf) or old_sp.get(lab)) for uf, _g, lab in units]
+                  p0_ = next((p_ for _l, p_ in f0["split"][buf] if p_ is not None), None)
+                  if p0_ is not None:
+                      f0["plans"][buf] = p0_
+                  else:
+                      f0["plans"].pop(buf, None)                 # (0.18.7) 어느 요청도 계획하지 않은 버퍼: 계획 자리에 None 을 두지 않는다(보고서가 깨졌다)
             f, fn = f0, fn0
         st.set_meta("sx_layout_checks", layout)               # 검증 단계가 컴파일로 배치를 확인한다(_layout_probe)
         st.set_meta("sx_llm_fix", llm_meta)                   # sLLM 에 맡긴 접근: 지침(_sx_fix_guidance)과 답의 검사(_sx_llm_check)가 쓴다
@@ -16010,16 +16042,18 @@ def _request_safe(ctx, ft, fn, *args):
 def _sx_final_state(ctx):
     """(0.17.9) 요청 수정의 최종 상태: {파일: [(시작, 끝, 반영됨?, 상태, 메모)]}"""
     out = {}
-    for e in ctx.store.q("SELECT path, start, end, status, note FROM edits WHERE origin='request'"):
-        out.setdefault(e["path"], []).append((e["start"], e["end"], e["status"] in _LIVE, e["status"], " ".join(str(e["note"] or "").split())[:120]))
+    for e in ctx.store.q("SELECT path, start, end, status, note, ref FROM edits WHERE origin='request'"):
+        out.setdefault(e["path"], []).append((e["start"], e["end"], e["status"] in _LIVE, e["status"], " ".join(str(e["note"] or "").split())[:120],
+                                              str(e["ref"] or "")))   # (0.18.7) 수정 레코드를 만든 요청 id
     return out
 
 
-def _sx_row_final(fin, rel, r, d_=None):
-    """(0.17.9) '변환' 으로 계획한 접근의 최종 결과 글. 그 접근을 덮는 요청 수정이 남았는지 본다"""
+def _sx_row_final(fin, rel, r, d_=None, rid=None):
+    """(0.17.9) '변환' 으로 계획한 접근의 최종 결과 글. 그 접근을 덮는 요청 수정이 남았는지 본다.
+    (0.18.7) rid 를 주면 그 요청이 만든 수정 레코드만 본다(다른 요청의 수정을 이 요청의 반영으로 세지 않는다)"""
     e_ = d_.struct.find(";", r["a"]) if d_ is not None else -1   # 접근이 든 문장의 끝(위치 식과 길이 식을 모두 덮는다)
     e_ = e_ if e_ > 0 else r["b"]
-    hit = [x for x in fin.get(rel, []) if x[0] < e_ and r["a"] < x[1]]   # 그 접근의 문장(위치 식, 길이 식)과 겹치는 요청 수정
+    hit = [x for x in fin.get(rel, []) if x[0] < e_ and r["a"] < x[1] and (rid is None or x[5] == rid or x[5].startswith(rid + "-"))]   # 그 접근의 문장과 겹치는 요청 수정
     if not hit:
         return "변환 후보였으나 수정 레코드를 찾지 못함(반영 안 됨)"
     if all(x[2] for x in hit):
@@ -16102,14 +16136,15 @@ def _sx_write_scan(ctx, final=False):
             sllm = lambda t_: "sLLM" in t_ and ("수정 요청" in t_ or "맡김" in t_)
             for r in rows:
                 recs = list((r.get("by_req") or {}).items())
-                if final and len(recs) > 1:                    # (0.18.6) 여러 요청이 같은 접근을 계획함: 요청마다 최종 결과를 적고 따로 센다
+                if final and recs:                             # (0.18.6) 요청마다 최종 결과를 적고 따로 센다. (0.18.7) 기록이 하나여도 행의 마지막 상태가 아니라 보존된 기록으로 판정
                     parts, cats_ = [], []
                     for rid, rec in recs:
                         ro = rec["out"]
-                        fo = _sx_row_final(fin, f["rel"], r, fn.d) if ro == "변환" else ro
+                        fo = _sx_row_final(fin, f["rel"], r, fn.d, rid) if ro == "변환" else ro
                         ck_ = "sLLM 에 맡김" if sllm(ro) else _sx_row_cat(fo)
                         fin_acc.setdefault(rid, collections.Counter())[ck_] += 1
-                        parts.append("%s: %s" % (rid, fo + ((" — " + r["out_note"]) if r.get("out_note") and fo.startswith("변환") else "")))
+                        fo_ = fo + ((" — " + r["out_note"]) if r.get("out_note") and fo.startswith("변환") else "")
+                        parts.append(("%s: %s" % (rid, fo_)) if len(recs) > 1 else fo_)   # 요청이 하나면 지금처럼 결과 글만
                         cats_.append(_sx_row_cat(fo))
                     outs.append(" / ".join(parts))
                     row_cats.append(next((c_ for c_ in ("반영", "정상 유지", "반영 안 됨") if c_ in cats_), "불일치·보류"))   # 이 접근의 최종 상태(바뀐 요청이 하나라도 있으면 반영)
@@ -16156,7 +16191,7 @@ def _sx_write_scan(ctx, final=False):
         L.append("- 같은 레코드 번호로 함께 쓰이는 지역 배열을 찾지 못했다(파일 범위 배열과 멤버 배열은 보지 않는다).")
     used = OrderedDict()                                       # 이름 -> 그 이름을 쓴 파일들(같은 이름의 정의가 파일마다 다를 수 있다)
     for f in res["fns"]:
-        plans = list((f.get("plans") or {}).values())
+        plans = [p for p in (f.get("plans") or {}).values() if p is not None]   # (0.18.7) 계획이 없는 자리는 건너뛴다
         for nm in [o["type"] for o in f["fn"].overlays] + [p["struct"] for p in plans if p["struct"]] + [c for p in plans for c in p["cands"]]:
             if f["rel"] not in used.setdefault(nm, []):
                 used[nm].append(f["rel"])
