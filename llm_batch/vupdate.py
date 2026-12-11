@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.18.3"
+VERSION = "0.18.4"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -11922,21 +11922,94 @@ def _sx_split_or(t):
 
 _SX_CUR_KEEP = "(요청 파일의 cursor: replace, 요청문의 '커서 위치도 치환', 실행 설정 limits.sx_cursor: replace 로 바꿀 수 있음)"   # (0.18.3) 커서를 바꾸지 않을 때 붙이는 안내
 _ASK_CUR_RX = re.compile(r"(?:커서|위치\s*변수|누적\s*위치|오프셋\s*변수|offset\s*변수|cursor)", re.I)
-_ASK_CUR_YES = re.compile(r"(?:치환|바꾸|바꿔|바꿀|변환|replace|offsetof)", re.I)
-_ASK_CUR_NO = re.compile(r"(?:커서|위치\s*변수|누적\s*위치|오프셋\s*변수|offset\s*변수|cursor)[^.。\n]{0,30}?(?:바꾸지|치환하지|변환하지|건드리지|손대지)\s*(?:말|않|마)"
-                         r"|(?:커서|위치\s*변수|누적\s*위치|cursor)[^.。\n]{0,20}?(?:그대로|유지|keep)", re.I)
+_ASK_CUR_YES = re.compile(r"(?:치환|바꾸|바꿔|바꿀|변환|변경|replace|offsetof)", re.I)
+_ASK_CUR_NO = re.compile(r"(?:하지\s*않|하지\s*말|지\s*않|지\s*말|지\s*마|않는|않고|않도록|말고|말아|말 것|금지|제외|빼고|그대로|유지|keep|손대지|건드리지|두고|둬|두어|둔다|안\s*(?:바|치|변))", re.I)
+_ASK_CUR_UNSURE = re.compile(r"(?:가능하면|가능한\s*경우|필요하면|필요\s*시|필요한\s*경우|되도록|가급적|확인\s*후|검토\s*후|상황에\s*따라|~?면\s*치환|일부만|경우에만)", re.I)
+_ASK_OTHER_OBJ = re.compile(r"(?:배열|구조체|버퍼|필드|전문|레코드|주석|함수명|이름을)")
+_ASK_CLAUSE_CUT = re.compile(r"[,;，]|(?<=고)\s+|(?<=며)\s+|(?<=지만)\s*|(?<=되)\s+|(?<=는데)\s+|(?<=반면)\s+|\s(?=(?:그리고|하지만|그러나|단|다만|반면)\s)")
+
+
+def _ask_cursor_scope(text, names=()):
+    """(0.18.4) 요청 원문에서 커서 위치 치환 정책을 문장·절별로 읽는다. 돌려주는 값:
+    {"common": "replace"|"keep"|None, "by": {대상 이름: "replace"|"keep"}, "ev": [{"s", "e", "text", "pol", "target"}], "notes": [사유]}
+    - 절은 문장 끝, 쉼표, 연결 어미(…고, …며, …지만, …되), 대상 이름이 새로 나오는 자리에서 나눈다.
+    - 절마다 커서를 가리키는 말이 있으면: 부정·제외 표현(하지 않는다, 변경하지 말고, 그대로, 유지)이 있으면 keep, 조건부·불명확(가능하면, 필요하면)이면 unsure,
+      치환·변환·변경 말만 있으면 replace. 커서 말이 없는 절은 같은 문장의 앞 절이 커서 정책이고 이 절이 대상 이름과 정책 말만 가지면(다른 대상 말이 없으면) 이어받는다.
+    - 대상: 절에 나온 이름(names 가운데). 없으면 같은 문장의 앞 절의 이름이 하나뿐이면 그것, 아니면 공통.
+    - 같은 대상(또는 공통)에 허용과 금지가 섞이거나 불명확이 있으면 keep 으로 두고 사유를 남긴다. 대상별 정책이 공통보다 앞선다(대상별 예외)."""
+    names = sorted({n for n in names if n}, key=len, reverse=True)
+    name_rx = re.compile(r"(?<![A-Za-z0-9_])(%s)(?![A-Za-z0-9_])" % "|".join(re.escape(n) for n in names)) if names else None
+    ev, notes = [], []
+    for sm in re.finditer(r"[^.。!?\n]+", text or ""):
+        sa, sent = sm.start(), sm.group(0)
+        cuts = {0, len(sent)}
+        for m in _ASK_CLAUSE_CUT.finditer(sent):
+            cuts.add(m.end())
+        if name_rx:
+            for m in name_rx.finditer(sent):
+                cuts.add(m.start())                            # 대상 이름이 새로 나오는 자리에서도 나눈다
+        cuts = sorted(cuts)
+        prev_topic, sent_names, cur_named = False, [], set()   # cur_named: 이 문장에서 이미 커서 정책을 받은 대상
+        for i in range(len(cuts) - 1):
+            seg = sent[cuts[i]:cuts[i + 1]]
+            if not seg.strip():
+                continue
+            tn = list(OrderedDict.fromkeys(m.group(1) for m in name_rx.finditer(seg))) if name_rx else []
+            has_cur = bool(_ASK_CUR_RX.search(seg))
+            neg, yes, unsure = bool(_ASK_CUR_NO.search(seg)), bool(_ASK_CUR_YES.search(seg)), bool(_ASK_CUR_UNSURE.search(seg))
+            if not has_cur and prev_topic and tn and (neg or yes) and not _ASK_OTHER_OBJ.search(seg):
+                has_cur = True                                 # '커서는 모두 치환하되 B 는 유지' 의 뒤 절
+            if not has_cur:
+                prev_topic = False
+                sent_names += tn
+                continue
+            prev_topic = True
+            pol = "unsure" if unsure else ("keep" if neg else ("replace" if yes else None))
+            if pol is None:
+                continue                                       # 커서를 말했지만 정책 말이 없다
+            if tn:
+                targets = tn
+            elif len(set(sent_names)) == 1:
+                targets = list(set(sent_names))                # 같은 문장 앞에서 말한 대상 하나(그 대상의 절)
+            elif sent_names and not cur_named:
+                targets = list(OrderedDict.fromkeys(sent_names))   # 'A, B 의 … 커서도 치환' : 함께 나열한 대상 모두
+            elif sent_names:
+                targets = [None]
+                notes.append("'%s' 은(는) 같은 문장에 정책이 다른 대상이 여럿(%s)이라 어느 대상의 정책인지 정하지 못해 쓰지 않음" % (seg.strip()[:40], ", ".join(OrderedDict.fromkeys(sent_names))))
+                pol = "unsure"
+            else:
+                targets = [None]
+            for t in targets:
+                ev.append({"s": sa + cuts[i], "e": sa + cuts[i + 1], "text": seg.strip()[:80], "pol": pol, "target": t})
+            sent_names += tn
+            cur_named.update(t for t in targets if t)
+
+    def decide(items, who):
+        pols = {x["pol"] for x in items}
+        if not pols:
+            return None
+        if "unsure" in pols:
+            notes.append("%s: 조건부이거나 불명확한 표현('%s', 대상을 정하지 못한 것 포함)이라 바꾸지 않음" % (who, next(x["text"] for x in items if x["pol"] == "unsure")))
+            return "keep"
+        if pols == {"replace"}:
+            return "replace"
+        if pols == {"keep"}:
+            return "keep"
+        notes.append("%s: 허용('%s')과 금지('%s')가 함께 있어 바꾸지 않음" % (
+            who, next(x["text"] for x in items if x["pol"] == "replace"), next(x["text"] for x in items if x["pol"] == "keep")))
+        return "keep"
+    common = decide([x for x in ev if x["target"] is None], "공통")
+    by = OrderedDict()
+    for t in OrderedDict.fromkeys(x["target"] for x in ev if x["target"]):
+        by[t] = decide([x for x in ev if x["target"] == t], t)
+    return {"common": common, "by": by, "ev": ev, "notes": notes}
 
 
 def _ask_cursor_policy(text):
-    """(0.18.3) 요청문이 커서 위치의 치환을 밝혔는가. 돌려주는 값: ("replace"|"keep"|None, 근거 글)
-    커서(위치 변수, 누적 위치)를 가리키는 말과 치환·변환을 뜻하는 말이 같은 문장에 있으면 replace, 바꾸지 말라·그대로 두라면 keep, 말이 없으면 None"""
-    for sent in re.split(r"[.。\n]|(?<=[다요])\s", text or ""):
-        if _ASK_CUR_NO.search(sent):
-            return "keep", sent.strip()[:80]
-        m = _ASK_CUR_RX.search(sent)
-        if m and _ASK_CUR_YES.search(sent[m.start():]):
-            return "replace", sent.strip()[:80]
-    return None, ""
+    """(0.18.3) 요청문 전체의 공통 커서 정책. 돌려주는 값: ("replace"|"keep"|None, 근거 글). (0.18.4) 절별 판정(_ask_cursor_scope)의 공통 정책"""
+    sc = _ask_cursor_scope(text)
+    ev = [x["text"] for x in sc["ev"] if x["target"] is None]
+    return sc["common"], (" / ".join(ev) + ((" [" + "; ".join(sc["notes"]) + "]") if sc["notes"] else ""))[:160]
 
 
 def _sx_accum(name, rhs):
@@ -14111,7 +14184,7 @@ def _sx_rel_resolve(ctx, fn, sx, buf, rows, rel):
     for t, ti in rels:
         if bsize is not None and t["size"] > bsize:
             continue                                           # 버퍼보다 큰 구조체는 전체 전문이 아니다
-        if all(p is t or _sx_embeds(t, p, pi["len"]) for p, pi in rels):
+        if all(p is t or all(_sx_embeds(t, p, x["len"]) for x in pi.get("all") or [pi]) for p, pi in rels):   # (0.18.4) 모든 근거의 범위
             conts.append((t, ti))
     desc = lambda x: "%s: %s(0~%d바이트)" % (x[0]["names"][-1], x[1]["text"][:60], x[1]["len"])
     if len(conts) == 1:
@@ -14750,6 +14823,7 @@ def _sx_relation(fn, sx, buf, e, rows=()):
 
 def _sx_relation_info(fn, sx, buf, e, rows=()):
     """(0.18.3) 버퍼 buf 와 구조체 e 사이의 관계 근거. 돌려주는 값: {"text", "kind": decl|cast|copy|fields, "off": 0, "len": 덮는 바이트 수} 또는 None
+    (0.18.4) 처음 찾은 근거에서 멈추지 않고 모든 근거를 "all" 에 모은다(같은 타입의 복사가 길이를 달리해 여러 번 있으면 모두). "len" 은 그 가운데 가장 긴 범위.
     근거는 모두 버퍼의 처음(위치 0)에서 시작한다. len 은 선언이면 구조체 크기(버퍼 전체), 캐스팅이면 구조체 크기, 복사면 복사 길이,
     필드 단위 복사면 맞은 필드의 끝. 아래 설명은 0.17.0 의 _sx_relation 과 같다.
     위치·길이가 필드와 맞는 것은 후보를 고르는 근거일 뿐, 그 버퍼가 그 구조체라는 근거가 아니다. 아래 가운데 하나가 이 함수에 있어야 한다.
@@ -14791,11 +14865,13 @@ def _sx_relation_info(fn, sx, buf, e, rows=()):
             if m.group(1) in names or is_e(m.group(1), False):
                 return m.group(0)
         return ""
+    evs = []                                                   # (0.18.4) 모든 근거
     dc = fn.decl_of(buf) if re.match(r"^[A-Za-z_]\w*$", buf) else None
     for dim in (dc or {}).get("dims") or []:
         hit = sizeof_e(dim)
         if hit:
-            return {"text": "선언: %s[%s]" % (buf, " ".join(dim.split())), "kind": "decl", "off": 0, "len": e["size"]}
+            evs.append({"text": "선언: %s[%s]" % (buf, " ".join(dim.split())), "kind": "decl", "off": 0, "len": e["size"]})
+            break
     pats = [r"\(\s*(?:const\s+)?(?:struct\s+|union\s+)?(?:%s)\s*(?:const\s*)?\*\s*\)\s*\(?\s*&?\s*%s(?![\w\[]|\s*[+\-]\s*[\w(])" % (nm, b),
             r"\breinterpret_cast\s*<\s*(?:const\s+)?(?:%s)\s*(?:const\s*)?\*\s*>\s*\(\s*%s\s*\)" % (nm, b)]
     if alias:
@@ -14803,7 +14879,7 @@ def _sx_relation_info(fn, sx, buf, e, rows=()):
     for px in pats:
         for m in re.finditer(px, s):
             if mine(m.end() - 1):
-                return {"text": "캐스팅: " + " ".join(m.group(0).split()), "kind": "cast", "off": 0, "len": e["size"]}
+                evs.append({"text": "캐스팅: " + " ".join(m.group(0).split()), "kind": "cast", "off": 0, "len": e["size"]})
     for m in re.finditer(r"\b(%s)\s*\(" % "|".join(_SX_COPY_CALLS), s):
         op = m.end() - 1
         cl = _match_fwd(s, op, "(", ")", 20000)
@@ -14822,7 +14898,8 @@ def _sx_relation_info(fn, sx, buf, e, rows=()):
             if (v and is_e(v.group(1), False)) or (re.match(r"^[A-Za-z_]\w*$", x) and is_e(x, True)) or sizeof_e(x):
                 n_ = fn.ev(args[2], {}) if len(args) >= 3 else None   # (0.18.3) 복사 길이(모르면 구조체 크기)
                 ln_ = n_[1] if (n_ is not None and not n_[0] and 0 < n_[1] <= e["size"]) else e["size"]
-                return {"text": "복사: " + " ".join(s[m.start():cl + 1].split())[:120], "kind": "copy", "off": 0, "len": ln_}
+                evs.append({"text": "복사: " + " ".join(s[m.start():cl + 1].split())[:120], "kind": "copy", "off": 0, "len": ln_})
+                break                                          # 한 호출에서 근거 하나
     seen, ends = [], []                                        # 필드 단위 복사: 문장의 다른 인자가 같은 위치·크기의 필드(ends: 필드의 끝)
     for r in rows:
         if r.get("off") is None or r["off"][0] or not r.get("len") or r["form"].startswith("elem"):
@@ -14838,8 +14915,13 @@ def _sx_relation_info(fn, sx, buf, e, rows=()):
                 ends.append(node["off"] + node["size"])
                 break
     if len(set(seen)) >= 2:
-        return {"text": "필드 단위 복사: " + ", ".join(sorted(set(seen))[:4]), "kind": "fields", "off": 0, "len": max(ends)}
-    return None
+        evs.append({"text": "필드 단위 복사: " + ", ".join(sorted(set(seen))[:4]), "kind": "fields", "off": 0, "len": max(ends)})
+    if not evs:
+        return None
+    out = dict(evs[0], len=max(x["len"] for x in evs), all=evs)   # 근거 글은 처음 것, 범위는 가장 긴 것, 모든 근거는 all
+    if len(evs) > 1:
+        out["text"] = evs[0]["text"] + " 외 근거 %d개" % (len(evs) - 1)
+    return out
 
 
 def _sx_plan_buffer(ctx, f, buf, opts, sx):
@@ -15414,13 +15496,19 @@ def _sx_request(ctx, ft, files):
 
     if kind == "buffer_fields":
         cur_cfg = str(ctx.cfg["limits"].get("sx_cursor") or "keep").lower()
+        cur_notes = list(ft.get("_cursor_notes") or [])
         if ft.get("cursor"):                                   # (0.18.3) 커서 치환 정책과 그 근거: 요청(파일·요청문) > 실행 설정 > 기본(유지)
             cur_pol, cur_src = str(ft["cursor"]).lower(), ft.get("_cursor_src") or "요청 파일의 cursor"
+        elif cur_notes and not ft.get("_cursor_by"):
+            cur_pol, cur_src = "keep", "요청문이 불명확하거나 충돌(%s)" % "; ".join(cur_notes)[:160]   # (0.18.4) 정하지 못한 정책은 실행 설정으로 넘기지 않고 유지
         elif cur_cfg in ("keep", "replace") and cur_cfg != "keep":
             cur_pol, cur_src = cur_cfg, "실행 설정 limits.sx_cursor"
         else:
             cur_pol, cur_src = "keep", "기본(바꾸지 않음)"
+        cur_by = OrderedDict(ft.get("_cursor_by") or {})       # (0.18.4) 대상별 정책(대상의 함수·버퍼에만): 공통보다 앞선다
         stat["cursor"] = [cur_pol, cur_src]
+        stat["cursor_by"] = [[n, v[0], v[1]] for n, v in cur_by.items()]
+        stat["cursor_notes"] = cur_notes
         opts = {"cast": ft.get("cast"), "struct": ft.get("struct"), "method": ft.get("method"), "cursor": cur_pol,
                 "match": ft.get("match") or ctx.cfg["limits"].get("sx_match") or "relation", "hint": list(ft.get("_struct_hint") or [])}   # (0.17.0) 구조체를 고르는 근거, 요청문이 이름을 적은 구조체
         opts.update(no_cast=bool(cond.get("no_cast")), no_local=bool(cond.get("no_local")))   # (0.18.2) 요청 조건을 기계적 생성 경로에도 건다
@@ -15466,7 +15554,14 @@ def _sx_request(ctx, ft, files):
                                      " ".join(fn.d.text[slice(*fn.d.line_span(rs[0]["line"]))].split())[:100],
                                      "%s. 해당 줄 %s" % (cw, ", ".join(str(r["line"]) for r in rs[:12]) + (" 외" if len(rs) > 12 else "")))
                       continue
-                  plan = _sx_plan_buffer_safe(ctx, f, buf, opts, _sx_view(ctx, sx, f["rel"]))
+                  hit_by = [v for n, v in cur_by.items() if n in (f["func"], f["func"].split("::")[-1], buf)]   # (0.18.4) 이 함수·버퍼를 가리킨 대상별 정책
+                  if len({v[0] for v in hit_by}) > 1:
+                      opts_b = dict(opts, cursor="keep")             # 함수와 버퍼 이름에 서로 다른 정책: 유지
+                  elif hit_by:
+                      opts_b = dict(opts, cursor=hit_by[0][0])
+                  else:
+                      opts_b = opts
+                  plan = _sx_plan_buffer_safe(ctx, f, buf, opts_b, _sx_view(ctx, sx, f["rel"]))
                   if cond["unknown"] and plan["edits"]:          # (0.17.0) 읽지 못한 조건이 있다: 기계적 변환을 하지 않고 후보로 남긴다
                       why_u = ("보류(조건을 읽지 못함): 요청 조건의 절 '%s' 의 뜻을 도구가 정하지 못해 기계적 변환을 하지 않음. 대응한 구조체 %s 는 후보로 남김. "
                                "그 절을 코드 이름 + 제외/만 꼴로 쓰거나 빼면 바꾼다" % (" / ".join(cond["unknown"])[:160], plan["struct"] or "-"))
@@ -17287,12 +17382,21 @@ def _analyze_asks(ctx, files):
                 tables = [x for x in real if "문자열의 배열로 보임" in x[1] or "레코드 번호로 보임" in x[1]
                           or "지원하지 않는 선언" in x[1]]           # (0.17.0) 지원하지 않는 선언도 사용자가 가리킨 실제 배열이다(전체로 넓히지 않는다)
                 if sx_names or (not made and not tables and has_sx):
-                    cpol, csrc = _ask_cursor_policy(ask["text"])   # (0.18.3) 요청 원문이 커서 치환을 밝혔는가(모델의 지시문이 아니라 사용자의 글로 정한다)
+                    # (0.18.4) 커서 치환 정책은 모델의 지시문이 아니라 사용자의 원문에서, 문장·절별로 읽고 대상(함수·버퍼 이름)별로 나눈다
+                    csc = _ask_cursor_scope(ask["text"], set(sx_known) | set(ok_names))
+                    r["cursor_policy"] = {"common": csc["common"], "by": dict(csc["by"]), "evidence": csc["ev"], "notes": csc["notes"]}   # 요청 계획(ask_plan)에 원문 위치와 함께 남긴다
                     for suffix, t in (("-buf", "buffer_fields"), ("-rec", "record_group")):
                         ft = {"id": iid + suffix, "type": t, "targets": list(sx_names), "_auto": True, "_text": it["instruction"],
                               "_struct_hint": list(hints), "_files": list(scope)}   # (0.17.3) 의도의 파일 범위
-                        if t == "buffer_fields" and cpol:
-                            ft["cursor"], ft["_cursor_src"] = cpol, "요청문: %s" % csrc
+                        if t == "buffer_fields" and (csc["common"] or csc["by"] or csc["notes"]):
+                            cev = [x for x in csc["ev"] if x["target"] is None]
+                            if csc["common"]:
+                                ft["cursor"] = csc["common"]
+                                ft["_cursor_src"] = "요청문(공통): %s" % " / ".join("'%s'(%d~%d자)" % (x["text"], x["s"], x["e"]) for x in cev)[:200]
+                            ft["_cursor_by"] = OrderedDict((n, [pl, "요청문(대상 %s): %s" % (n, " / ".join("'%s'(%d~%d자)" % (x["text"], x["s"], x["e"])
+                                                                                               for x in csc["ev"] if x["target"] == n))[:200]])
+                                                           for n, pl in csc["by"].items() if pl)
+                            ft["_cursor_notes"] = list(csc["notes"])
                         req["features"].append(ft)
                         auto_feats.append(ft)
                     r["result"] += ("구조 분석으로 처리(전문 버퍼의 필드 접근 %s-buf, 지역 병렬 배열의 묶음 %s-rec). 대상: %s. "
@@ -20566,7 +20670,8 @@ _REF_SKIP = {"if", "else", "for", "while", "do", "switch", "case", "default", "b
              "namespace", "using", "try", "catch", "throw", "operator", "TRUE", "FALSE", "BOOL", "DWORD", "WORD", "BYTE",
              "UINT", "LONG", "ULONG", "LPCSTR", "LPSTR", "LPCTSTR", "LPTSTR", "TCHAR", "WCHAR", "CHAR", "INT", "VOID", "HANDLE",
              "size_t", "std", "stdin", "stdout", "stderr"}
-_MEMBER_DECL = (r"(?m)^[ \t]*(?:(?:static|mutable|const|unsigned|signed|struct|volatile|constexpr|inline)\s+)*"
+_MEMBER_DECL = (r"(?m)(?:^|(?<=[{;}])|(?<=\bpublic:)|(?<=\bprivate:)|(?<=\bprotected:))[ \t]*"   # (0.18.4) 줄 시작뿐 아니라 선언문 경계 뒤(한 줄 클래스)
+                r"(?:(?:static|mutable|const|unsigned|signed|struct|volatile|constexpr|inline)\s+)*"
                 r"[A-Za-z_][\w:<>, \t\*&]*?[\s\*&]%s[ \t]*((?:\[[^\]\n]*\])*)[ \t]*(?:=[^;]*|\{[^;]*\})?;")
 
 
@@ -20650,9 +20755,14 @@ def lookup_decl(ctx, rel, struct, pos, name, big=()):
             first = _pick_by_file(ctx, rel, [h[0] for h in chits])[0]
             chits = [chits[k] for k in first] + [h for k, h in enumerate(chits) if k not in first]
         for crel, a, b, _h in chits:
-            m = rx.search(get_doc(ctx, crel).struct, a, b)
+            cs = get_doc(ctx, crel).struct
+            m = None
+            for m2 in rx.finditer(cs, a + 1, b):               # (0.18.4) 클래스 본문 바로 아래(인라인 메서드 몸 같은 중첩 블록 밖)의 선언만
+                if cs.count("{", a + 1, m2.start()) == cs.count("}", a + 1, m2.start()):
+                    m = m2
+                    break
             if m:
-                txt = " ".join(m.group(0).split())
+                txt = re.sub(r"^(?:(?:public|private|protected)\s*:\s*)+", "", " ".join(m.group(0).split()))   # (0.18.4) 한 줄 클래스의 접근 지정자
                 return {"kind": "member", "text": "%s (클래스 %s 의 멤버)" % (txt[:180], cm.group(1)), "is_array": bool(m.group(1)),
                         "is_pointer": "*" in _decl_before(txt, name).rsplit(",", 1)[-1] and not m.group(1), "certain": True}   # (0.13.0, 37)
     cands = _global_index(ctx).get(name) or []
@@ -26471,7 +26581,18 @@ def _struct_outcome_lines(ctx):
         L += ["", "기계적 변환에 적용한 요청 조건:", ""] + _table(["조건", "읽은 뜻"], list(conds.items()))
     curp = [(c["id"], (c.get("sx") or {}).get("cursor")) for c in cons if (c.get("sx") or {}).get("cursor")]
     if curp:                                                   # (0.18.3) 커서 치환 정책과 근거(요청 파일, 요청문, 실행 설정, 기본)
-        L += ["", "커서 위치 치환(전문 버퍼):", ""] + _table(["요청", "정책", "근거"], [[cid, "바꿈(근거가 입증된 접근만)" if v[0] == "replace" else "바꾸지 않음", v[1]] for cid, v in curp])
+        pol_t = lambda v: "바꿈(근거가 입증된 접근만)" if v == "replace" else "바꾸지 않음"
+        rows_c = []
+        for c in cons:
+            sxs = c.get("sx") or {}
+            if not sxs.get("cursor"):
+                continue
+            rows_c.append([c["id"], "(공통)", pol_t(sxs["cursor"][0]), sxs["cursor"][1]])
+            rows_c += [[c["id"], n, pol_t(pl), src] for n, pl, src in sxs.get("cursor_by") or []]   # (0.18.4) 대상별 정책(그 함수·버퍼에만)
+        L += ["", "커서 위치 치환(전문 버퍼):", ""] + _table(["요청", "대상", "정책", "근거(원문 위치)"], rows_c)
+        cn = [(c["id"], x) for c in cons for x in (c.get("sx") or {}).get("cursor_notes") or []]
+        if cn:
+            L += [""] + ["- %s: %s" % x for x in cn[:10]]
     blk = [(c["id"], b) for c in cons for b in (c.get("sx") or {}).get("blocked") or []]   # (0.18.2) 요청 조건으로 막은 생성 경로
     fin_b = ctx.store.get_meta("req_cond_blocked", []) or []
     if blk or fin_b:

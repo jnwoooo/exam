@@ -250,11 +250,19 @@ check("A. 요청문이 밝히지 않거나 '커서는 그대로' 면 바꾸지 �
       and "커서 위치는 바꾸지 않는다(요청 파일의 cursor: replace, 요청문의 '커서 위치도 치환', 실행 설정 limits.sx_cursor: replace" in rn["scan"])
 check("A. 실행 설정 limits.sx_cursor: replace 면 요청문에 말이 없어도 커서를 바꿈",
       "memcpy(pOut + 4, buf + offsetof(MSG, szName), sizeof(m_szName));" in fbody(rc["src"], "Parse"))
-check("A. 보고서에 요청마다 커서 치환 정책과 근거(요청문 / 기본 / 실행 설정)를 적음",
-      re.search(r"\| [^|]*-buf \| 바꿈\(근거가 입증된 접근만\) \| 요청문: [^|]*커서 위치 계산도 offsetof 로 치환", ra["report"]) is not None
-      and re.search(r"\| [^|]*-buf \| 바꾸지 않음 \| 요청문: 커서는 그대로", rk["report"]) is not None
-      and re.search(r"\| [^|]*-buf \| 바꾸지 않음 \| 기본\(바꾸지 않음\)", rn["report"]) is not None
-      and re.search(r"\| [^|]*-buf \| 바꿈\(근거가 입증된 접근만\) \| 실행 설정 limits.sx_cursor", rc["report"]) is not None)
+V184 = tuple(int(x) for x in V.VERSION.split(".")) >= (0, 18, 4)   # (0.18.4) 표에 대상 칸, 근거에 원문 위치
+if V184:
+    check("A. 보고서에 요청마다 커서 치환 정책과 근거(요청문 / 기본 / 실행 설정)를 적음",
+          re.search(r"\| [^|]*-buf \| \(공통\) \| 바꿈\(근거가 입증된 접근만\) \| 요청문\(공통\): '[^|]*커서 위치 계산도 offsetof 로 치환", ra["report"]) is not None
+          and re.search(r"\| [^|]*-buf \| \(공통\) \| 바꾸지 않음 \| 요청문\(공통\): '커서는 그대로", rk["report"]) is not None
+          and re.search(r"\| [^|]*-buf \| \(공통\) \| 바꾸지 않음 \| 기본\(바꾸지 않음\)", rn["report"]) is not None
+          and re.search(r"\| [^|]*-buf \| \(공통\) \| 바꿈\(근거가 입증된 접근만\) \| 실행 설정 limits.sx_cursor", rc["report"]) is not None)
+else:
+    check("A. 보고서에 요청마다 커서 치환 정책과 근거(요청문 / 기본 / 실행 설정)를 적음",
+          re.search(r"\| [^|]*-buf \| 바꿈\(근거가 입증된 접근만\) \| 요청문: [^|]*커서 위치 계산도 offsetof 로 치환", ra["report"]) is not None
+          and re.search(r"\| [^|]*-buf \| 바꾸지 않음 \| 요청문: 커서는 그대로", rk["report"]) is not None
+          and re.search(r"\| [^|]*-buf \| 바꾸지 않음 \| 기본\(바꾸지 않음\)", rn["report"]) is not None
+          and re.search(r"\| [^|]*-buf \| 바꿈\(근거가 입증된 접근만\) \| 실행 설정 limits.sx_cursor", rc["report"]) is not None)
 check("B. 기존 복사 길이 글(sizeof(m_stM.szCd), sizeof(m_szName))은 그대로 둠",
       "memcpy(pOut, buf + offsetof(MSG, szCd), sizeof(m_stM.szCd));" in pa and "sizeof(m_szName));" in pa)
 cur_ex = [c[1] for v in ra["layout"].values() for c in (v if isinstance(v, list) else []) if c and c[0] == "=expr"]
