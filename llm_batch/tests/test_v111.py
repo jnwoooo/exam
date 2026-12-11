@@ -278,7 +278,7 @@ check("cursor: replace: 직선 코드의 지역 커서는 offsetof 로(커서 �
       and "nPos += 6;" in o1)
 check("cursor: replace: 매크로·sizeof(타입)를 더한 커서(LEN_CODE, sizeof(int) + 2)도 바꿈",
       o1.count("p + offsetof(MSG_HDR, szUser)") >= 2 and "nPos += LEN_CODE;" in o1)
-check("cursor: replace: switch 안의 커서는 바꾸지 않고 사유를 남김", "cursor: replace 를 줬지만 바꾸지 않음: switch 안" in sc1)
+check("cursor: replace: switch 안의 커서는 바꾸지 않고 사유를 남김", ("cursor: replace 를 줬지만 바꾸지 않음: switch 안" in sc1 or "커서 치환을 허용했지만 바꾸지 않음: switch 안" in sc1))   # (0.18.3) 허용 근거가 요청문·실행 설정일 수도 있어 글이 바뀜
 rl = run_req("cur2", pk, {"id": "REQ-BUF", "type": "buffer_fields", "method": "local_copy", "llm": "off"})
 check("method: local_copy 도 매크로로 바뀐 커서를 확정하지 않음(0.10.x 부터 있던 결함)", "memcpy(u, msg_p.szUser" not in (changed(rl, "Src/K.cpp") or "").split("int K_Macro(")[-1].split("int K_Const(")[0])
 if HAVE_GXX:

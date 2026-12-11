@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.18.2"
+VERSION = "0.18.3"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -502,6 +502,8 @@ DEFAULT_SERVER = {
         "lib_check": 60,             # (0.16.4) dumpbin 으로 점검하는 .lib 수의 상한(Windows). 0 이면 하지 않는다
         "llm_gate": True,            # (0.17.2) --compat-llm 3 이면 단계를 돌기 전에 sLLM 연결을 확인하고 닿지 않으면 멈춘다.
                                      # false 면 확인하지 않는다(0.17.1 까지: 주소가 없거나 닿지 않으면 sLLM 대상은 수동 검토·대기로 간다)
+        "sx_cursor": "keep",         # (0.18.3) 전문 버퍼의 커서 위치(nPos 등)를 offsetof 로 바꾸는가. keep: 바꾸지 않음(기본), replace: 근거가 입증된 접근만 바꿈.
+                                     # 요청 파일의 cursor, 요청문의 명시('커서 위치도 치환')가 앞선다
         "sx_match": "relation",      # (0.17.0) 전문 버퍼에 기존 구조체를 대응시키는 근거. relation: 버퍼와 구조체의 선언·캐스팅·복사 관계(또는 요청의
                                      # struct, 요청문이 이름을 적은 구조체)가 있어야 바꾼다. layout: 위치·길이만 맞아도 바꾼다(0.16.23 까지의 동작). 요청의 match 가 앞선다
         "deprecation_scan": True,    # (0.16.1) Windows 에서 컴파일러로 CRT·SDK 헤더를 전처리해 사용 중단 목록을 모은다(설정 안내의 탐지에 더함). out/deprecation_scan.md
@@ -11783,27 +11785,66 @@ def _case36(fn, pos, call, body):
 _SX_PLAIN_TYPES = ("char", "float", "double", "BYTE", "WORD", "DWORD", "BOOL")   # 배치 검사에서 이름 그대로 쓸 수 있는 기본 타입(기존 목록)
 
 
+def _sx_outer_decl(fn, var):
+    """(0.18.3) 지역 변수가 아닌 이름(메서드가 속한 클래스의 멤버, 파일 범위 변수)의 선언: {"type", "dims", "ptr", "kind", "text"} 또는 None.
+    lookup_decl(outer_struct 가 쓰는 것)이 찾은 선언 글에서 타입과 칸 수를 읽는다. 확정하지 못한 선언(후보 여럿)은 쓰지 않는다."""
+    try:
+        _e, r = fn.outer_struct(var)
+    except Exception:
+        return None
+    if not r or r.get("kind") not in ("member", "global") or not r.get("certain"):
+        return None
+    txt = re.sub(r"\s*\((?:클래스 \S+ 의 멤버|\S+ 의 파일 범위 선언)\)\s*$", "", str(r.get("text") or "")).strip()
+    m = re.search(r"(?<![\w.>])%s\s*((?:\[[^\[\]]*\]\s*)*)(?=[;,=)]|$)" % re.escape(var), txt)
+    if not m:
+        return None
+    head = txt[:m.start()]                                      # 이름 앞: 타입(여러 선언이면 첫 선언까지)
+    last = head.rsplit(",", 1)[-1] if "," in head else head
+    first = head.split(",")[0]
+    if "," in head:
+        first = re.sub(r"[*&\s]*[A-Za-z_]\w*\s*(?:\[[^\[\]]*\]\s*)*(?:=[^,]*)?$", "", first)
+    tp = " ".join(re.sub(r"\b(?:static|mutable|volatile|const|extern)\b", " ", first.replace("*", " ").replace("&", " ")).split())
+    if not tp:
+        return None
+    return {"type": tp, "dims": [x.strip() for x in re.findall(r"\[([^\[\]]*)\]", m.group(1))], "ptr": "*" in last or "&" in last,
+            "kind": r["kind"], "text": txt[:120]}
+
+
 def _sx_sizeof_norm(ctx, fn, inner):
     """(0.18.2) sizeof(inner) 를 파일 범위에서 컴파일로 확인할 수 있는 식으로. 돌려주는 값: 식 또는 None(정하지 못함)
-    타입 이름은 그대로, 지역 구조체 변수는 sizeof(타입), 변수.필드는 sizeof(((타입*)0)->필드), 지역 배열은 sizeof(타입[칸 수])로 바꾼다."""
+    타입 이름은 그대로, 지역 구조체 변수는 sizeof(타입), 변수.필드는 sizeof(((타입*)0)->필드), 지역 배열은 sizeof(타입[칸 수])로 바꾼다.
+    (0.18.3) 지역 변수가 아닌 이름(클래스 멤버, 파일 범위 변수)도 실제 선언(_sx_outer_decl)의 타입으로 같은 꼴을 만든다."""
     t = " ".join(inner.split())
     sxv = fn.sx
     m = re.match(r"^(?:struct\s+|unsigned\s+|signed\s+)?([A-Za-z_]\w*)\s*(\*?)$", t)
-    if m and (m.group(1) in sxv["by_name"] or m.group(1) in _SX_INT_TYPES or m.group(1) in _SX_PLAIN_TYPES) and fn.decl_of(m.group(1)) is None:
-        return "sizeof(%s)" % t                                # 타입 이름(지역 변수 이름이 아니다)
-    if re.match(r"^[A-Za-z_ ]+\*?$", t) and _sx_base_size(t.rstrip("*").strip()) is not None and fn.decl_of(t.split()[-1].rstrip("*")) is None:
+    if m and (m.group(1) in sxv["by_name"] or m.group(1) in _SX_INT_TYPES or m.group(1) in _SX_PLAIN_TYPES) and fn.decl_of(m.group(1)) is None \
+            and _sx_outer_decl(fn, m.group(1)) is None:
+        return "sizeof(%s)" % t                                # 타입 이름(변수 이름이 아니다)
+    if re.match(r"^[A-Za-z_ ]+\*?$", t) and _sx_base_size(t.rstrip("*").strip()) is not None and fn.decl_of(t.split()[-1].rstrip("*")) is None \
+            and _sx_outer_decl(fn, t.split()[-1].rstrip("*")) is None:
         return "sizeof(%s)" % t                                # unsigned char 같은 기본 타입
     cst = lambda x: bool(_SX_LIT.match(x.strip())) or all(w in fn.consts and w not in fn.ints for w in re.findall(r"[A-Za-z_]\w*", x))
+
+    def decl(v):
+        """지역 선언(decl_of) 또는 지역이 아닌 선언(_sx_outer_decl): {"type", "dims", "ptr"} 와 구조체 항목"""
+        dc = fn.decl_of(v)
+        if dc is not None:
+            return dc, fn.decl_struct(v)
+        od = _sx_outer_decl(fn, v)
+        if od is None:
+            return None, None
+        e = next((sxv["by_name"][w] for w in re.findall(r"[A-Za-z_]\w*", od["type"]) if w in sxv["by_name"]), None)
+        return od, e
+
     m = re.match(r"^([A-Za-z_]\w*)\s*((?:\[[^\[\]]*\]\s*)*)$", t)
-    if m:                                                      # 변수나 배열 칸: sizeof(var), sizeof(arr[2])
-        dc = fn.decl_of(m.group(1))
+    if m:                                                      # 변수나 배열 칸: sizeof(var), sizeof(arr[2]), sizeof(m_szName)
+        dc, e = decl(m.group(1))
         if dc is None or dc["ptr"]:
-            return None                                        # 이 함수의 변수가 아니거나 포인터
+            return None                                        # 선언을 찾지 못했거나 포인터
         k = m.group(2).count("[")                              # 붙인 첨자 수
         dims = dc["dims"][k:]
         if k > len(dc["dims"]) or not all(cst(x) for x in dims):
             return None
-        e = fn.decl_struct(m.group(1))
         if e is not None and e.get("ok"):
             tn = _sx_type_text(ctx, e, fn.d)
         elif _sx_base_size(dc["type"]) is not None:
@@ -11813,10 +11854,9 @@ def _sx_sizeof_norm(ctx, fn, inner):
         if not tn:
             return None
         return "sizeof(%s%s)" % (tn, "".join("[%s]" % x.strip() for x in dims))
-    m = re.match(r"^([A-Za-z_]\w*)\s*((?:\[[^\[\]]*\]\s*)*)(->|\.)\s*([A-Za-z_][\w.\[\]\s]*)$", t.replace("->", "->"))
-    if m:                                                      # 변수.필드, 포인터->필드, 배열[k].필드
-        dc = fn.decl_of(m.group(1))
-        e = fn.decl_struct(m.group(1))
+    m = re.match(r"^([A-Za-z_]\w*)\s*((?:\[[^\[\]]*\]\s*)*)(->|\.)\s*([A-Za-z_][\w.\[\]\s]*)$", t)
+    if m:                                                      # 변수.필드, 포인터->필드, 배열[k].필드, 멤버.필드
+        dc, e = decl(m.group(1))
         if dc is None or e is None or not e.get("ok"):
             return None
         if (m.group(3) == "->") != bool(dc["ptr"]) and not (m.group(3) == "." and m.group(2)):
@@ -11878,6 +11918,25 @@ def _sx_split_and(t):
 def _sx_split_or(t):
     """(0.18.2) 검사 조건을 || 로 나눈 조각. 맨 바깥에 && 가 있으면 빈 목록(조각 하나가 참이어도 갈래로 가지 않을 수 있다)"""
     return [] if len(_sx_split_top(t, "&&")) > 1 else _sx_split_top(t, "||")
+
+
+_SX_CUR_KEEP = "(요청 파일의 cursor: replace, 요청문의 '커서 위치도 치환', 실행 설정 limits.sx_cursor: replace 로 바꿀 수 있음)"   # (0.18.3) 커서를 바꾸지 않을 때 붙이는 안내
+_ASK_CUR_RX = re.compile(r"(?:커서|위치\s*변수|누적\s*위치|오프셋\s*변수|offset\s*변수|cursor)", re.I)
+_ASK_CUR_YES = re.compile(r"(?:치환|바꾸|바꿔|바꿀|변환|replace|offsetof)", re.I)
+_ASK_CUR_NO = re.compile(r"(?:커서|위치\s*변수|누적\s*위치|오프셋\s*변수|offset\s*변수|cursor)[^.。\n]{0,30}?(?:바꾸지|치환하지|변환하지|건드리지|손대지)\s*(?:말|않|마)"
+                         r"|(?:커서|위치\s*변수|누적\s*위치|cursor)[^.。\n]{0,20}?(?:그대로|유지|keep)", re.I)
+
+
+def _ask_cursor_policy(text):
+    """(0.18.3) 요청문이 커서 위치의 치환을 밝혔는가. 돌려주는 값: ("replace"|"keep"|None, 근거 글)
+    커서(위치 변수, 누적 위치)를 가리키는 말과 치환·변환을 뜻하는 말이 같은 문장에 있으면 replace, 바꾸지 말라·그대로 두라면 keep, 말이 없으면 None"""
+    for sent in re.split(r"[.。\n]|(?<=[다요])\s", text or ""):
+        if _ASK_CUR_NO.search(sent):
+            return "keep", sent.strip()[:80]
+        m = _ASK_CUR_RX.search(sent)
+        if m and _ASK_CUR_YES.search(sent[m.start():]):
+            return "replace", sent.strip()[:80]
+    return None, ""
 
 
 def _sx_accum(name, rhs):
@@ -13998,33 +14057,70 @@ def _sx_full_layout(e, spans, extra=()):
     return bool(hit) and len(hit) + len(hit_e) >= 2 and not [sp for sp in spans if sp[0] < e["size"] and sp not in keys]
 
 
-def _sx_rel_pick(ctx, fn, sx, buf, spans, rows, rel, full_only=False, extra=()):
-    """(0.18.0) 배치가 다 맞는 구조체가 없을 때: 위치·길이가 필드와 꼭 같은 접근이 1곳 이상이고 버퍼와의 관계 근거(_sx_relation: 선언 sizeof,
-    캐스팅, 복사, 필드 단위 복사)가 있는 구조체가 하나뿐이면 그것을 고른다. 위치가 비슷하다는 것만으로는 고르지 않는다(근거가 없으면 None).
-    (0.18.2) full_only: 배치가 모두 맞는 후보 가운데서만 고른다(배치 1순위가 관계에서 떨어졌을 때 다시 고르기).
-    돌려주는 값: (구조체 항목 또는 None, 관계 근거 글, 고르지 못한 사유)"""
+def _sx_embeds(t, p, ln):
+    """(0.18.3) 구조체 t 의 처음 ln 바이트가 구조체 p 의 처음 ln 바이트와 같은 배치인가(p 가 t 의 앞부분 = 헤더 등).
+    크기만 견주지 않는다: p 의 잎 필드(ln 안의 것)마다 t 에 위치·크기가 같은 필드가 있어야 한다. 잎이 ln 경계에 걸치면 같은 배치로 보지 않는다."""
+    if ln is None or ln <= 0 or ln > t["size"] or ln > p["size"]:
+        return False
+    keys = {(x["off"], x["size"]) for x in t["nodes"]}
+    leaves = [x for x in p["nodes"] if x.get("leaf") and x["off"] < ln]
+    if not leaves:
+        return False
+    for x in leaves:
+        if x["off"] + x["size"] > ln or (x["off"], x["size"]) not in keys:
+            return False
+    return True
+
+
+def _sx_rel_resolve(ctx, fn, sx, buf, rows, rel):
+    """(0.18.3) 버퍼와 관계 근거가 있는 구조체를 모두 모아, 전체 전문과 일부 구간(헤더 복사 등)을 나눠 하나로 정한다.
+    근거마다 적용 범위(위치 0 부터 len 바이트)를 함께 본다. 다른 근거의 구조체를 모두 그 범위에서 같은 배치로 담는 구조체가 꼭 하나면 그것(전체 전문)을 고른다.
+    크기가 같다는 것만으로는 담는다고 보지 않는다(_sx_embeds 는 잎 필드의 위치·크기를 견준다). 버퍼 크기를 알면 그보다 큰 구조체는 고르지 않는다.
+    돌려주는 값: (구조체 항목 또는 None, 근거 글, 고르지 못한 사유)"""
     reach = _inc_reach(ctx, rel)
-    got = []
+    body = fn.s[fn.blk["head"]:fn.blk["close"]]
+    words = set(re.findall(r"[A-Za-z_]\w*", body))             # 함수에 나오는 이름(구조체 이름, 포인터 typedef, 변수)
+    alias = {n for a, n in (sx.get("ptrs") or {}).items() if a in words}
+    var_t = set()                                              # 함수에 나오는 변수(지역·멤버)의 구조체
+    for v in set(re.findall(r"&\s*([A-Za-z_]\w*)|([A-Za-z_]\w*)\s*(?:\.|->)", body)):
+        for w in v:
+            if w:
+                try:
+                    x = fn.decl_struct(w)
+                except Exception:
+                    x = None
+                if x is not None:
+                    var_t.add(id(x))
+    got = OrderedDict()
     for e in sx["list"]:
-        if not e.get("ok") or not e.get("names") or e["rel"] not in reach:
+        if not e.get("ok") or not e.get("names") or e["rel"] not in reach or id(e) in got:
             continue
-        keys = {(x["off"], x["size"]) for x in e["nodes"]}
-        if not [sp for sp in spans if sp in keys]:
-            continue
-        full = _sx_full_layout(e, [sp for sp in spans if sp not in extra], extra)
-        if full_only and not full:
-            continue
-        ev = _sx_relation(fn, sx, buf, e, rows)
-        if ev:
-            got.append((e, ev, full))
-    uniq = OrderedDict((id(e), (e, ev, full)) for e, ev, full in got)
-    if len(uniq) > 1:                                          # (0.18.2) 관계 근거가 있는 구조체가 둘 이상: 하나로 정하지 못함(어느 쪽도 고르지 않는다)
-        return None, "", "관계 근거가 있는 구조체가 둘 이상(%s)이라 하나로 정하지 못함" % ", ".join(
-            "%s: %s" % (e["names"][-1], ev[:50]) for e, ev, _f in list(uniq.values())[:3])
-    if not uniq:
+        if not (set(e["names"]) & (words | alias)) and id(e) not in var_t:
+            continue                                           # 이 함수가 이름도 변수도 쓰지 않는 구조체: 관계 근거가 있을 수 없다
+        info = _sx_relation_info(fn, sx, buf, e, rows)
+        if info:
+            got[id(e)] = (e, info)
+    if not got:
         return None, "", ""
-    e, ev, full = next(iter(uniq.values()))
-    return e, ev + ("" if full else " (배치가 모두 맞지는 않음: 필드와 같은 접근만 바꾸고 어긋나는 접근은 사유와 함께 둔다)"), ""
+    bsize = fn.local_size(buf) if re.match(r"^[A-Za-z_]\w*$", buf) else None
+    rels = list(got.values())
+    if len(rels) == 1:
+        e, info = rels[0]
+        return e, info["text"], ""
+    conts = []
+    for t, ti in rels:
+        if bsize is not None and t["size"] > bsize:
+            continue                                           # 버퍼보다 큰 구조체는 전체 전문이 아니다
+        if all(p is t or _sx_embeds(t, p, pi["len"]) for p, pi in rels):
+            conts.append((t, ti))
+    desc = lambda x: "%s: %s(0~%d바이트)" % (x[0]["names"][-1], x[1]["text"][:60], x[1]["len"])
+    if len(conts) == 1:
+        t, ti = conts[0]
+        part = ["%s 는 %s 의 처음 %d바이트와 배치가 같음(%s)" % (p["names"][-1], t["names"][-1], pi["len"], pi["text"][:60]) for p, pi in rels if p is not t]
+        return t, "%s (전체 전문. 부분 관계: %s)" % (ti["text"], "; ".join(part[:3])), ""
+    if len(conts) > 1:
+        return None, "", "관계 근거가 있는 구조체가 둘 이상(%s)이고 서로 배치가 같아 하나로 정하지 못함" % ", ".join(desc(x) for x in conts[:3])
+    return None, "", "관계 근거가 있는 구조체가 둘 이상(%s)이고 한쪽이 다른 쪽을 같은 위치·배치로 담지 않아(실제 후보 충돌) 하나로 정하지 못함" % ", ".join(desc(x) for x in rels[:3])
 
 
 def _sx_node_for(e, shift, r):
@@ -14303,7 +14399,7 @@ def _sx_plan_offset(ctx, f, buf, plan, e, mapped, opts=None):
         t = " ".join(txt.split())[:30]
         ids = re.findall(r"[A-Za-z_]\w*", txt)
         if ids and any(x in fn.ints for x in ids):
-            return "위치가 커서 변수(%s). 커서 위치는 바꾸지 않는다(요청의 cursor: replace 로 바꿀 수 있음)" % t
+            return "위치가 커서 변수(%s). 커서 위치는 바꾸지 않는다%s" % (t, _SX_CUR_KEEP)
         if r is not None and node is not None and r["off"] is not None and not r["off"][0]:   # (0.11.0) 대응은 확인했다: 정해 준 꼴로 sLLM 에 맡긴다
             r["llm_fix"] = {"tname": tname, "path": node["path"], "size": node["size"] if (r["len"] == node["size"] and not r["form"].startswith("elem")) else None,
                             "idx": (r["off"][1] - node["off"]) if r["form"].startswith("elem") else 0, "names": e["names"][-1]}
@@ -14323,8 +14419,8 @@ def _sx_plan_offset(ctx, f, buf, plan, e, mapped, opts=None):
             lc = r["loop_cell"]
             cellp = "%s[%d]%s" % (lc["arr"], lc["e0"], ("." + lc["sub"]) if lc["sub"] else "")
             if not cur_ok:
-                r["out"] = ("반복 주소 확인: 바퀴마다 %s 의 칸 %d부터(시작 %d, 간격 %d). 커서·반복 위치는 바꾸지 않는다(요청의 cursor: replace 로 바꿀 수 있음)"
-                            % (lc["arr"], lc["e0"], lc["A"], lc["B"]))
+                r["out"] = ("반복 주소 확인: 바퀴마다 %s 의 칸 %d부터(시작 %d, 간격 %d). 커서·반복 위치는 바꾸지 않는다"
+                            % (lc["arr"], lc["e0"], lc["A"], lc["B"])) + _SX_CUR_KEEP
                 continue
             L = fn.loops[lc["base"]]
             iv = next((v for v, stp in sorted(L["idx"].items()) if stp == 1 and L["entry"].get(v) == ("", 0) and v not in L["body_mods"]), None)
@@ -14393,7 +14489,7 @@ def _sx_plan_offset(ctx, f, buf, plan, e, mapped, opts=None):
             lit = ck == "lit"
             cs = cur_safe(r, s0[op + 1:cl]) if (not ck and cur_ok and r["off"][0] == "") else (False, "")
             if not ck and not cs[0]:
-                r["out"] = (why_not(s0[op + 1:cl], r, node).replace(" 커서 위치는 바꾸지 않는다(요청의 cursor: replace 로 바꿀 수 있음)", " cursor: replace 를 줬지만 바꾸지 않음: " + cs[1])
+                r["out"] = (why_not(s0[op + 1:cl], r, node).replace(" 커서 위치는 바꾸지 않는다" + _SX_CUR_KEEP, " 커서 치환을 허용했지만 바꾸지 않음: " + cs[1])
                             if cs[1] else why_not(s0[op + 1:cl], r, node))
                 continue
             cur_checks = cs[1] if cs[0] else []
@@ -14417,7 +14513,7 @@ def _sx_plan_offset(ctx, f, buf, plan, e, mapped, opts=None):
             lit = ck == "lit"
             cs = cur_safe(r, s0[plus + 1:b]) if (plus >= 0 and not ck and cur_ok and r["off"][0] == "") else (False, "")
             if plus < 0 or (not ck and not cs[0]):
-                r["out"] = ((why_not(s0[plus + 1:b], r, node).replace(" 커서 위치는 바꾸지 않는다(요청의 cursor: replace 로 바꿀 수 있음)", " cursor: replace 를 줬지만 바꾸지 않음: " + cs[1])
+                r["out"] = ((why_not(s0[plus + 1:b], r, node).replace(" 커서 위치는 바꾸지 않는다" + _SX_CUR_KEEP, " 커서 치환을 허용했지만 바꾸지 않음: " + cs[1])
                              if cs[1] else why_not(s0[plus + 1:b], r, node))) \
                     if plus >= 0 else "위치 식을 나누지 못함"
                 continue
@@ -14647,7 +14743,15 @@ def _sx_owner_field(fn, buf):
 
 
 def _sx_relation(fn, sx, buf, e, rows=()):
-    """(0.17.0) 버퍼 buf 와 구조체 e 사이에 코드가 보여 주는 관계. 돌려주는 값: 근거 글(없으면 빈 글)
+    """(0.17.0) 버퍼 buf 와 구조체 e 사이에 코드가 보여 주는 관계의 근거 글(없으면 빈 글). 근거의 종류·길이는 _sx_relation_info"""
+    x = _sx_relation_info(fn, sx, buf, e, rows)
+    return x["text"] if x else ""
+
+
+def _sx_relation_info(fn, sx, buf, e, rows=()):
+    """(0.18.3) 버퍼 buf 와 구조체 e 사이의 관계 근거. 돌려주는 값: {"text", "kind": decl|cast|copy|fields, "off": 0, "len": 덮는 바이트 수} 또는 None
+    근거는 모두 버퍼의 처음(위치 0)에서 시작한다. len 은 선언이면 구조체 크기(버퍼 전체), 캐스팅이면 구조체 크기, 복사면 복사 길이,
+    필드 단위 복사면 맞은 필드의 끝. 아래 설명은 0.17.0 의 _sx_relation 과 같다.
     위치·길이가 필드와 맞는 것은 후보를 고르는 근거일 뿐, 그 버퍼가 그 구조체라는 근거가 아니다. 아래 가운데 하나가 이 함수에 있어야 한다.
       선언: 버퍼의 크기가 sizeof(구조체) 또는 sizeof(그 구조체 변수)
       캐스팅: (구조체 *)버퍼, (구조체 포인터 typedef)버퍼, reinterpret_cast<구조체 *>(버퍼)
@@ -14655,7 +14759,7 @@ def _sx_relation(fn, sx, buf, e, rows=()):
       필드 단위 복사: 확정한 접근 2곳 이상이 같은 문장에서 그 구조체 변수의 필드와 주고받고, 버퍼의 위치·길이가 그 필드의 위치·크기와 같다"""
     names = [n for n in (e.get("names") or []) if n]
     if not names:
-        return ""
+        return None
     alias = [a for a, n in (sx.get("ptrs") or {}).items() if n in names]
     nm = "|".join(re.escape(n) for n in names)
     s = fn.s[fn.blk["head"]:fn.blk["close"]]
@@ -14691,7 +14795,7 @@ def _sx_relation(fn, sx, buf, e, rows=()):
     for dim in (dc or {}).get("dims") or []:
         hit = sizeof_e(dim)
         if hit:
-            return "선언: %s[%s]" % (buf, " ".join(dim.split()))
+            return {"text": "선언: %s[%s]" % (buf, " ".join(dim.split())), "kind": "decl", "off": 0, "len": e["size"]}
     pats = [r"\(\s*(?:const\s+)?(?:struct\s+|union\s+)?(?:%s)\s*(?:const\s*)?\*\s*\)\s*\(?\s*&?\s*%s(?![\w\[]|\s*[+\-]\s*[\w(])" % (nm, b),
             r"\breinterpret_cast\s*<\s*(?:const\s+)?(?:%s)\s*(?:const\s*)?\*\s*>\s*\(\s*%s\s*\)" % (nm, b)]
     if alias:
@@ -14699,7 +14803,7 @@ def _sx_relation(fn, sx, buf, e, rows=()):
     for px in pats:
         for m in re.finditer(px, s):
             if mine(m.end() - 1):
-                return "캐스팅: " + " ".join(m.group(0).split())
+                return {"text": "캐스팅: " + " ".join(m.group(0).split()), "kind": "cast", "off": 0, "len": e["size"]}
     for m in re.finditer(r"\b(%s)\s*\(" % "|".join(_SX_COPY_CALLS), s):
         op = m.end() - 1
         cl = _match_fwd(s, op, "(", ")", 20000)
@@ -14716,8 +14820,10 @@ def _sx_relation(fn, sx, buf, e, rows=()):
                 continue
             v = re.match(r"^&\s*([A-Za-z_]\w*)$", x)
             if (v and is_e(v.group(1), False)) or (re.match(r"^[A-Za-z_]\w*$", x) and is_e(x, True)) or sizeof_e(x):
-                return "복사: " + " ".join(s[m.start():cl + 1].split())[:120]
-    seen = []                                                  # 필드 단위 복사: 문장의 다른 인자가 같은 위치·크기의 필드
+                n_ = fn.ev(args[2], {}) if len(args) >= 3 else None   # (0.18.3) 복사 길이(모르면 구조체 크기)
+                ln_ = n_[1] if (n_ is not None and not n_[0] and 0 < n_[1] <= e["size"]) else e["size"]
+                return {"text": "복사: " + " ".join(s[m.start():cl + 1].split())[:120], "kind": "copy", "off": 0, "len": ln_}
+    seen, ends = [], []                                        # 필드 단위 복사: 문장의 다른 인자가 같은 위치·크기의 필드(ends: 필드의 끝)
     for r in rows:
         if r.get("off") is None or r["off"][0] or not r.get("len") or r["form"].startswith("elem"):
             continue
@@ -14729,10 +14835,11 @@ def _sx_relation(fn, sx, buf, e, rows=()):
             node = next((x for x in e["nodes"] if x["path"] == path), None)
             if node is not None and node["off"] == r["off"][1] and node["size"] == r["len"]:
                 seen.append("%s.%s" % (m.group(1), path))
+                ends.append(node["off"] + node["size"])
                 break
     if len(set(seen)) >= 2:
-        return "필드 단위 복사: " + ", ".join(sorted(set(seen))[:4])
-    return ""
+        return {"text": "필드 단위 복사: " + ", ".join(sorted(set(seen))[:4]), "kind": "fields", "off": 0, "len": max(ends)}
+    return None
 
 
 def _sx_plan_buffer(ctx, f, buf, opts, sx):
@@ -14848,20 +14955,21 @@ def _sx_plan_buffer(ctx, f, buf, opts, sx):
                                       see=lambda c: c["rel"] in _inc_reach(ctx, f["rel"]), extra=elem_spans)
     rel_first, amb = "", ""
     by_rel = not forced and str(opts.get("match") or "relation") != "layout"
-    if e is not None and by_rel and not (set(e["names"]) & set(opts.get("hint") or ())) and not _sx_relation(fn, sx, buf, e, fixed):
-        e2, ev2, amb = _sx_rel_pick(ctx, fn, sx, buf, spans | elem_spans, fixed, f["rel"], full_only=True, extra=elem_spans)
-        if e2 is not None:                                     # (0.18.2) 배치 1순위가 관계에서 떨어짐: 배치와 관계가 모두 맞는 다른 후보(실제 타입)를 고른다
-            e, rel_first = e2, ev2 + " (배치가 맞는 %s 는 관계 근거가 없어 다시 고름)" % e["names"][-1]
-        elif not amb:
-            e2, ev2, amb = _sx_rel_pick(ctx, fn, sx, buf, spans | elem_spans, fixed, f["rel"], extra=elem_spans)
-            if e2 is not None:                                 # 배치가 다 맞지는 않아도 관계 근거가 있는 구조체 하나
-                e, rel_first = e2, ev2 + " (배치가 맞는 %s 는 관계 근거가 없어 다시 고름)" % e["names"][-1]
-                plan["partial"] = "배치가 모두 맞지는 않음" in ev2
-    if e is None and by_rel:
-        e, rel_first, amb = _sx_rel_pick(ctx, fn, sx, buf, spans | elem_spans, fixed, f["rel"], extra=elem_spans)   # (0.18.0) 배치가 다 맞지 않아도 관계 근거가 있는 구조체 하나
-        if e is not None:
-            plan["partial"] = "배치가 모두 맞지는 않음" in rel_first
-    if amb and (e is None or not rel_first):                   # (0.18.2) 관계 근거가 둘 이상: 사유를 그대로 적는다
+    hinted = e is not None and bool(set(e["names"]) & set(opts.get("hint") or ()))
+    if by_rel and not hinted:                                  # (0.18.3) 배치로 고른 경우와 관계로 다시 고르는 경우 모두 같은 최종 판정(전체/부분 관계, 실제 후보 충돌)
+        t, ev_t, amb = _sx_rel_resolve(ctx, fn, sx, buf, fixed, f["rel"])
+        if t is not None:
+            keys_t = {(x["off"], x["size"]) for x in t["nodes"]}
+            if not [sp for sp in spans | elem_spans if sp in keys_t]:
+                e, amb = None, "관계로 정한 구조체 %s(%s)의 필드와 위치·길이가 같은 접근이 없음" % (t["names"][-1], ev_t[:60])
+            else:
+                if e is not None and t is not e:
+                    ev_t += " (배치가 맞는 %s 대신 관계로 정한 %s)" % (e["names"][-1], t["names"][-1])
+                if not _sx_full_layout(t, list(spans), elem_spans):
+                    ev_t += " (배치가 모두 맞지는 않음: 필드와 같은 접근만 바꾸고 어긋나는 접근은 사유와 함께 둔다)"
+                    plan["partial"] = True
+                e, rel_first = t, ev_t
+    if amb and not rel_first:                                  # (0.18.2) 관계 근거가 둘 이상이고 하나로 정하지 못함: 사유를 그대로 적는다
         e, why = None, "보류(%s). 맞는 구조체를 요청 파일의 struct 로 지정하면 바꾼다" % amb
         plan["hold"] = True
     if e is None:                                              # 2) 대응하는 구조체가 없거나 정하지 못했다
@@ -15060,21 +15168,12 @@ def _sx_plan_loop_only(ctx, f, buf, plan, opts, sx, loop_rows):
             plan["why"] = "요청의 구조체 %s 을(를) 쓸 수 없음" % forced
             return plan
     else:
-        reach = _inc_reach(ctx, f["rel"])
-        got = []
-        for e2 in sx["list"]:
-            if not e2.get("ok") or not e2.get("names") or e2["rel"] not in reach:
-                continue
-            rel_ev = _sx_relation(fn, sx, buf, e2, [])             # 관계 근거가 먼저다(칸이 맞지 않는 접근은 대응시킬 때 접근마다 사유를 남긴다)
-            if rel_ev:
-                got.append((e2, rel_ev))
-        if len({id(x[0]) for x in got}) != 1:
-            plan["why"] = ("반복 안의 접근만 있고, 버퍼와의 관계 근거가 있는 구조체를 %s" % ("찾지 못함" if not got else "하나로 정하지 못함(관계 근거가 있는 구조체가 둘 이상: %s)" % ", ".join(
-                "%s: %s" % (x[0]["names"][-1], x[1][:50]) for x in got[:3])))
+        e, ev, amb = _sx_rel_resolve(ctx, fn, sx, buf, [], f["rel"])   # (0.18.3) 관계 근거가 먼저다. 전체/부분 관계와 실제 후보 충돌을 같은 기준으로 판정
+        if e is None:
+            plan["why"] = "반복 안의 접근만 있고, 버퍼와의 관계 근거가 있는 구조체를 %s" % ("찾지 못함" if not amb else "하나로 정하지 못함(%s)" % amb)
             for r in loop_rows:
                 r["out"] = plan["why"]
             return plan
-        e, ev = got[0]
     name = e["names"][-1]
     if not _sx_sees(ctx, f["rel"], e, d, fn.blk["head"]):
         plan["why"] = "구조체 %s 의 정의(%s)가 이 파일에서 보이는지 확인하지 못함(include 를 찾지 못함)" % (name, e["rel"])
@@ -15314,7 +15413,15 @@ def _sx_request(ctx, ft, files):
         stat[box][key] = stat[box].get(key, 0) + n
 
     if kind == "buffer_fields":
-        opts = {"cast": ft.get("cast"), "struct": ft.get("struct"), "method": ft.get("method"), "cursor": ft.get("cursor"),
+        cur_cfg = str(ctx.cfg["limits"].get("sx_cursor") or "keep").lower()
+        if ft.get("cursor"):                                   # (0.18.3) 커서 치환 정책과 그 근거: 요청(파일·요청문) > 실행 설정 > 기본(유지)
+            cur_pol, cur_src = str(ft["cursor"]).lower(), ft.get("_cursor_src") or "요청 파일의 cursor"
+        elif cur_cfg in ("keep", "replace") and cur_cfg != "keep":
+            cur_pol, cur_src = cur_cfg, "실행 설정 limits.sx_cursor"
+        else:
+            cur_pol, cur_src = "keep", "기본(바꾸지 않음)"
+        stat["cursor"] = [cur_pol, cur_src]
+        opts = {"cast": ft.get("cast"), "struct": ft.get("struct"), "method": ft.get("method"), "cursor": cur_pol,
                 "match": ft.get("match") or ctx.cfg["limits"].get("sx_match") or "relation", "hint": list(ft.get("_struct_hint") or [])}   # (0.17.0) 구조체를 고르는 근거, 요청문이 이름을 적은 구조체
         opts.update(no_cast=bool(cond.get("no_cast")), no_local=bool(cond.get("no_local")))   # (0.18.2) 요청 조건을 기계적 생성 경로에도 건다
         if opts["no_cast"] and str(opts.get("cast") or "") == "add":
@@ -17180,9 +17287,12 @@ def _analyze_asks(ctx, files):
                 tables = [x for x in real if "문자열의 배열로 보임" in x[1] or "레코드 번호로 보임" in x[1]
                           or "지원하지 않는 선언" in x[1]]           # (0.17.0) 지원하지 않는 선언도 사용자가 가리킨 실제 배열이다(전체로 넓히지 않는다)
                 if sx_names or (not made and not tables and has_sx):
+                    cpol, csrc = _ask_cursor_policy(ask["text"])   # (0.18.3) 요청 원문이 커서 치환을 밝혔는가(모델의 지시문이 아니라 사용자의 글로 정한다)
                     for suffix, t in (("-buf", "buffer_fields"), ("-rec", "record_group")):
                         ft = {"id": iid + suffix, "type": t, "targets": list(sx_names), "_auto": True, "_text": it["instruction"],
                               "_struct_hint": list(hints), "_files": list(scope)}   # (0.17.3) 의도의 파일 범위
+                        if t == "buffer_fields" and cpol:
+                            ft["cursor"], ft["_cursor_src"] = cpol, "요청문: %s" % csrc
                         req["features"].append(ft)
                         auto_feats.append(ft)
                     r["result"] += ("구조 분석으로 처리(전문 버퍼의 필드 접근 %s-buf, 지역 병렬 배열의 묶음 %s-rec). 대상: %s. "
@@ -26359,6 +26469,9 @@ def _struct_outcome_lines(ctx):
         L += ["보류한 대상(사유와 푸는 방법, 처음 30개):", ""] + ["- %s: %s" % h for h in holds[:30]]
     if conds:
         L += ["", "기계적 변환에 적용한 요청 조건:", ""] + _table(["조건", "읽은 뜻"], list(conds.items()))
+    curp = [(c["id"], (c.get("sx") or {}).get("cursor")) for c in cons if (c.get("sx") or {}).get("cursor")]
+    if curp:                                                   # (0.18.3) 커서 치환 정책과 근거(요청 파일, 요청문, 실행 설정, 기본)
+        L += ["", "커서 위치 치환(전문 버퍼):", ""] + _table(["요청", "정책", "근거"], [[cid, "바꿈(근거가 입증된 접근만)" if v[0] == "replace" else "바꾸지 않음", v[1]] for cid, v in curp])
     blk = [(c["id"], b) for c in cons for b in (c.get("sx") or {}).get("blocked") or []]   # (0.18.2) 요청 조건으로 막은 생성 경로
     fin_b = ctx.store.get_meta("req_cond_blocked", []) or []
     if blk or fin_b:

@@ -240,7 +240,7 @@ check("C. 반복 몸에 continue 가 있으면 바꾸지 않음", "offsetof" not
 check("C. 간격(18)이 칸 크기(20)와 다르면 바꾸지 않음", "offsetof" not in fb(sa or PROC, "LoopStride") and "간격 18바이트인 배열 필드가 없음" in ra["scan"])
 rb = run("b", pkg, request={"features": [{"id": "REQ-BUF", "type": "buffer_fields"}]})
 check("C. 요청이 cursor: replace 가 아니면(기본) 반복 주소는 바꾸지 않고 사유를 적음",
-      "(i) * sizeof" not in changed(rb, "Src/Proc.cpp") and "커서·반복 위치는 바꾸지 않는다(요청의 cursor: replace 로 바꿀 수 있음)" in rb["scan"])
+      "(i) * sizeof" not in changed(rb, "Src/Proc.cpp") and ("커서·반복 위치는 바꾸지 않는다(요청의 cursor: replace 로 바꿀 수 있음)" in rb["scan"] or "커서·반복 위치는 바꾸지 않는다(요청 파일의 cursor: replace" in rb["scan"]))   # (0.18.3) 안내 글이 바뀜
 check("D. 바꾼 결과를 다시 읽어 반복 주소를 견준 검사를 통과(검사에 걸려 취소되지 않음)",
       "다시 읽은 접근" not in ra["scan"] + ra["report"] and "접근이 다름" not in ra["scan"] + ra["report"] and lc.count("(i) * sizeof") == 3)
 V182 = tuple(int(x) for x in V.VERSION.split(".")) >= (0, 18, 2)   # (0.18.2) 접근 집계는 최종 반영 상태로 센다(반영 / 반영 안 됨 / 정상 유지 / 불일치·보류 / sLLM)

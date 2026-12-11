@@ -429,7 +429,7 @@ check("3. 요소 읽기로만 대상이 된 텍스트 버퍼(tag)는 구조체�
       not [x for x in rx["manual"] if "tag" in str(x)] and "if (tag[1] == '/') return 1;" in ox)
 scan0 = open(os.path.join(r0["run"], "out", "struct_scan.md"), encoding="utf-8").read()
 check("2. 사유 문구: 커서 변수는 '커서 변수'로 적고 cursor: replace 를 안내함(상수 매크로에는 안내하지 않음)",
-      "위치가 커서 변수(pos). 커서 위치는 바꾸지 않는다(요청의 cursor: replace 로 바꿀 수 있음)" in scan0)
+      ("위치가 커서 변수(pos). 커서 위치는 바꾸지 않는다(요청의 cursor: replace 로 바꿀 수 있음)" in scan0 or "위치가 커서 변수(pos). 커서 위치는 바꾸지 않는다(요청 파일의 cursor: replace" in scan0))   # (0.18.3) 안내 글에 요청문·실행 설정도 적음
 if HAVE_GXX:
     bx0 = build_run("x0", {"Src/Msg.h": H, "Src/X.cpp": CX, "Src/main.cpp": DRIVER_X}, ["Src/X.cpp", "Src/main.cpp"])
     bx1 = build_run("x1", {"Src/Msg.h": H, "Src/X.cpp": ox, "Src/main.cpp": DRIVER_X}, ["Src/X.cpp", "Src/main.cpp"])

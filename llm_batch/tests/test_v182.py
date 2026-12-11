@@ -275,9 +275,12 @@ check("B. 같은 이름 커서의 다른 선언(블록)의 근거를 섞지 않�
 
 # C. 관계 후보
 check("C. 배치 1순위(MSG)가 관계에서 떨어지면 관계가 입증되는 OTH(선언 sizeof(OTH))를 다시 고름",
-      "rb + offsetof(OTH, szB)" in fbody(sa, "RelOth") and "(배치가 맞는 MSG 는 관계 근거가 없어 다시 고름)" in ra["scan"])
+      "rb + offsetof(OTH, szB)" in fbody(sa, "RelOth") and ("(배치가 맞는 MSG 는 관계 근거가 없어 다시 고름)" in ra["scan"]
+                                                             or "(배치가 맞는 MSG 대신 관계로 정한 OTH)" in ra["scan"]))   # 0.18.3 부터 같은 판정 글
 check("C. 관계 근거가 있는 구조체가 둘(RA 선언, RB 복사)이면 연결하지 않고 사유를 적음",
-      "offsetof" not in fbody(sa, "TwoRel") and "관계 근거가 있는 구조체가 둘 이상(RA: 선언: qb[sizeof(RA)], RB: 복사" in ra["scan"])
+      "offsetof" not in fbody(sa, "TwoRel") and ("관계 근거가 있는 구조체가 둘 이상(RA: 선언: qb[sizeof(RA)], RB: 복사" in ra["scan"]
+                                                    or ("관계 근거가 있는 구조체가 둘 이상(RA: 선언: qb[sizeof(RA)](0~42바이트), RB: 복사: memcpy(&stB, qb, sizeof(RB))(0~42바이트))" in ra["scan"]
+                                                        and "(실제 후보 충돌)" in ra["scan"])))   # 0.18.3 부터 근거의 범위와 충돌을 적음
 
 # D. 반복 범위
 conv = {n: "offsetof(LISTMSG, item[0].szCd) + (i) * sizeof(((LISTMSG*)0)->item[0])" in fbody(sa, n) for n in NAMES[6:]}
