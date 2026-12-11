@@ -37,102 +37,102 @@ S9 산출      최종 재판정 → diff·보고서·수동 검토 목록 등
 
 | 단계 | 들어가는 함수 | 핵심 함수 |
 |---|---|---|
-| 시작 | [`cmd_run`](vupdate.py#L28756) → [`_make_ctx`](vupdate.py#L28596) | [`collect_opts`](vupdate.py#L1114), [`build_env`](vupdate.py#L724), [`rule_state`](vupdate.py#L3106) |
-| 단계 돌리기 | [`run_pipeline`](vupdate.py#L28269) | [`STAGES`](vupdate.py#L146), [`STAGE_FUNCS`](vupdate.py#L28090) |
-| S0 준비 | [`s0_prepare`](vupdate.py#L9229) | [`find_tools`](vupdate.py#L7800), [`decide_grade`](vupdate.py#L8898), [`backup_reason`](vupdate.py#L8941) |
-| S1 인벤토리 | [`s1_inventory`](vupdate.py#L9524) | [`make_doc`](vupdate.py#L1560), [`parse_vcproj`](vupdate.py#L7967), [`project_checks`](vupdate.py#L8664) |
-| S2 탐지 | [`s2_detect`](vupdate.py#L10276) | [`rule_hits`](vupdate.py#L7163), [`_drop_dead_fixes`](vupdate.py#L7140), [`build_error_scan`](vupdate.py#L9693) |
-| S3 설정흡수 | [`s3_absorb`](vupdate.py#L10349) | — |
-| S4 규칙적용 | [`s4_apply_rules`](vupdate.py#L10380) | — |
-| S5 영향분석 | [`s5_impact`](vupdate.py#L18300) | [`_analyze_asks`](vupdate.py#L17412), [`_user_asks`](vupdate.py#L17689) |
-| S6 sLLM수정 | [`s6_llm`](vupdate.py#L23951) | [`_s6_core_send`](vupdate.py#L24254), [`_handle_response`](vupdate.py#L25353), [`_edit_checks`](vupdate.py#L24767) |
-| S7 병합 | [`s7_merge`](vupdate.py#L25716) | [`build_merged`](vupdate.py#L25683), [`write_merged`](vupdate.py#L25698) |
-| S8 검증 | [`s8_verify`](vupdate.py#L26578) | [`_s8_file`](vupdate.py#L26467), [`verify_static`](vupdate.py#L25776), [`_s8_compile`](vupdate.py#L26360) |
-| S9 산출 | [`s9_report`](vupdate.py#L27003) | [`_issue_final_recheck`](vupdate.py#L26923), [`build_error_recheck`](vupdate.py#L9809) |
-| 완료 | [`run_pipeline`](vupdate.py#L28269) 끝부분 | [`_l3_unverified`](vupdate.py#L20719), [`_finish_cleanup`](vupdate.py#L28094) |
+| 시작 | [`cmd_run`](vupdate.py#L28789) → [`_make_ctx`](vupdate.py#L28629) | [`collect_opts`](vupdate.py#L1114), [`build_env`](vupdate.py#L724), [`rule_state`](vupdate.py#L3106) |
+| 단계 돌리기 | [`run_pipeline`](vupdate.py#L28302) | [`STAGES`](vupdate.py#L146), [`STAGE_FUNCS`](vupdate.py#L28123) |
+| S0 준비 | [`s0_prepare`](vupdate.py#L9248) | [`find_tools`](vupdate.py#L7819), [`decide_grade`](vupdate.py#L8917), [`backup_reason`](vupdate.py#L8960) |
+| S1 인벤토리 | [`s1_inventory`](vupdate.py#L9543) | [`make_doc`](vupdate.py#L1560), [`parse_vcproj`](vupdate.py#L7986), [`project_checks`](vupdate.py#L8683) |
+| S2 탐지 | [`s2_detect`](vupdate.py#L10295) | [`rule_hits`](vupdate.py#L7179), [`_drop_dead_fixes`](vupdate.py#L7156), [`build_error_scan`](vupdate.py#L9712) |
+| S3 설정흡수 | [`s3_absorb`](vupdate.py#L10368) | — |
+| S4 규칙적용 | [`s4_apply_rules`](vupdate.py#L10399) | — |
+| S5 영향분석 | [`s5_impact`](vupdate.py#L18329) | [`_analyze_asks`](vupdate.py#L17441), [`_user_asks`](vupdate.py#L17718) |
+| S6 sLLM수정 | [`s6_llm`](vupdate.py#L23980) | [`_s6_core_send`](vupdate.py#L24283), [`_handle_response`](vupdate.py#L25382), [`_edit_checks`](vupdate.py#L24796) |
+| S7 병합 | [`s7_merge`](vupdate.py#L25745) | [`build_merged`](vupdate.py#L25712), [`write_merged`](vupdate.py#L25727) |
+| S8 검증 | [`s8_verify`](vupdate.py#L26607) | [`_s8_file`](vupdate.py#L26496), [`verify_static`](vupdate.py#L25805), [`_s8_compile`](vupdate.py#L26389) |
+| S9 산출 | [`s9_report`](vupdate.py#L27032) | [`_issue_final_recheck`](vupdate.py#L26952), [`build_error_recheck`](vupdate.py#L9828) |
+| 완료 | [`run_pipeline`](vupdate.py#L28302) 끝부분 | [`_l3_unverified`](vupdate.py#L20748), [`_finish_cleanup`](vupdate.py#L28127) |
 
 ## 1. 시작 (단계 전)
 
 | 하는 일 | 결과 | 코드 |
 |---|---|---|
 | 옵션 읽기: 명령줄 → (재처리면) 기준 실행 → `config/server.json` → 기본값 | 대상 VS, `--to-cpp`(VS2015 이상은 기본 C++14), `--platform`(기본 keep), `--to-os`, `--from-db`/`--to-db`, `--scope`(기본 build), `--compat-llm`(기본 3), `--fix-level`, `--build-error-files`(기본 3000) | [`collect_opts`](vupdate.py#L1114), [`build_env`](vupdate.py#L724), [`load_server_config`](vupdate.py#L601), [`DEFAULT_SERVER`](vupdate.py#L439) |
-| 환경값으로 규칙 고르기 | 160 개 규칙 가운데 이번 환경에 맞는 것만 켠다(조건은 rules.md) | [`load_rules`](vupdate.py#L3239), [`rule_state`](vupdate.py#L3106) |
-| 실행 폴더 만들기, 옵션 기록 | `run.json` | [`_new_run_dir`](vupdate.py#L29024), [`run_options_of`](vupdate.py#L29614) |
-| (0.17.2) `--compat-llm 3` 이면 sLLM 연결 확인: 주소, 모델 목록(/models), 401·403, 필요하면 짧은 채팅. 닿지 않으면 단계를 돌지 않고 멈춤(종료 코드 2). `--no-llm`, `--dry-run`, compat 2 이하, `limits.llm_gate: false` 는 확인 안 함 | 로그, meta `llm_gate` | [`_llm_gate`](vupdate.py#L28243), [`llm_connect_check`](vupdate.py#L7632) |
+| 환경값으로 규칙 고르기 | 160 개 규칙 가운데 이번 환경에 맞는 것만 켠다(조건은 rules.md). 외부 규칙의 검출기가 등록되지 않았으면 시작할 때 한 번 알리고 설정 오류로 끈다(0.18.8) | [`load_rules`](vupdate.py#L3242), [`rule_state`](vupdate.py#L3106) |
+| 실행 폴더 만들기, 옵션 기록 | `run.json` | [`_new_run_dir`](vupdate.py#L29057), [`run_options_of`](vupdate.py#L29647) |
+| (0.17.2) `--compat-llm 3` 이면 sLLM 연결 확인: 주소, 모델 목록(/models), 401·403, 필요하면 짧은 채팅. 닿지 않으면 단계를 돌지 않고 멈춤(종료 코드 2). `--no-llm`, `--dry-run`, compat 2 이하, `limits.llm_gate: false` 는 확인 안 함 | 로그, meta `llm_gate` | [`_llm_gate`](vupdate.py#L28276), [`llm_connect_check`](vupdate.py#L7651) |
 
 ## 2. 단계별 하는 일
 
-### S0 준비 — [`s0_prepare`](vupdate.py#L9229)
-- 컴파일러(cl.exe)와 Windows SDK 를 찾고 작은 파일로 시험 컴파일한다. [`find_tools`](vupdate.py#L7800), [`smoke_test_compiler`](vupdate.py#L8838)
-- 환경 등급을 정한다: **나** = 컴파일 검사 가능(Windows + cl), **가** = 불가(검증은 L2 까지). [`decide_grade`](vupdate.py#L8898)
-- 컴파일러 판(MSVC 14.xx)에 맞춰 규칙을 다시 고른다. [`detect_msvc`](vupdate.py#L8875), [`reselect_rules`](vupdate.py#L28737)
-- Windows 면 SDK·CRT 헤더를 전처리해 사용 중단 함수 목록을 더한다(`out/deprecation_scan.md`). [`scan_deprecations`](vupdate.py#L9150)
-- 원본 패키지를 `snapshot/` 으로 복사한다. 백업으로 보이는 파일(`_bak`, `복사본` 등)은 뺀다(`out/backup_excluded.md`). [`backup_reason`](vupdate.py#L8941), [`_bk_write_report`](vupdate.py#L8992)
+### S0 준비 — [`s0_prepare`](vupdate.py#L9248)
+- 컴파일러(cl.exe)와 Windows SDK 를 찾고 작은 파일로 시험 컴파일한다. [`find_tools`](vupdate.py#L7819), [`smoke_test_compiler`](vupdate.py#L8857)
+- 환경 등급을 정한다: **나** = 컴파일 검사 가능(Windows + cl), **가** = 불가(검증은 L2 까지). [`decide_grade`](vupdate.py#L8917)
+- 컴파일러 판(MSVC 14.xx)에 맞춰 규칙을 다시 고른다. [`detect_msvc`](vupdate.py#L8894), [`reselect_rules`](vupdate.py#L28770)
+- Windows 면 SDK·CRT 헤더를 전처리해 사용 중단 함수 목록을 더한다(`out/deprecation_scan.md`). [`scan_deprecations`](vupdate.py#L9169)
+- 원본 패키지를 `snapshot/` 으로 복사한다. 백업으로 보이는 파일(`_bak`, `복사본` 등)은 뺀다(`out/backup_excluded.md`). [`backup_reason`](vupdate.py#L8960), [`_bk_write_report`](vupdate.py#L9011)
 
-### S1 인벤토리 — [`s1_inventory`](vupdate.py#L9524)
-- 파일마다 인코딩(CP949·UTF-8·BOM), 줄끝, 함수 경계, 큰 초기화 목록을 기록한다. [`make_doc`](vupdate.py#L1560), [`get_doc`](vupdate.py#L8815)
-- include 를 기록한다(`#include NAME` 매크로 포함). [`_INC_MACRO_RE`](vupdate.py#L9402)
-- 같은 바이트로 다시 쓸 수 없는 파일은 '읽기전용'(탐지·보고만), 인코딩을 모르는 파일은 바꿔 읽어 보고만 한다. ([`s1_inventory`](vupdate.py#L9524) 안)
-- 프로젝트 파일(.vcproj/.vcxproj/.sln/속성 시트)에서 구성별 include 폴더·정의·런타임·문자 집합을 읽고, 전환 때 문제 되는 설정을 점검한다. [`parse_vcproj`](vupdate.py#L7967), [`parse_vcxproj`](vupdate.py#L8021), [`resolve_project_includes`](vupdate.py#L8234), [`project_checks`](vupdate.py#L8664)
-- 옛 재배포 파일을 점검하고, Windows 면 .lib 를 dumpbin 으로 점검한다. [`redist_checks`](vupdate.py#L8385), [`lib_checks`](vupdate.py#L8575)
-- 산출: `out/preflight.md`. [`write_preflight_report`](vupdate.py#L9450)
+### S1 인벤토리 — [`s1_inventory`](vupdate.py#L9543)
+- 파일마다 인코딩(CP949·UTF-8·BOM), 줄끝, 함수 경계, 큰 초기화 목록을 기록한다. [`make_doc`](vupdate.py#L1560), [`get_doc`](vupdate.py#L8834)
+- include 를 기록한다(`#include NAME` 매크로 포함). [`_INC_MACRO_RE`](vupdate.py#L9421)
+- 같은 바이트로 다시 쓸 수 없는 파일은 '읽기전용'(탐지·보고만), 인코딩을 모르는 파일은 바꿔 읽어 보고만 한다. ([`s1_inventory`](vupdate.py#L9543) 안)
+- 프로젝트 파일(.vcproj/.vcxproj/.sln/속성 시트)에서 구성별 include 폴더·정의·런타임·문자 집합을 읽고, 전환 때 문제 되는 설정을 점검한다. [`parse_vcproj`](vupdate.py#L7986), [`parse_vcxproj`](vupdate.py#L8040), [`resolve_project_includes`](vupdate.py#L8253), [`project_checks`](vupdate.py#L8683)
+- 옛 재배포 파일을 점검하고, Windows 면 .lib 를 dumpbin 으로 점검한다. [`redist_checks`](vupdate.py#L8404), [`lib_checks`](vupdate.py#L8594)
+- 산출: `out/preflight.md`. [`write_preflight_report`](vupdate.py#L9469)
 
-### S2 탐지 — [`s2_detect`](vupdate.py#L10276)
-- 켜진 규칙을 모든 소스에 적용해 이슈를 만든다. 각 이슈는 T0(설정), T1·T2(자동 치환 후보), T3(sLLM·수동) 중 하나다. [`rule_hits`](vupdate.py#L7163)
-- 바꿀 수 있다고 증명하지 못한 곳은 처음부터 '보류'(수동 검토)로 적는다. MSVC 가 컴파일하지 않는 분기의 수정은 버리고, 다른 플랫폼용으로 보이는 분기의 수정은 보류로 돌린다. [`_drop_dead_fixes`](vupdate.py#L7140)
-- (`--compat-llm 3` + 컴파일러가 있을 때) 원본을 대상 컴파일러로 한 번 컴파일(cl /Zs)해 고칠 수 있는 오류를 모은다. 상한은 `--build-error-files`(기본 3000). 산출: `out/build_errors.md`. [`build_error_scan`](vupdate.py#L9693), [`build_error_files_limit`](vupdate.py#L9682)
+### S2 탐지 — [`s2_detect`](vupdate.py#L10295)
+- 켜진 규칙을 모든 소스에 적용해 이슈를 만든다. 각 이슈는 T0(설정), T1·T2(자동 치환 후보), T3(sLLM·수동) 중 하나다. [`rule_hits`](vupdate.py#L7179)
+- 바꿀 수 있다고 증명하지 못한 곳은 처음부터 '보류'(수동 검토)로 적는다. MSVC 가 컴파일하지 않는 분기의 수정은 버리고, 다른 플랫폼용으로 보이는 분기의 수정은 보류로 돌린다. [`_drop_dead_fixes`](vupdate.py#L7156)
+- (`--compat-llm 3` + 컴파일러가 있을 때) 원본을 대상 컴파일러로 한 번 컴파일(cl /Zs)해 고칠 수 있는 오류를 모은다. 상한은 `--build-error-files`(기본 3000). 산출: `out/build_errors.md`. [`build_error_scan`](vupdate.py#L9712), [`build_error_files_limit`](vupdate.py#L9701)
 
-### S3 설정흡수 — [`s3_absorb`](vupdate.py#L10349)
+### S3 설정흡수 — [`s3_absorb`](vupdate.py#L10368)
 - T0 이슈를 "프로젝트에 넣을 설정"으로 모은다(예: `_CRT_SECURE_NO_WARNINGS`). 코드는 건드리지 않는다.
 - 이 설정의 정의·옵션을 이후 컴파일 검사에도 넣는다. 산출은 S9 의 `out/project_settings.md`.
 
-### S4 규칙적용 — [`s4_apply_rules`](vupdate.py#L10380)
+### S4 규칙적용 — [`s4_apply_rules`](vupdate.py#L10399)
 - T1·T2 이슈 가운데 바뀐 글(after)이 정해진 것을 수정 기록으로 만든다. 파일은 아직 쓰지 않는다.
 - 두 규칙의 수정 범위가 겹치면 뒤의 것을 수동 검토로 돌린다.
 
-### S5 영향분석 — [`s5_impact`](vupdate.py#L18300)
-- 요청문(`--ask`)이 있으면 sLLM 으로 의도를 나누고, 코드에서 대상 줄을 찾아 sLLM 대상 이슈로 만든다(`out/ask_plan.json`, `out/found_*.md`). [`_analyze_asks`](vupdate.py#L17412), [`_user_asks`](vupdate.py#L17689)
-- 배열·표 → 구조체 같은 요청은 사용처를 모두 분류해, 기계적으로 되는 곳은 수정 기록으로, 나머지는 sLLM 대상으로 만든다. [`_array_request`](vupdate.py#L16782), [`_sx_request`](vupdate.py#L15574)
-- 기존 구조체에 대응시킬 때는 위치·길이가 맞는 것만으로 바꾸지 않는다. 버퍼와 구조체의 선언·캐스팅·복사 관계나 명시적 지정(요청의 struct, 요청문의 구조체 이름, match: layout)이 있어야 바꾸고, 없으면 후보와 보류 사유를 남긴다. 이미 구조체의 필드인 버퍼는 그대로 둔다(0.17.0). [`_sx_relation`](vupdate.py#L14883), [`_sx_owner_field`](vupdate.py#L14866)
-- 공통 조건(요청 파일의 common, 요청문의 조건)을 수정 기록을 만들기 전에 후보 선별에 적용한다. 조건은 절마다 읽고, 읽지 못한 절이 있으면 그 요청의 기계적 변환은 보류(0.17.0, 0.17.3). 요청문 의도의 파일 범위를 구조 변환에도 걸고, SQL 문을 조립하는 버퍼는 전문이 아니라서 뺀다(0.17.3). 근거 원칙을 말하는 조건은 기본 규칙과 같다고 읽고, 보류한 버퍼는 sLLM 에 보내지 않으며, sLLM 에는 허용 방법·앞선 계산·대상 필드를 준다. 블록마다 따로 선언한 같은 이름의 버퍼는 보류한다(0.17.4). 보고 지시(사유를 기재·보고, 문맥 요청)는 변환을 막지 않고, sizeof(배열[첨자])를 계산해 커서·길이에 쓴다(0.17.5). 같은 이름을 블록마다 따로 선언한 버퍼는 접근마다 보이는 선언으로 나눠 선언별로 처리한다(0.17.6). 병렬 배열 묶음은 한 칸을 넘겨받은 함수를 따라가 칸 밖을 읽거나 쓰는 묶음, NUL 근거 없이 문자열을 칸보다 길게 읽는 묶음, 포인터를 보관하는 묶음을 보류한다(0.17.7). 서식의 폭은 읽는 상한이 아니고(정밀도만 상한), 칸 안 NUL 근거는 읽기보다 앞서고 조건 밖인 것만 쓴다(0.17.8). 같은 이름의 선언은 개수 제한 없이 모두 찾고, 선언을 정하지 못한 접근만 보류한다(0.17.9). 배치가 다 맞지 않아도 관계 근거가 있는 구조체 하나면 맞는 접근만 바꾸고, 필드 시작에서 필드 안까지만 쓰는 접근은 주소만 바꾼다(0.18.0). 반복 안의 접근은 시작 + 바퀴 × 간격으로 증명되면(단순 반복, 횟수가 배열 안) cursor: replace 일 때 offsetof(T, 배열[e0].필드) + (i) * sizeof(칸) 으로 바꾸고, 다시 읽어 같은 주소인지 견준다(0.18.1). 1차식은 식을 읽어 덧셈·상수 곱만 인정하고, 커서 근거는 같은 선언·앞선 문장만 쓰며(누적식은 증분으로, sizeof 는 실제 타입으로), 배치 1순위가 관계에서 떨어지면 관계가 맞는 후보를 다시 고르고, 반복 횟수가 실행 중에 정해져도 앞선 범위 검사·지역 값·&& 상수 한계가 있으면 바꾼다. 캐스팅·새 로컬 구조체 금지 조건은 기계적 생성과 S8 최종 편집 검토에도 건다(0.18.2). 커서 치환 정책은 요청 파일·요청문의 명시·실행 설정(limits.sx_cursor) 순으로 정해 자동 요청에도 전달하고, 클래스 멤버의 크기도 실제 선언 타입으로 검사 식을 만든다. 관계 근거는 적용 범위(전체/처음 N바이트)와 함께 모아, 다른 근거를 같은 위치·배치로 담는 구조체 하나(전체 전문)를 고르고 배치가 어긋나면 보류한다(0.18.3). 커서 정책은 원문을 문장·절별로 읽어(부정·조건부·충돌은 유지) 대상별로 나눠 그 함수·버퍼에만 쓰고, 관계 근거는 모두 모아 범위마다 판정하며, 한 줄 클래스의 멤버 선언도 찾는다(0.18.4). 나열한 대상은 한 묶음으로 정책을 받고, 함수가 함께 적힌 버퍼 정책은 그 함수로 한정하며, memcpy_s 의 길이는 넷째 인자로 읽고, 근거가 확정된 무변경 접근은 정상 유지로 센다(0.18.5). 함수 이름은 클래스까지 한정해 쓰고(축약 이름이 여럿과 맞으면 범위 불명확), 복사 길이는 확정·미상·초과로 나눠 0바이트·미상·초과 근거로 범위를 정하지 않으며, 헤더 복사 근거는 호출 위치로 잇고, 정상 유지는 요청마다 다시 입증해 요청별로 적고 센다(0.18.6). 여러 함수를 나열한 버퍼 정책은 함수마다 한정하고(축약 이름의 후보 묶음만 보류), 선언별로 나눈 버퍼는 재분석 전후의 같은 접근에 요청별 기록을 이어받아 요청별 기록과 그 요청의 수정 레코드로 센다(0.18.7). [`_req_conditions`](vupdate.py#L15480)
-- 헤더를 include 하는 파일 목록(헤더 의존 관계)을 만든다. ([`s5_impact`](vupdate.py#L18300) 끝부분)
+### S5 영향분석 — [`s5_impact`](vupdate.py#L18329)
+- 요청문(`--ask`)이 있으면 sLLM 으로 의도를 나누고, 코드에서 대상 줄을 찾아 sLLM 대상 이슈로 만든다(`out/ask_plan.json`, `out/found_*.md`). [`_analyze_asks`](vupdate.py#L17441), [`_user_asks`](vupdate.py#L17718)
+- 배열·표 → 구조체 같은 요청은 사용처를 모두 분류해, 기계적으로 되는 곳은 수정 기록으로, 나머지는 sLLM 대상으로 만든다. [`_array_request`](vupdate.py#L16811), [`_sx_request`](vupdate.py#L15603)
+- 기존 구조체에 대응시킬 때는 위치·길이가 맞는 것만으로 바꾸지 않는다. 버퍼와 구조체의 선언·캐스팅·복사 관계나 명시적 지정(요청의 struct, 요청문의 구조체 이름, match: layout)이 있어야 바꾸고, 없으면 후보와 보류 사유를 남긴다. 이미 구조체의 필드인 버퍼는 그대로 둔다(0.17.0). [`_sx_relation`](vupdate.py#L14902), [`_sx_owner_field`](vupdate.py#L14885)
+- 공통 조건(요청 파일의 common, 요청문의 조건)을 수정 기록을 만들기 전에 후보 선별에 적용한다. 조건은 절마다 읽고, 읽지 못한 절이 있으면 그 요청의 기계적 변환은 보류(0.17.0, 0.17.3). 요청문 의도의 파일 범위를 구조 변환에도 걸고, SQL 문을 조립하는 버퍼는 전문이 아니라서 뺀다(0.17.3). 근거 원칙을 말하는 조건은 기본 규칙과 같다고 읽고, 보류한 버퍼는 sLLM 에 보내지 않으며, sLLM 에는 허용 방법·앞선 계산·대상 필드를 준다. 블록마다 따로 선언한 같은 이름의 버퍼는 보류한다(0.17.4). 보고 지시(사유를 기재·보고, 문맥 요청)는 변환을 막지 않고, sizeof(배열[첨자])를 계산해 커서·길이에 쓴다(0.17.5). 같은 이름을 블록마다 따로 선언한 버퍼는 접근마다 보이는 선언으로 나눠 선언별로 처리한다(0.17.6). 병렬 배열 묶음은 한 칸을 넘겨받은 함수를 따라가 칸 밖을 읽거나 쓰는 묶음, NUL 근거 없이 문자열을 칸보다 길게 읽는 묶음, 포인터를 보관하는 묶음을 보류한다(0.17.7). 서식의 폭은 읽는 상한이 아니고(정밀도만 상한), 칸 안 NUL 근거는 읽기보다 앞서고 조건 밖인 것만 쓴다(0.17.8). 같은 이름의 선언은 개수 제한 없이 모두 찾고, 선언을 정하지 못한 접근만 보류한다(0.17.9). 배치가 다 맞지 않아도 관계 근거가 있는 구조체 하나면 맞는 접근만 바꾸고, 필드 시작에서 필드 안까지만 쓰는 접근은 주소만 바꾼다(0.18.0). 반복 안의 접근은 시작 + 바퀴 × 간격으로 증명되면(단순 반복, 횟수가 배열 안) cursor: replace 일 때 offsetof(T, 배열[e0].필드) + (i) * sizeof(칸) 으로 바꾸고, 다시 읽어 같은 주소인지 견준다(0.18.1). 1차식은 식을 읽어 덧셈·상수 곱만 인정하고, 커서 근거는 같은 선언·앞선 문장만 쓰며(누적식은 증분으로, sizeof 는 실제 타입으로), 배치 1순위가 관계에서 떨어지면 관계가 맞는 후보를 다시 고르고, 반복 횟수가 실행 중에 정해져도 앞선 범위 검사·지역 값·&& 상수 한계가 있으면 바꾼다. 캐스팅·새 로컬 구조체 금지 조건은 기계적 생성과 S8 최종 편집 검토에도 건다(0.18.2). 커서 치환 정책은 요청 파일·요청문의 명시·실행 설정(limits.sx_cursor) 순으로 정해 자동 요청에도 전달하고, 클래스 멤버의 크기도 실제 선언 타입으로 검사 식을 만든다. 관계 근거는 적용 범위(전체/처음 N바이트)와 함께 모아, 다른 근거를 같은 위치·배치로 담는 구조체 하나(전체 전문)를 고르고 배치가 어긋나면 보류한다(0.18.3). 커서 정책은 원문을 문장·절별로 읽어(부정·조건부·충돌은 유지) 대상별로 나눠 그 함수·버퍼에만 쓰고, 관계 근거는 모두 모아 범위마다 판정하며, 한 줄 클래스의 멤버 선언도 찾는다(0.18.4). 나열한 대상은 한 묶음으로 정책을 받고, 함수가 함께 적힌 버퍼 정책은 그 함수로 한정하며, memcpy_s 의 길이는 넷째 인자로 읽고, 근거가 확정된 무변경 접근은 정상 유지로 센다(0.18.5). 함수 이름은 클래스까지 한정해 쓰고(축약 이름이 여럿과 맞으면 범위 불명확), 복사 길이는 확정·미상·초과로 나눠 0바이트·미상·초과 근거로 범위를 정하지 않으며, 헤더 복사 근거는 호출 위치로 잇고, 정상 유지는 요청마다 다시 입증해 요청별로 적고 센다(0.18.6). 여러 함수를 나열한 버퍼 정책은 함수마다 한정하고(축약 이름의 후보 묶음만 보류), 선언별로 나눈 버퍼는 재분석 전후의 같은 접근에 요청별 기록을 이어받아 요청별 기록과 그 요청의 수정 레코드로 센다(0.18.7). 요청 이력은 남기되 헤더 밖·정상 유지 같은 판정은 계획마다 지우고 현재 구조체 기준으로 다시 정한다(0.18.8). [`_req_conditions`](vupdate.py#L15509)
+- 헤더를 include 하는 파일 목록(헤더 의존 관계)을 만든다. ([`s5_impact`](vupdate.py#L18329) 끝부분)
 
-### S6 sLLM수정 — [`s6_llm`](vupdate.py#L23951)
-- 규칙이 못 고친 이슈(T3 중 sLLM 규칙, 원본 컴파일 오류, 요청문 대상)만 sLLM 에 보낸다. 함수 전체가 아니라 수정 지점 주변 조각만 보낸다(24k 토큰 안). [`_s6_core_send`](vupdate.py#L24254), [`plan_tasks`](vupdate.py#L21493), [`_task_prompt`](vupdate.py#L21630)
-- 도구가 먼저 판정할 수 있는 줄은 보내지 않는다(호출 전 판정). [`_scrt_prejudge`](vupdate.py#L21456)
-- 답(SEARCH/REPLACE 블록)을 받는 쪽에서 검사한다: 범위 밖 수정, 괄호, 보안 함수의 크기 인자, API 인자, 대상 환경에서 못 쓰는 함수. 걸리면 까닭을 붙여 다시 묻고, 그래도 안 되면 원래 코드로 두고 수동 검토로. [`_handle_response`](vupdate.py#L25353), [`_edit_checks`](vupdate.py#L24767), [`_api_arg_check`](vupdate.py#L19655)
-- 같은 줄을 서로 다르게 고친 수정은 합치거나 sLLM 에 다시 고르게 한다(`out/conflicts.md`). [`_conflict_rejudge`](vupdate.py#L23805)
-- 컴파일할 수 있으면 수정본을 미리 컴파일해, 걸린 수정은 오류를 붙여 한 번 더 고치게 한다. [`_post_check`](vupdate.py#L23424)
+### S6 sLLM수정 — [`s6_llm`](vupdate.py#L23980)
+- 규칙이 못 고친 이슈(T3 중 sLLM 규칙, 원본 컴파일 오류, 요청문 대상)만 sLLM 에 보낸다. 함수 전체가 아니라 수정 지점 주변 조각만 보낸다(24k 토큰 안). [`_s6_core_send`](vupdate.py#L24283), [`plan_tasks`](vupdate.py#L21522), [`_task_prompt`](vupdate.py#L21659)
+- 도구가 먼저 판정할 수 있는 줄은 보내지 않는다(호출 전 판정). [`_scrt_prejudge`](vupdate.py#L21485)
+- 답(SEARCH/REPLACE 블록)을 받는 쪽에서 검사한다: 범위 밖 수정, 괄호, 보안 함수의 크기 인자, API 인자, 대상 환경에서 못 쓰는 함수. 걸리면 까닭을 붙여 다시 묻고, 그래도 안 되면 원래 코드로 두고 수동 검토로. [`_handle_response`](vupdate.py#L25382), [`_edit_checks`](vupdate.py#L24796), [`_api_arg_check`](vupdate.py#L19684)
+- 같은 줄을 서로 다르게 고친 수정은 합치거나 sLLM 에 다시 고르게 한다(`out/conflicts.md`). [`_conflict_rejudge`](vupdate.py#L23834)
+- 컴파일할 수 있으면 수정본을 미리 컴파일해, 걸린 수정은 오류를 붙여 한 번 더 고치게 한다. [`_post_check`](vupdate.py#L23453)
 - 호출 예산·서버 한도로 못 보낸 것은 '대기'로 남는다(`out/retry_list.md`).
-- 끝에 수정마다 영향 범위(바꾼 이름이 쓰이는 다른 곳)를 정리한다(`out/impact.md`). [`_impact_finish`](vupdate.py#L23605)
+- 끝에 수정마다 영향 범위(바꾼 이름이 쓰이는 다른 곳)를 정리한다(`out/impact.md`). [`_impact_finish`](vupdate.py#L23634)
 
-### S7 병합 — [`s7_merge`](vupdate.py#L25716)
-- 스냅샷 + 수정 기록(규칙·요청·sLLM)을 합쳐 `work/merged/` 와 `out/changed/` 에 쓴다. **파일을 쓰는 유일한 단계.** [`build_merged`](vupdate.py#L25683), [`write_merged`](vupdate.py#L25698)
+### S7 병합 — [`s7_merge`](vupdate.py#L25745)
+- 스냅샷 + 수정 기록(규칙·요청·sLLM)을 합쳐 `work/merged/` 와 `out/changed/` 에 쓴다. **파일을 쓰는 유일한 단계.** [`build_merged`](vupdate.py#L25712), [`write_merged`](vupdate.py#L25727)
 - 원본 파일의 인코딩·BOM·줄끝을 그대로 따른다. 큰 초기화 목록이 그대로인지 확인한다. [`encode_work`](vupdate.py#L1528)
-- 맡긴 사용처가 실패한 요청은 요청 전체를 되돌린다. [`_requests_finalize`](vupdate.py#L18441)
+- 맡긴 사용처가 실패한 요청은 요청 전체를 되돌린다. [`_requests_finalize`](vupdate.py#L18470)
 
-### S8 검증 — [`s8_verify`](vupdate.py#L26578)
-바뀐 파일마다 원본과 견줘 새 문제가 없는지 본다. 파일 하나의 검증은 [`_s8_file`](vupdate.py#L26467).
+### S8 검증 — [`s8_verify`](vupdate.py#L26607)
+바뀐 파일마다 원본과 견줘 새 문제가 없는지 본다. 파일 하나의 검증은 [`_s8_file`](vupdate.py#L26496).
 
 | 수준 | 검사 | 코드 |
 |---|---|---|
-| L0 | 괄호 짝, `#if/#endif` 균형이 원본과 같은가 | [`verify_static`](vupdate.py#L25776) |
-| L1 | 새로 넣은 include 를 찾을 수 있는가 | [`verify_static`](vupdate.py#L25776) |
-| L2 | 자동 치환 규칙을 다시 돌렸을 때 고친 곳이 다시 잡히지 않는가 | [`verify_static`](vupdate.py#L25776) |
-| L3 | (등급 '나') 원본과 수정본을 같은 옵션으로 컴파일해 **새로 생긴 오류만** 본다. 오류는 파일·수정 전후의 대응 줄까지 맞아야 같은 것으로 본다 | [`_s8_compile`](vupdate.py#L26360), [`_compile_run1`](vupdate.py#L26084), [`_diag_loc_map`](vupdate.py#L26191) |
+| L0 | 괄호 짝, `#if/#endif` 균형이 원본과 같은가 | [`verify_static`](vupdate.py#L25805) |
+| L1 | 새로 넣은 include 를 찾을 수 있는가 | [`verify_static`](vupdate.py#L25805) |
+| L2 | 자동 치환 규칙을 다시 돌렸을 때 고친 곳이 다시 잡히지 않는가 | [`verify_static`](vupdate.py#L25805) |
+| L3 | (등급 '나') 원본과 수정본을 같은 옵션으로 컴파일해 **새로 생긴 오류만** 본다. 오류는 파일·수정 전후의 대응 줄까지 맞아야 같은 것으로 본다 | [`_s8_compile`](vupdate.py#L26389), [`_compile_run1`](vupdate.py#L26113), [`_diag_loc_map`](vupdate.py#L26220) |
 
-- 컴파일 설정: 요청 플랫폼의 프로젝트 구성(Release\|x64 등)을 고르고, 같은 소스를 싣는 보조 프로젝트도 각자의 구성·아키텍처로 검사한다. 구성이 없으면 추정했다고 보고서에 적는다. [`pick_config`](vupdate.py#L8284), [`config_arch`](vupdate.py#L8313), [`config_guess_note`](vupdate.py#L8305)
-- 헤더는 그 헤더를 include 하는 소스(include 단계 제한 없음, `#include` 매크로 포함, 못 풀면 잠재 사용처까지)를 모두 컴파일한다. 하나라도 못 하면 L3 가 아니다. [`_inc_reach`](vupdate.py#L11238), [`_inc_incomplete`](vupdate.py#L11268)
-- 걸리면 원인 수정만 빼고 다시 검사, 그래도 안 되면 그 파일의 수정을 모두 뺀다. [`_s8_causes`](vupdate.py#L26431), [`_s8_drop`](vupdate.py#L26305)
-- 다른 파일에서 수정을 빼 영향받은 파일도 다시 검사한다(최대 5 차례). [`S8_RECHECK_ROUNDS`](vupdate.py#L26247)
+- 컴파일 설정: 요청 플랫폼의 프로젝트 구성(Release\|x64 등)을 고르고, 같은 소스를 싣는 보조 프로젝트도 각자의 구성·아키텍처로 검사한다. 구성이 없으면 추정했다고 보고서에 적는다. [`pick_config`](vupdate.py#L8303), [`config_arch`](vupdate.py#L8332), [`config_guess_note`](vupdate.py#L8324)
+- 헤더는 그 헤더를 include 하는 소스(include 단계 제한 없음, `#include` 매크로 포함, 못 풀면 잠재 사용처까지)를 모두 컴파일한다. 하나라도 못 하면 L3 가 아니다. [`_inc_reach`](vupdate.py#L11257), [`_inc_incomplete`](vupdate.py#L11287)
+- 걸리면 원인 수정만 빼고 다시 검사, 그래도 안 되면 그 파일의 수정을 모두 뺀다. [`_s8_causes`](vupdate.py#L26460), [`_s8_drop`](vupdate.py#L26334)
+- 다른 파일에서 수정을 빼 영향받은 파일도 다시 검사한다(최대 5 차례). [`S8_RECHECK_ROUNDS`](vupdate.py#L26276)
 - 파일 상태: 변경됨 / 부분수정 / 수정 취소(변경없음).
-- 검증 끝에 계약 요청의 잔여 재탐지(E4). 병렬 배열 묶음(record_group)의 최종 계약 검사: 묶음의 수정이 모두 남았는지, 같은 레코드·필드를 칸 안에서 쓰는지 본다. 일부만 남았거나 코드로 위험이 확인되면 묶음째 뺀다(0.17.7). [`_rg_contract_check`](vupdate.py#L18484)
+- 검증 끝에 계약 요청의 잔여 재탐지(E4). 병렬 배열 묶음(record_group)의 최종 계약 검사: 묶음의 수정이 모두 남았는지, 같은 레코드·필드를 칸 안에서 쓰는지 본다. 일부만 남았거나 코드로 위험이 확인되면 묶음째 뺀다(0.17.7). [`_rg_contract_check`](vupdate.py#L18513)
 
-### S9 산출 — [`s9_report`](vupdate.py#L27003)
-- 구조 분석 결과(struct_scan.md)를 최종 반영 상태로 다시 쓴다(반영 / 반영 안 됨 / 정상 유지 / 불일치·보류, 0.17.9). [`_sx_write_scan`](vupdate.py#L16078)
-- 먼저 최종 결과로 이슈를 다시 판정한다(다른 수정이 고친 줄은 '확인만', 실제로 안 바뀐 줄은 수동 검토). [`_issue_final_recheck`](vupdate.py#L26923)
-- 원본 컴파일 오류를 다시 컴파일해 정말 없어졌는지 본다. 이슈 파일 밖에 원래 없던 오류가 생겼으면 그 수정은 수동 검토로. 같은 오류가 같은 자리에 남은(효과 없는) 수정은 되돌리고 한 번 더 컴파일해, 새 오류가 없을 때만 확정한다(0.17.6). [`build_error_recheck`](vupdate.py#L9809)
-- 재처리 목록(`retry_list.md`)을 쓴다. [`_retry_write`](vupdate.py#L28039)
+### S9 산출 — [`s9_report`](vupdate.py#L27032)
+- 구조 분석 결과(struct_scan.md)를 최종 반영 상태로 다시 쓴다(반영 / 반영 안 됨 / 정상 유지 / 불일치·보류, 0.17.9). [`_sx_write_scan`](vupdate.py#L16107)
+- 먼저 최종 결과로 이슈를 다시 판정한다(다른 수정이 고친 줄은 '확인만', 실제로 안 바뀐 줄은 수동 검토). [`_issue_final_recheck`](vupdate.py#L26952)
+- 원본 컴파일 오류를 다시 컴파일해 정말 없어졌는지 본다. 이슈 파일 밖에 원래 없던 오류가 생겼으면 그 수정은 수동 검토로. 같은 오류가 같은 자리에 남은(효과 없는) 수정은 되돌리고 한 번 더 컴파일해, 새 오류가 없을 때만 확정한다(0.17.6). [`build_error_recheck`](vupdate.py#L9828)
+- 재처리 목록(`retry_list.md`)을 쓴다. [`_retry_write`](vupdate.py#L28072)
 - 결과물(`out/`):
 
 | 파일 | 내용 |
@@ -147,29 +147,29 @@ S9 산출      최종 재판정 → diff·보고서·수동 검토 목록 등
 | `retry_list.md` | 다시 보낼 수 있는 실패 주제 |
 | 그 밖 | `build_errors.md`, `conflicts.md`, `unchanged_list.md`, `impact.md`, `llm_index.md`, `preflight.md`, `ask_*` |
 
-## 3. 완료 — [`run_pipeline`](vupdate.py#L28269) 끝부분
+## 3. 완료 — [`run_pipeline`](vupdate.py#L28302) 끝부분
 
 | 종료 코드 | 뜻 |
 |---|---|
 | 0 | 완료. 수동 검토 없음, 컴파일 검사도 다 함 |
-| 1 | 확인 필요. 수동 검토가 있거나, 컴파일 검사를 다 하지 못한 변경 파일이 있음([`_l3_unverified`](vupdate.py#L20719)) |
+| 1 | 확인 필요. 수동 검토가 있거나, 컴파일 검사를 다 하지 못한 변경 파일이 있음([`_l3_unverified`](vupdate.py#L20748)) |
 | 2 | 단계 실패(중단), 또는 (0.17.2) --compat-llm 3 의 sLLM 연결 확인 실패(단계를 돌기 전). 끝나지 않은 실행은 재처리 불가 |
 | 3 | 입력 오류(경로, 옵션 값) |
 | 4 | sLLM 에 못 보낸 작업이 남음(`retry_list.md` 에서 골라 `--retry`) |
 
 - 코드 값: [`EXIT_OK`](vupdate.py#L150)(0~3), [`EXIT_PENDING`](vupdate.py#L151)(4).
-- 끝나면 `snapshot/`, `work/` 를 지운다(설정 `keep_work` 로 남길 수 있다). [`_finish_cleanup`](vupdate.py#L28094)
-- `--dry-run` 은 S0·S1·S2 를 돌고 S9 로 보고서만 낸다. [`cmd_run`](vupdate.py#L28756)
+- 끝나면 `snapshot/`, `work/` 를 지운다(설정 `keep_work` 로 남길 수 있다). [`_finish_cleanup`](vupdate.py#L28127)
+- `--dry-run` 은 S0·S1·S2 를 돌고 S9 로 보고서만 낸다. [`cmd_run`](vupdate.py#L28789)
 
 ## 4. 재처리 (`--retry <실행 폴더>`)
 
-- 기준 실행의 옵션(`run.json`)과 S0~S4 결과를 그대로 쓰고 **S5 부터** 다시 돈다. [`RETRY_KEEP_STAGES`](vupdate.py#L27272), [`_retry_open_base`](vupdate.py#L27568), [`_retry_prepare`](vupdate.py#L27699)
-- S5·S6 은 `retry_list.md` 에서 '다시: 예'로 고른 주제만, S7~S9 는 전체를 다시 한다. [`_retry_s5`](vupdate.py#L27762)
-- 바꿀 수 있는 옵션: `--max-parallel`, `--post-check`, `--ask-match`, `--fix-level`, `--vs-path`, `--sdk-path` 등. 결과는 `<날짜_시각>_r1/` 새 폴더에 낸다. [`_retry_new_dir`](vupdate.py#L27619)
+- 기준 실행의 옵션(`run.json`)과 S0~S4 결과를 그대로 쓰고 **S5 부터** 다시 돈다. [`RETRY_KEEP_STAGES`](vupdate.py#L27305), [`_retry_open_base`](vupdate.py#L27601), [`_retry_prepare`](vupdate.py#L27732)
+- S5·S6 은 `retry_list.md` 에서 '다시: 예'로 고른 주제만, S7~S9 는 전체를 다시 한다. [`_retry_s5`](vupdate.py#L27795)
+- 바꿀 수 있는 옵션: `--max-parallel`, `--post-check`, `--ask-match`, `--fix-level`, `--vs-path`, `--sdk-path` 등. 결과는 `<날짜_시각>_r1/` 새 폴더에 낸다. [`_retry_new_dir`](vupdate.py#L27652)
 
 ## 5. 자동 변경을 하지 않는 경우 (공통)
 
-- 바꾼 뒤 동작이 같다고 증명하지 못함(호출 대상·형식·버퍼 크기·잘림 동작 등) → 수동 검토. (각 규칙의 탐지 함수가 `hold` 를 붙인다. [`_rule_hits_raw`](vupdate.py#L7169))
-- MSVC 가 컴파일하지 않는 분기(`#ifdef __unix`, `#ifndef _WIN32` 등) → 바꾸지 않음. 다른 플랫폼용으로 보이는 분기 → 수동 검토. [`_msvc_dead_spans`](vupdate.py#L7012), [`_platform_branch_spans`](vupdate.py#L7090)
-- 같은 바이트로 다시 쓸 수 없는 파일, 인코딩을 모르는 파일 → 보고만. [`s1_inventory`](vupdate.py#L9524)
+- 바꾼 뒤 동작이 같다고 증명하지 못함(호출 대상·형식·버퍼 크기·잘림 동작 등) → 수동 검토. (각 규칙의 탐지 함수가 `hold` 를 붙인다. [`_rule_hits_raw`](vupdate.py#L7185))
+- MSVC 가 컴파일하지 않는 분기(`#ifdef __unix`, `#ifndef _WIN32` 등) → 바꾸지 않음. 다른 플랫폼용으로 보이는 분기 → 수동 검토. [`_msvc_dead_spans`](vupdate.py#L7028), [`_platform_branch_spans`](vupdate.py#L7106)
+- 같은 바이트로 다시 쓸 수 없는 파일, 인코딩을 모르는 파일 → 보고만. [`s1_inventory`](vupdate.py#L9543)
 - 범위(`--scope`) 밖 단계의 항목 → 코드 처리 안 함(설정 안내 T0 는 늘 냄). [`env_scope`](vupdate.py#L3098), [`LEVEL_CODE_SCOPE`](vupdate.py#L435)

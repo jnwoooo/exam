@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.18.7"
+VERSION = "0.18.8"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -3105,7 +3105,10 @@ def env_scope(env):
 
 def rule_state(rule, env):
     """규칙이 이 환경값에서 켜지는지와 그 이유. 돌려주는 값: (켜짐 여부, 이유)
-    조건은 모두 만족해야 켜진다. 버전 구간(since)은 VS 제품 연도로 비교한다."""
+    조건은 모두 만족해야 켜진다. 버전 구간(since)은 VS 제품 연도로 비교한다.
+    (0.18.8) 등록되지 않은 검출기(detector)를 쓰는 규칙은 설정 오류로 끈다(탐지 중에 파일마다 찾다 실패하지 않게)."""
+    if rule_det_missing(rule):
+        return False, "설정 오류: 검출기(detector) '%s' 가 없음(등록된 검출기가 아님. 규칙 파일의 detector 이름을 확인)" % rule["detector"]
     w = rule.get("when") or {}
     # (0.16.0) removed: 대상 VS 에서 없어져 오류가 되는 것. 원본이 그 앞이고 대상이 그 뒤면 since, min_std, deprecated 와 무관하게 켠다
     #          until  : 이 처리(설정으로 끄기)가 그 VS 부터 통하지 않는다. 대상이 그 뒤면 끈다(제거 규칙이 맡는다)
@@ -3267,7 +3270,17 @@ def load_rules(extra_path):
         LOGRU.info("외부 규칙 %d건 읽음: %s" % (len(extra), cand))
     elif extra_path:
         raise UserInputError("규칙 파일이 없습니다: %s" % extra_path)
+    for r in rules:                                            # (0.18.8) 검출기 등록 검사: 처음 읽을 때 한 번만 알리고, 그 규칙은 설정 오류로 꺼진다(rule_state)
+        if rule_det_missing(r):
+            LOGRU.error("규칙 %s 의 검출기(detector) '%s' 가 없습니다(설정 오류). 이 규칙은 끄고 나머지로 진행합니다. 등록된 검출기: %d개(vupdate rules 로 확인)"
+                        % (r["id"], r["detector"], len(_DETECTORS)))
     return rules
+
+
+def rule_det_missing(rule):
+    """(0.18.8) 규칙이 등록되지 않은 검출기를 쓰는가(외부 규칙 파일의 detector 이름 오류)"""
+    det = rule.get("detector")
+    return bool(det) and det not in _DETECTORS
 
 
 # 규칙의 시험 예(요구사항 C9). 규칙마다 "잡아야 하는 코드"와 "잡지 말아야 하는 코드"를 둔다. vupdate rules --test 가 돌린다.
@@ -3465,6 +3478,9 @@ def run_rule_tests(rules):
            "scope": "all"}                                     # (0.16.1) 모든 단계(0.16.0 의 fix 와 같음)
     out = []
     for r in rules:
+        if rule_det_missing(r):                                # (0.18.8)
+            out.append((r["id"], 0, False, "설정 오류: 검출기(detector) '%s' 가 없음" % r["detector"]))
+            continue
         for no, t in enumerate(list(r.get("tests") or []) or RULE_TESTS.get(r["id"], []), 1):
             d = make_doc(str(t.get("file") or "t.cpp"), str(t.get("code", "")).encode("utf-8"))
             try:
@@ -7171,7 +7187,10 @@ def _rule_hits_raw(rule, doc, env=None):
         return []
     det = rule.get("detector")
     if det:
-        return _minus_fixed(rule, doc, env, _DETECTORS[det](rule, doc, env))
+        fn_ = _DETECTORS.get(det)
+        if fn_ is None:                                        # (0.18.8) 등록되지 않은 검출기: 시작할 때 설정 오류로 알렸다. 여기서는 찾지 않고 결과 없음
+            return []
+        return _minus_fixed(rule, doc, env, fn_(rule, doc, env))
     grp, act, hits = rule.get("group", 0), rule.get("action"), []
     for m in _rx(rule["pattern"]).finditer(doc.code):
         s, e = m.span(grp)
@@ -15015,7 +15034,7 @@ def _sx_plan_buffer(ctx, f, buf, opts, sx):
     for r in rows:
         st_ = _sx_state(r)
         r["st"], r["mode"] = st_, ""
-        r.pop("ok_keep", None)                                 # (0.18.6) 앞 요청의 정상 유지 판정을 지운다(이 계획에서 다시 입증한 접근만 정상 유지)
+        _sx_reset_judge(r)                                     # (0.18.6) 앞 요청의 판정을 지운다(이 계획에서 다시 입증한 것만). (0.18.8) 헤더 밖·주소만 바꿈·반복 주소 등도
         if st_ == "whole":
             r["out"] = "버퍼 전체를 다루는 문장(그대로 둠)"
         elif st_ == "nopos":
@@ -15355,6 +15374,16 @@ def _sx_plan_loop_only(ctx, f, buf, plan, opts, sx, loop_rows):
     return _sx_plan_offset(ctx, f, buf, plan, e, mapped, opts)
 
 
+_SX_ROW_JUDGE = ("ok_keep", "outside", "kept_field", "pos_only", "pos_inside", "out_was", "out_note", "llm_fix", "loop_cell", "lnorm", "nul_cand")   # (0.18.8) 계획마다 현재 구조체 기준으로 다시 정하는 판정
+_SX_ROW_HIST = ("by_req", "req", "_planned", "out", "mode")    # (0.18.8) 요청을 건너 남기는 이력(요청별 기록, 마지막 계획의 결과 글)
+
+
+def _sx_reset_judge(r):
+    """(0.18.8) 접근 하나의 요청 종속 판정(헤더 밖, 이미 구조체의 필드, 정상 유지, 주소만 바꿈, sLLM 지정 꼴, 반복 주소 등)을 지운다. 요청 이력(by_req)은 남긴다"""
+    for k in _SX_ROW_JUDGE:
+        r.pop(k, None)
+
+
 def _sx_ok_keep(r):
     """(0.18.6) 정상 유지(근거가 확정된 무변경 접근)인가: 표시가 있고 결과 글이 지금도 '그대로 둠(정상)' 일 때만. 결과 글이 보류·오류로 바뀌었으면 표시를 지운다"""
     if r.get("ok_keep") and not (r.get("out") or "").startswith("그대로 둠(정상)"):
@@ -15399,7 +15428,7 @@ def _sx_plan_buffer_safe(ctx, f, buf, opts, sx):
                   % (f["rel"], f["func"], buf, type(e).__name__, e))
         rows = [r for r in f["fn"].rows if r["buf"] == buf]
         for r in rows:
-            r.pop("ok_keep", None)                             # (0.18.6) 오류로 바뀐 접근은 정상 유지가 아니다
+            _sx_reset_judge(r)                                 # (0.18.6) 오류로 바뀐 접근은 정상 유지가 아니다. (0.18.8) 헤더 밖 등 앞 판정도 쓰지 않는다
             r["st"], r["mode"] = ("whole" if r["form"] == "whole" else "err"), ""
             r["out"] = "버퍼 전체를 다루는 문장(그대로 둠)" if r["form"] == "whole" else "분석 중 오류로 바꾸지 않음(%s)" % type(e).__name__
         return {"buf": buf, "mode": "", "struct": "", "edits": [], "why": "분석 중 오류(%s)" % type(e).__name__, "cands": [], "rows": rows, "atomic": False}
@@ -15440,8 +15469,8 @@ def _sx_units(ctx, f, fn, buf):
                 continue
             r["_unit"] = k                                     # (0.18.7) 선언 번호(다음 요청의 재분석과 대응시키는 식별자)
             old = prev.get((buf, k, r["pos"], r["a"], r["b"]))
-            if old is not None:                                # 같은 접근: 앞 요청까지의 판정·요청별 기록(by_req)을 이어받는다(나누지 않은 버퍼의 행이 요청을 건너 남는 것과 같게)
-                r.update(old)
+            if old is not None:                                # 같은 접근: 앞 요청까지의 요청별 기록(by_req)과 마지막 결과 글만 이어받는다
+                r.update({k_: old[k_] for k_ in _SX_ROW_HIST if k_ in old})   # (0.18.8) 헤더 밖 등 판정 상태는 옮기지 않는다(현재 계획이 다시 정한다)
         g.multi_decl.pop(buf, None)
         out.append((dict(f, fn=g, plans={}), g, "(%d줄 선언)" % fn.multi_decl[buf][k] if k < len(fn.multi_decl[buf]) else ""))
     return out
@@ -15654,9 +15683,9 @@ def _sx_request(ctx, ft, files):
               for f, fn, dlab in units:
                   if not _sx_hit(targets, f["rel"], f["func"], [buf] + [o["type"] for o in fn.overlays]):
                       continue
-                  for r in fn.rows:                              # (0.18.6) 이 요청의 판정을 새로 한다: 앞 요청의 정상 유지 표시를 지운다
+                  for r in fn.rows:                              # (0.18.6) 이 요청의 판정을 새로 한다. (0.18.8) 정상 유지만이 아니라 요청 종속 판정 전부
                       if r["buf"] == buf:
-                          r.pop("ok_keep", None)
+                          _sx_reset_judge(r)
                   cw = _cond_target_why(cond, f["rel"], f["func"], [buf] + [o["type"] for o in fn.overlays if o["buf"] == buf])   # (0.17.0) 공통 조건으로 후보를 가른다
                   if not cw and cond["keep_struct"]:          # (0.17.3) 선언 타입과 필드를 확인한 버퍼만 '이미 구조체'다(분석상 member 에는 선언을 찾지 못한 버퍼도 있다)
                       own_e, own_n = _sx_owner_field(fn, buf)
@@ -15884,7 +15913,7 @@ def _sx_request(ctx, ft, files):
                   if not o_ or r.get("_planned") != ft["id"]:
                       continue                                     # (0.18.6) 이 요청이 계획하지 않은 접근(앞 요청의 결과 글)은 세지 않는다
                   r["req"] = ft["id"]                              # (0.18.2) 최종 집계(S9)가 요청마다 센다
-                  r.setdefault("by_req", OrderedDict())[ft["id"]] = {"out": o_}   # (0.18.6) 요청별 결과(뒤 요청이 앞 요청의 결과 글을 덮어도 따로 남는다)
+                  r.setdefault("by_req", OrderedDict())[ft["id"]] = {"out": o_, "note": r.get("out_note") or ""}   # (0.18.6) 요청별 결과. (0.18.8) 덧붙임 글도 그 요청의 것
                   ck = "sLLM 에 맡김" if ("sLLM" in o_ and ("수정 요청" in o_ or "맡김" in o_)) else _sx_row_cat(o_)
                   ck = "변환(계획)" if ck == "반영" else ck
                   stat.setdefault("access", OrderedDict())[ck] = stat.setdefault("access", OrderedDict()).get(ck, 0) + 1
@@ -16143,7 +16172,7 @@ def _sx_write_scan(ctx, final=False):
                         fo = _sx_row_final(fin, f["rel"], r, fn.d, rid) if ro == "변환" else ro
                         ck_ = "sLLM 에 맡김" if sllm(ro) else _sx_row_cat(fo)
                         fin_acc.setdefault(rid, collections.Counter())[ck_] += 1
-                        fo_ = fo + ((" — " + r["out_note"]) if r.get("out_note") and fo.startswith("변환") else "")
+                        fo_ = fo + ((" — " + rec["note"]) if rec.get("note") and fo.startswith("변환") else "")   # (0.18.8) 그 요청 계획의 덧붙임 글
                         parts.append(("%s: %s" % (rid, fo_)) if len(recs) > 1 else fo_)   # 요청이 하나면 지금처럼 결과 글만
                         cats_.append(_sx_row_cat(fo))
                     outs.append(" / ".join(parts))
@@ -27182,8 +27211,12 @@ def s9_report(ctx):
     R += ["", "규칙 %d개 중 이 환경값에서 켜진 것 %d개." % (len(ctx.rule_by_id), len(ctx.rules))]
     R += _safe_lines(ctx, "빌드 영향 단계별 집계", _level_report_lines, ctx)          # (0.16.1)
     R += _safe_lines(ctx, "리스크별 집계", _risk_report_lines, ctx)                    # (0.16.2)
+    bad_det = [(r["id"], r["title"], "`%s`" % r["detector"], "없음") for r in ctx.rule_by_id.values() if rule_det_missing(r)]
+    if bad_det:                                                # (0.18.8) 등록되지 않은 검출기: 설정 오류(그 규칙은 끄고 나머지로 진행했다)
+        R += ["", "**규칙 설정 오류 %d건**: 검출기(detector)가 등록되지 않은 규칙은 끄고 나머지로 진행했다. 규칙 파일의 detector 이름을 고친다:" % len(bad_det), ""] + \
+            _table(["규칙", "내용", "검출기", "등록"], bad_det)
     if ctx.rules_off:
-        R += ["", "꺼진 규칙(이 환경값에는 해당하지 않아 탐지하지 않았다):", ""] + _table(["규칙", "내용", "꺼진 이유"], ctx.rules_off)
+        R += ["", "꺼진 규칙(이 환경값에는 해당하지 않거나 설정 오류라 탐지하지 않았다):", ""] + _table(["규칙", "내용", "꺼진 이유"], ctx.rules_off)
     cov = coverage_summary()
     R += ["", "알려진 변경 항목 %d건의 처리 방식: %s. 목록은 `vupdate rules --coverage`."
           % (sum(cov.values()), ", ".join("%s %d건" % kv for kv in cov.items()))]
