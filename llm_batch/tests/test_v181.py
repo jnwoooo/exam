@@ -243,9 +243,11 @@ check("C. 요청이 cursor: replace 가 아니면(기본) 반복 주소는 바�
       "(i) * sizeof" not in changed(rb, "Src/Proc.cpp") and "커서·반복 위치는 바꾸지 않는다(요청의 cursor: replace 로 바꿀 수 있음)" in rb["scan"])
 check("D. 바꾼 결과를 다시 읽어 반복 주소를 견준 검사를 통과(검사에 걸려 취소되지 않음)",
       "다시 읽은 접근" not in ra["scan"] + ra["report"] and "접근이 다름" not in ra["scan"] + ra["report"] and lc.count("(i) * sizeof") == 3)
-sec = ra["report"].split("전문 버퍼 접근의 집계(계획 단계", 1)[-1][:800]
-check("D. 보고서에 접근 집계(변환 계획 / 정상 유지 / 불일치·보류 / sLLM)를 요청마다 따로 적음",
-      "| 요청 | 변환(계획) | 정상 유지 | 불일치·보류 | sLLM 에 맡김 |" in sec and re.search(r"\| REQ-BUF \| \d+ \| \d+ \| \d+ \| \d+ \|", sec) is not None)
+V182 = tuple(int(x) for x in V.VERSION.split(".")) >= (0, 18, 2)   # (0.18.2) 접근 집계는 최종 반영 상태로 센다(반영 / 반영 안 됨 / 정상 유지 / 불일치·보류 / sLLM)
+sec = ra["report"].split("전문 버퍼 접근의 집계(%s" % ("최종 반영 상태" if V182 else "계획 단계"), 1)[-1][:800]
+check("D. 보고서에 접근 집계(변환 계획 / 정상 유지 / 불일치·보류 / sLLM)를 요청마다 따로 적음(0.18.2 부터 최종 반영 상태)",
+      ("| 요청 | 변환(계획) | 정상 유지 | 불일치·보류 | sLLM 에 맡김 |" in sec and re.search(r"\| REQ-BUF \| \d+ \| \d+ \| \d+ \| \d+ \|", sec) is not None) if not V182 else
+      ("| 요청 | 반영 | 반영 안 됨 | 정상 유지 | 불일치·보류 | sLLM 에 맡김 |" in sec and re.search(r"\| REQ-BUF \| \d+ \| \d+ \| \d+ \| \d+ \| \d+ \|", sec) is not None))
 check("판 0.18.1 이상", tuple(int(x) for x in V.VERSION.split(".")) >= (0, 18, 1))
 
 bad = [n for n, ok in checks if not ok]
