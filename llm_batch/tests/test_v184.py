@@ -206,12 +206,12 @@ in_a = [e for e in ed if e["origin"] == "request" and e["line"] and a0 <= e["lin
 check("B. ParseB 의 커서 주소는 수정 레코드도 만들지 않음(ParseA 에는 있음)", in_a and not in_b)
 check("B. 공통 정책 + 대상별 예외('커서는 모두 치환하되 ParseB 는 유지')", CONV_A in src("ab2", "ParseA") and "offsetof" not in src("ab2", "ParseB"))
 check("B. 보고서에 대상별 정책과 원문 위치를 적음",
-      re.search(r"\| [^|]*-buf \| ParseA \| 바꿈\(근거가 입증된 접근만\) \| 요청문\(대상 ParseA\): 'ParseA 함수는 커서를 치환하고'\(\d+~\d+자\)", res["ab"]["report"]) is not None
-      and re.search(r"\| [^|]*-buf \| ParseB \| 바꾸지 않음 \| 요청문\(대상 ParseB\): 'ParseB 함수는 커서 위치를 변경하지 말 것'\(\d+~\d+자\)", res["ab"]["report"]) is not None)
+      re.search(r"\| [^|]*-buf \| (?:CProc::)?ParseA \| 바꿈\(근거가 입증된 접근만\) \| 요청문\(대상 (?:CProc::)?ParseA\): 'ParseA 함수는 커서를 치환하고'\(\d+~\d+자\)", res["ab"]["report"]) is not None
+      and re.search(r"\| [^|]*-buf \| (?:CProc::)?ParseB \| 바꾸지 않음 \| 요청문\(대상 (?:CProc::)?ParseB\): 'ParseB 함수는 커서 위치를 변경하지 말 것'\(\d+~\d+자\)", res["ab"]["report"]) is not None)
 plan_ab = json.loads(open(os.path.join(res["ab"]["run"], "out", "ask_plan.json"), encoding="utf-8").read()) if os.path.isfile(os.path.join(res["ab"]["run"], "out", "ask_plan.json")) else {}
 cp = [i.get("cursor_policy") for a in (plan_ab.get("plan") or plan_ab.get("asks") or []) for i in a.get("intents") or [] if i.get("cursor_policy")] if isinstance(plan_ab, dict) else []
 check("B. 요청 계획(ask_plan.json)에 정책의 원문 위치와 대상을 남김",
-      bool(cp) and cp[0]["by"] == {"ParseA": "replace", "ParseB": "keep"} and all("s" in x and "e" in x and "target" in x for x in cp[0]["evidence"]))
+      bool(cp) and cp[0]["by"] in ({"ParseA": "replace", "ParseB": "keep"}, {"CProc::ParseA": "replace", "CProc::ParseB": "keep"}) and all("s" in x and "e" in x and "target" in x for x in cp[0]["evidence"]))
 
 # ---------------------------------------------------------------- C·D. 관계 근거 전부, 한 줄 클래스(요청 파일 cursor: replace)
 rf = run("file", pkg, request={"features": [{"id": "REQ-BUF", "type": "buffer_fields", "cursor": "replace"}]})

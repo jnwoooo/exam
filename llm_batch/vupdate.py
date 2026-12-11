@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.18.5"
+VERSION = "0.18.6"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -11942,9 +11942,23 @@ def _ask_cursor_scope(text, names=(), funcs=()):
     - 같은 대상(또는 공통)에 허용과 금지가 섞이거나 불명확이 있으면 keep 으로 두고 사유를 남긴다. 대상별 정책이 공통보다 앞선다(대상별 예외).
     (0.18.5) 나열한 대상(A와 B, A/B, A 및 B, A, B)은 이름 사이에서 절을 나누지 않고 한 묶음으로 두어 뒤의 정책을 묶음 전체에 건다.
     funcs(함수 이름)가 함께 적힌 버퍼 이름은 '함수:버퍼' 로 한정한다(같은 이름의 다른 함수 버퍼에는 걸지 않음). 같은 문장 앞에서 함수 하나만 말했으면 그 함수로 한정한다."""
-    names = sorted({n for n in names if n}, key=len, reverse=True)
-    name_rx = re.compile(r"(?<![A-Za-z0-9_])(%s)(?![A-Za-z0-9_])" % "|".join(re.escape(n) for n in names)) if names else None
+    fset = set(funcs or ())                                    # (0.18.6) 함수의 전체 한정 이름(A::consume, 전역 함수는 이름 그대로)
+    short_map = OrderedDict()                                  # 축약 이름 -> 전체 이름들
+    for fq in sorted(fset):
+        short_map.setdefault(fq.split("::")[-1], []).append(fq)
+    names = sorted({n for n in names if n} | fset | set(short_map), key=len, reverse=True)
+    name_rx = re.compile(r"(?<![A-Za-z0-9_:])(%s)(?![A-Za-z0-9_]|::)" % "|".join(re.escape(n) for n in names)) if names else None
     ev, notes = [], []
+
+    def resolve(tok, seg_text):
+        """원문의 이름 -> 대상 이름 목록과 불명확 사유. 전체 이름은 그대로, 축약 이름은 함수 하나와 맞을 때만 그 전체 이름"""
+        if tok in fset or tok not in short_map:
+            return [tok], ""
+        cands = short_map[tok]
+        if len(cands) == 1:
+            return cands, ""
+        return cands, "'%s' 의 함수 이름 %s 이(가) 여러 함수(%s)와 맞아 범위를 정하지 못함(클래스까지 적으면 그 함수에만 적용)" % (
+            seg_text.strip()[:40], tok, ", ".join(cands[:4]))
     for sm in re.finditer(r"[^.。!?\n]+", text or ""):
         sa, sent = sm.start(), sm.group(0)
         cuts = {0, len(sent)}
@@ -11966,7 +11980,12 @@ def _ask_cursor_scope(text, names=(), funcs=()):
             seg = sent[cuts[i]:cuts[i + 1]]
             if not seg.strip():
                 continue
-            tn = list(OrderedDict.fromkeys(m.group(1) for m in name_rx.finditer(seg))) if name_rx else []
+            tn, amb_ = [], ""
+            for m_ in (name_rx.finditer(seg) if name_rx else ()):
+                got_, why_ = resolve(m_.group(1), seg)          # (0.18.6) 축약 이름은 함수 하나로 정해질 때만
+                tn += got_
+                amb_ = amb_ or why_
+            tn = list(OrderedDict.fromkeys(tn))
             has_cur = bool(_ASK_CUR_RX.search(seg))
             neg, yes, unsure = bool(_ASK_CUR_NO.search(seg)), bool(_ASK_CUR_YES.search(seg)), bool(_ASK_CUR_UNSURE.search(seg))
             if not has_cur and prev_topic and tn and (neg or yes) and not _ASK_OTHER_OBJ.search(seg):
@@ -11979,12 +11998,14 @@ def _ask_cursor_scope(text, names=(), funcs=()):
             pol = "unsure" if unsure else ("keep" if neg else ("replace" if yes else None))
             if pol is None:
                 continue                                       # 커서를 말했지만 정책 말이 없다
-            fset = set(funcs or ())
+            if amb_:                                           # 범위 불명확: 맞는 함수들은 유지(임의로 넓혀 바꾸지 않음), 사유를 남김
+                notes.append(amb_)
+                pol = "unsure"
             t_fn = [n for n in tn if n in fset]
             t_buf = [n for n in tn if n not in fset]
             prev_fn = list(OrderedDict.fromkeys(n for n in sent_names if n in fset))
             if t_buf and (t_fn or len(prev_fn) == 1):          # (0.18.5) 함수가 함께 적힌 버퍼: 그 함수의 버퍼로 한정
-                tn = ["%s:%s" % (f_, b_) for f_ in (t_fn or prev_fn) for b_ in t_buf]
+                tn = ["%s|%s" % (f_, b_) for f_ in (t_fn or prev_fn) for b_ in t_buf]   # (0.18.6) 함수|버퍼(함수 이름의 :: 와 섞이지 않게)
             if tn:
                 targets = tn
             elif len(set(sent_names)) == 1:
@@ -14202,13 +14223,14 @@ def _sx_rel_resolve(ctx, fn, sx, buf, rows, rel):
     for t, ti in rels:
         if bsize is not None and t["size"] > bsize:
             continue                                           # 버퍼보다 큰 구조체는 전체 전문이 아니다
-        if all(p is t or all(_sx_embeds(t, p, x["len"]) for x in pi.get("all") or [pi]) for p, pi in rels):   # (0.18.4) 모든 근거의 범위
+        if all(p is t or all(_sx_embeds(t, p, x["len"]) for x in (pi.get("all") or [pi]) if x.get("len")) for p, pi in rels):   # (0.18.4) 모든 근거의 범위. (0.18.6) 범위가 확정된 근거만
             conts.append((t, ti))
-    desc = lambda x: "%s: %s(0~%d바이트)" % (x[0]["names"][-1], x[1]["text"][:60], x[1]["len"])
+    desc = lambda x: "%s: %s(%s)" % (x[0]["names"][-1], x[1]["text"][:60], ("0~%d바이트" % x[1]["len"]) if x[1].get("len") else "범위 미확정")
     if len(conts) == 1:
         t, ti = conts[0]
         fn.__dict__.setdefault("_rel_parts", {})[buf] = (t, [(p, pi) for p, pi in rels if p is not t])   # (0.18.5) 부분 관계(근거 문장의 접근을 정상 유지로 볼 때 쓴다)
-        part = ["%s 는 %s 의 처음 %d바이트와 배치가 같음(%s)" % (p["names"][-1], t["names"][-1], pi["len"], pi["text"][:60]) for p, pi in rels if p is not t]
+        part = [("%s 는 %s 의 처음 %d바이트와 배치가 같음(%s)" % (p["names"][-1], t["names"][-1], pi["len"], pi["text"][:60])) if pi.get("len")
+                else "%s 는 복사 범위가 확정되지 않아 배치를 견주지 않음(%s)" % (p["names"][-1], pi["text"][:80]) for p, pi in rels if p is not t]
         return t, "%s (전체 전문. 부분 관계: %s)" % (ti["text"], "; ".join(part[:3])), ""
     if len(conts) > 1:
         return None, "", "관계 근거가 있는 구조체가 둘 이상(%s)이고 서로 배치가 같아 하나로 정하지 못함" % ", ".join(desc(x) for x in conts[:3])
@@ -14911,9 +14933,11 @@ def _sx_relation_info(fn, sx, buf, e, rows=()):
             continue
         if not mine(op + 1):
             continue
-        args = [s[a:c].strip() for a, c in _sx_split(s, op + 1, cl)]
+        spans_ = _sx_split(s, op + 1, cl)
+        args = [s[a:c].strip() for a, c in spans_]
         whole = re.compile(r"^(?:\(\s*[A-Za-z_][\w\s]*\*?\s*\)\s*)?(?:%s|&\s*%s\s*\[\s*0\s*\])$" % (b, b))
-        if not any(whole.match(x) for x in args):
+        wi = [k for k, x in enumerate(args) if whole.match(x)]
+        if not wi:
             continue
         for x in args:
             if whole.match(x):
@@ -14922,9 +14946,19 @@ def _sx_relation_info(fn, sx, buf, e, rows=()):
             if (v and is_e(v.group(1), False)) or (re.match(r"^[A-Za-z_]\w*$", x) and is_e(x, True)) or sizeof_e(x):
                 li_ = _SX_CALLS.get(m.group(1), (None, None, 2))[2]  # (0.18.5) 길이 인자의 자리: memcpy 류 셋째, memcpy_s/memmove_s 넷째(대상, 대상 크기, 원본, 길이)
                 li_ = li_ if isinstance(li_, int) else 2
-                n_ = fn.ev(args[li_], {}) if len(args) > li_ else None   # (0.18.3) 복사 길이(모르면 구조체 크기)
-                ln_ = n_[1] if (n_ is not None and not n_[0] and 0 < n_[1] <= e["size"]) else e["size"]
-                evs.append({"text": "복사: " + " ".join(s[m.start():cl + 1].split())[:120], "kind": "copy", "off": 0, "len": ln_})
+                n_ = fn.ev(args[li_], {}) if len(args) > li_ else None   # 복사 길이
+                txt_ = "복사: " + " ".join(s[m.start():cl + 1].split())[:120]
+                ba_ = _sx_trim(s, spans_[wi[0]][0], spans_[wi[0]][1])[0]
+                at_ = {"call_pos": base0 + m.start(1), "buf_a": base0 + ba_}   # (0.18.6) 근거 호출의 시작과 그 버퍼 인자 위치(접근과 같은 호출인지 맞춘다)
+                if n_ is not None and not n_[0] and n_[1] == 0:
+                    break                                      # (0.18.6) 0바이트 복사: 관계 근거가 아니다
+                if n_ is not None and not n_[0] and 0 < n_[1] <= e["size"]:
+                    evs.append(dict({"text": txt_, "kind": "copy", "off": 0, "len": n_[1], "len_state": "확정"}, **at_))
+                elif n_ is not None and not n_[0] and n_[1] > e["size"]:
+                    evs.append(dict({"text": txt_ + " [복사 길이 %d 가 구조체 크기 %d 보다 큼: 검토 필요]" % (n_[1], e["size"]), "kind": "copy", "off": 0,
+                                     "len": None, "len_state": "초과"}, **at_))   # (0.18.6) 크기 초과: 범위 근거로 쓰지 않고 검토 대상으로 남긴다
+                else:
+                    evs.append(dict({"text": txt_ + " [복사 길이 미상]", "kind": "copy", "off": 0, "len": None, "len_state": "미상"}, **at_))   # (0.18.6) 구조체 크기로 대신하지 않는다
                 break                                          # 한 호출에서 근거 하나
     seen, ends = [], []                                        # 필드 단위 복사: 문장의 다른 인자가 같은 위치·크기의 필드(ends: 필드의 끝)
     for r in rows:
@@ -14944,7 +14978,8 @@ def _sx_relation_info(fn, sx, buf, e, rows=()):
         evs.append({"text": "필드 단위 복사: " + ", ".join(sorted(set(seen))[:4]), "kind": "fields", "off": 0, "len": max(ends)})
     if not evs:
         return None
-    out = dict(evs[0], len=max(x["len"] for x in evs), all=evs)   # 근거 글은 처음 것, 범위는 가장 긴 것, 모든 근거는 all
+    known = [x["len"] for x in evs if x.get("len")]
+    out = dict(evs[0], len=max(known) if known else None, all=evs)   # 근거 글은 처음 것, 범위는 확정된 것 가운데 가장 긴 것(없으면 None: 범위 미확정), 모든 근거는 all
     if len(evs) > 1:
         out["text"] = evs[0]["text"] + " 외 근거 %d개" % (len(evs) - 1)
     return out
@@ -14961,6 +14996,7 @@ def _sx_plan_buffer(ctx, f, buf, opts, sx):
     for r in rows:
         st_ = _sx_state(r)
         r["st"], r["mode"] = st_, ""
+        r.pop("ok_keep", None)                                 # (0.18.6) 앞 요청의 정상 유지 판정을 지운다(이 계획에서 다시 입증한 접근만 정상 유지)
         if st_ == "whole":
             r["out"] = "버퍼 전체를 다루는 문장(그대로 둠)"
         elif st_ == "nopos":
@@ -15300,27 +15336,35 @@ def _sx_plan_loop_only(ctx, f, buf, plan, opts, sx, loop_rows):
     return _sx_plan_offset(ctx, f, buf, plan, e, mapped, opts)
 
 
+def _sx_ok_keep(r):
+    """(0.18.6) 정상 유지(근거가 확정된 무변경 접근)인가: 표시가 있고 결과 글이 지금도 '그대로 둠(정상)' 일 때만. 결과 글이 보류·오류로 바뀌었으면 표시를 지운다"""
+    if r.get("ok_keep") and not (r.get("out") or "").startswith("그대로 둠(정상)"):
+        r.pop("ok_keep", None)
+    return bool(r.get("ok_keep"))
+
+
 def _sx_mark_part_copy(fn, buf, plan):
     """(0.18.5) 부분 관계의 근거인 헤더 복사(예: memcpy(&stH, buf, sizeof(HDR)), HDR 가 전문의 처음 8바이트와 같은 배치)는
     여러 필드에 걸쳐 필드 하나로 바꿀 수 없지만, 관계·배치·길이가 입증된 무변경 접근이다: 정상 유지로 두고 수동 검토에 올리지 않는다.
-    근거 문장과 같은 줄의 접근이고 위치 0, 길이가 그 근거의 복사 길이와 같을 때만 그렇게 본다."""
+    (0.18.6) 근거와 접근을 줄의 글이 아니라 근거 호출의 시작 위치(call_pos)와 그 버퍼 인자의 위치(buf_a)로 맞춘다(같은 줄의 다른 호출은 아님).
+    길이가 확정된 근거만 쓰고, 접근도 위치 0, 길이가 근거의 복사 길이와 같고, NUL 을 더 쓰지 않으며, 필드 경계가 다르다는 결과(그 근거의 복사라서)일 때만 바꾼다.
+    길이 모름·위치 모름 같은 다른 보류는 덮어쓰지 않는다."""
     part = (fn.__dict__.get("_rel_parts") or {}).get(buf)
     if not part or not plan.get("struct") or part[0]["names"][-1] != plan["struct"]:
         return
     t = part[0]
     for r in plan.get("rows") or []:
-        if r.get("out") == "변환" or r.get("st") == "whole" or r.get("ok_keep") or r.get("off") is None or tuple(r["off"]) != ("", 0):
+        if r.get("out") == "변환" or r.get("st") != "ok" or r.get("nul") or _sx_ok_keep(r) or r.get("off") is None or tuple(r["off"]) != ("", 0):
             continue
-        line = " ".join(fn.d.text[slice(*fn.d.line_span(r["line"]))].split())
+        if "의 필드의 경계와 다름" not in (r.get("out") or ""):
+            continue                                           # 경계가 다르다는 결과만(다른 사유의 보류는 그대로)
         for p, pi in part[1]:
-            for ev in pi.get("all") or [pi]:
-                call = ev["text"].split(": ", 1)[-1]
-                if ev["kind"] == "copy" and ev["len"] == r["len"] and call in line:
-                    r["out"] = ("그대로 둠(정상): 부분 관계의 근거인 헤더 복사(%s 는 %s 의 처음 %d바이트와 배치가 같음). 여러 필드에 걸쳐 바꿀 숫자가 없음"
-                                % (p["names"][-1], t["names"][-1], ev["len"]))
-                    r["ok_keep"] = True
-                    break
-            if r.get("ok_keep"):
+            ev = next((x for x in (pi.get("all") or [pi]) if x["kind"] == "copy" and x.get("len") and x.get("call_pos") == r["pos"]
+                       and x.get("buf_a") == r["a"] and x["len"] == r["len"]), None)
+            if ev is not None:
+                r["out"] = ("그대로 둠(정상): 부분 관계의 근거인 헤더 복사(%s 는 %s 의 처음 %d바이트와 배치가 같음). 여러 필드에 걸쳐 바꿀 숫자가 없음"
+                            % (p["names"][-1], t["names"][-1], ev["len"]))
+                r["ok_keep"] = True
                 break
 
 
@@ -15336,6 +15380,7 @@ def _sx_plan_buffer_safe(ctx, f, buf, opts, sx):
                   % (f["rel"], f["func"], buf, type(e).__name__, e))
         rows = [r for r in f["fn"].rows if r["buf"] == buf]
         for r in rows:
+            r.pop("ok_keep", None)                             # (0.18.6) 오류로 바뀐 접근은 정상 유지가 아니다
             r["st"], r["mode"] = ("whole" if r["form"] == "whole" else "err"), ""
             r["out"] = "버퍼 전체를 다루는 문장(그대로 둠)" if r["form"] == "whole" else "분석 중 오류로 바꾸지 않음(%s)" % type(e).__name__
         return {"buf": buf, "mode": "", "struct": "", "edits": [], "why": "분석 중 오류(%s)" % type(e).__name__, "cands": [], "rows": rows, "atomic": False}
@@ -15582,6 +15627,9 @@ def _sx_request(ctx, ft, files):
               for f, fn, dlab in units:
                   if not _sx_hit(targets, f["rel"], f["func"], [buf] + [o["type"] for o in fn.overlays]):
                       continue
+                  for r in fn.rows:                              # (0.18.6) 이 요청의 판정을 새로 한다: 앞 요청의 정상 유지 표시를 지운다
+                      if r["buf"] == buf:
+                          r.pop("ok_keep", None)
                   cw = _cond_target_why(cond, f["rel"], f["func"], [buf] + [o["type"] for o in fn.overlays if o["buf"] == buf])   # (0.17.0) 공통 조건으로 후보를 가른다
                   if not cw and cond["keep_struct"]:          # (0.17.3) 선언 타입과 필드를 확인한 버퍼만 '이미 구조체'다(분석상 member 에는 선언을 찾지 못한 버퍼도 있다)
                       own_e, own_n = _sx_owner_field(fn, buf)
@@ -15606,9 +15654,8 @@ def _sx_request(ctx, ft, files):
                                      " ".join(fn.d.text[slice(*fn.d.line_span(rs[0]["line"]))].split())[:100],
                                      "%s. 해당 줄 %s" % (cw, ", ".join(str(r["line"]) for r in rs[:12]) + (" 외" if len(rs) > 12 else "")))
                       continue
-                  fns_ = (f["func"], f["func"].split("::")[-1])
-                  hit_by = []                                    # (0.18.5) 가장 좁은 범위부터: 함수:버퍼 > 함수 > 버퍼(함수 한정 없이 적은 것) > 공통
-                  for keys_ in (["%s:%s" % (x_, buf) for x_ in fns_], list(fns_), [buf]):
+                  hit_by = []                                    # (0.18.5) 가장 좁은 범위부터: 함수|버퍼 > 함수 > 버퍼(함수 한정 없이 적은 것) > 공통. (0.18.6) 함수는 전체 한정 이름으로만 맞춘다
+                  for keys_ in (["%s|%s" % (f["func"], buf)], [f["func"]], [buf]):
                       hit_by = [v for n, v in cur_by.items() if n in keys_]
                       if hit_by:
                           break
@@ -15619,6 +15666,8 @@ def _sx_request(ctx, ft, files):
                   else:
                       opts_b = opts
                   plan = _sx_plan_buffer_safe(ctx, f, buf, opts_b, _sx_view(ctx, sx, f["rel"]))
+                  for r in plan["rows"]:
+                      r["_planned"] = ft["id"]                       # (0.18.6) 이 요청이 계획한 접근(요청 집계는 이것만 센다)
                   if cond["unknown"] and plan["edits"]:          # (0.17.0) 읽지 못한 조건이 있다: 기계적 변환을 하지 않고 후보로 남긴다
                       why_u = ("보류(조건을 읽지 못함): 요청 조건의 절 '%s' 의 뜻을 도구가 정하지 못해 기계적 변환을 하지 않음. 대응한 구조체 %s 는 후보로 남김. "
                                "그 절을 코드 이름 + 제외/만 꼴로 쓰거나 빼면 바꾼다" % (" / ".join(cond["unknown"])[:160], plan["struct"] or "-"))
@@ -15706,11 +15755,11 @@ def _sx_request(ctx, ft, files):
                           counted.add(id(r))
                           bump("done", _SX_MODE[r.get("mode") or plan["mode"]])
                   left = [r for r in plan["rows"] if r["out"] != "변환" and r["st"] != "whole" and not r.get("outside") and not r.get("kept_field")
-                          and not r.get("ok_keep")]                # (0.18.5) 근거가 확정된 무변경 접근(정상 유지)은 수동 검토에 올리지 않는다
+                          and not _sx_ok_keep(r)]                  # (0.18.5) 근거가 확정된 무변경 접근(정상 유지)은 수동 검토에 올리지 않는다
                   for r in plan["rows"]:
                       if r["st"] == "whole":
                           bump("left", "버퍼 전체를 다루는 문장(그대로 둠)")
-                      elif r.get("ok_keep"):                     # (0.18.5) 관계·배치·길이가 맞고 바꿀 숫자만 없는 접근
+                      elif _sx_ok_keep(r):                       # (0.18.5) 관계·배치·길이가 맞고 바꿀 숫자만 없는 접근
                           bump("left", "근거가 확정된 무변경 접근(그대로 둠)")
                       elif r.get("kept_field"):                  # (0.17.0) 이미 구조체의 필드인 버퍼: 그대로 두는 것이 맞다(수동 검토에 올리지 않는다)
                           bump("left", "이미 구조체의 필드인 버퍼(그대로 둠)")
@@ -15805,9 +15854,10 @@ def _sx_request(ctx, ft, files):
                       stat["where"].append("%s:%d %s() 버퍼 %s: %s" % (f["rel"], left[0]["line"], f["func"], buf + dlab, summary))
               for r in [r for _f, g, _l in units for r in g.rows if r["buf"] == buf]:   # (0.18.1) 접근 집계: 변환(계획) / 정상 유지 / 불일치·보류 / sLLM 에 맡김
                   o_ = r.get("out") or ""
-                  if not o_:
-                      continue
+                  if not o_ or r.get("_planned") != ft["id"]:
+                      continue                                     # (0.18.6) 이 요청이 계획하지 않은 접근(앞 요청의 결과 글)은 세지 않는다
                   r["req"] = ft["id"]                              # (0.18.2) 최종 집계(S9)가 요청마다 센다
+                  r.setdefault("by_req", OrderedDict())[ft["id"]] = {"out": o_}   # (0.18.6) 요청별 결과(뒤 요청이 앞 요청의 결과 글을 덮어도 따로 남는다)
                   ck = "sLLM 에 맡김" if ("sLLM" in o_ and ("수정 요청" in o_ or "맡김" in o_)) else _sx_row_cat(o_)
                   ck = "변환(계획)" if ck == "반영" else ck
                   stat.setdefault("access", OrderedDict())[ck] = stat.setdefault("access", OrderedDict()).get(ck, 0) + 1
@@ -16048,19 +16098,34 @@ def _sx_write_scan(ctx, final=False):
                                                      for p_ in sorted(dmap)[:6]))
             elif fn.bufs[buf]["kind"] == "member":
                 L.append("- 선언 인식: 이 함수 안에서 선언을 찾지 못함(멤버·전역으로 봄)")
-            outs = []
+            outs, row_cats = [], []
+            sllm = lambda t_: "sLLM" in t_ and ("수정 요청" in t_ or "맡김" in t_)
             for r in rows:
+                recs = list((r.get("by_req") or {}).items())
+                if final and len(recs) > 1:                    # (0.18.6) 여러 요청이 같은 접근을 계획함: 요청마다 최종 결과를 적고 따로 센다
+                    parts, cats_ = [], []
+                    for rid, rec in recs:
+                        ro = rec["out"]
+                        fo = _sx_row_final(fin, f["rel"], r, fn.d) if ro == "변환" else ro
+                        ck_ = "sLLM 에 맡김" if sllm(ro) else _sx_row_cat(fo)
+                        fin_acc.setdefault(rid, collections.Counter())[ck_] += 1
+                        parts.append("%s: %s" % (rid, fo + ((" — " + r["out_note"]) if r.get("out_note") and fo.startswith("변환") else "")))
+                        cats_.append(_sx_row_cat(fo))
+                    outs.append(" / ".join(parts))
+                    row_cats.append(next((c_ for c_ in ("반영", "정상 유지", "반영 안 됨") if c_ in cats_), "불일치·보류"))   # 이 접근의 최종 상태(바뀐 요청이 하나라도 있으면 반영)
+                    continue
                 o_ = r.get("out") or "(요청 대상이 아님)"
                 plan_o = o_                                    # 계획 단계의 결과 글
                 if final and o_ == "변환":
                     o_ = _sx_row_final(fin, f["rel"], r, fn.d)
                 if final and r.get("req") and r.get("out"):    # (0.18.2) 요청마다 최종 반영 상태로 센다(report.md 의 접근 집계)
-                    ck_ = "sLLM 에 맡김" if ("sLLM" in plan_o and ("수정 요청" in plan_o or "맡김" in plan_o)) else _sx_row_cat(o_)
+                    ck_ = "sLLM 에 맡김" if sllm(plan_o) else _sx_row_cat(o_)
                     fin_acc.setdefault(r["req"], collections.Counter())[ck_] += 1
+                row_cats.append(_sx_row_cat(o_))
                 if r.get("out_note") and o_.startswith("변환"):    # (0.18.0) 주소만 바꾼 접근
                     o_ += " — " + r["out_note"]
                 outs.append(o_)
-            cat = collections.Counter(_sx_row_cat(o_) for o_ in outs)
+            cat = collections.Counter(row_cats)
             L.append("- 집계: 반영 %d / 반영 안 됨 %d / 정상 유지 %d / 불일치·보류 %d%s" % (cat["반영"], cat["반영 안 됨"], cat["정상 유지"], cat["불일치·보류"],
                                                                          "" if final else " (계획 단계. '반영' 은 계획한 변환이다)"))
             ft_ = _sx_field_table(rows)
@@ -16141,10 +16206,12 @@ def _sx_names(res):
     for f in res["fns"]:
         if f["fn"].rows:
             out.add(f["func"].split("::")[-1])
+            out.add(f["func"])                                 # (0.18.6) 전체 한정 이름(A::consume)도 남긴다
             out.update(f["fn"].bufs)
             out.update(o["type"] for o in f["fn"].overlays)
     for g in res["groups"]:
         out.add(g["func"].split("::")[-1])
+        out.add(g["func"])
         out.update(x["name"] for x in g["arrays"])
     return out
 
@@ -17443,7 +17510,7 @@ def _analyze_asks(ctx, files):
                           or "지원하지 않는 선언" in x[1]]           # (0.17.0) 지원하지 않는 선언도 사용자가 가리킨 실제 배열이다(전체로 넓히지 않는다)
                 if sx_names or (not made and not tables and has_sx):
                     # (0.18.4) 커서 치환 정책은 모델의 지시문이 아니라 사용자의 원문에서, 문장·절별로 읽고 대상(함수·버퍼 이름)별로 나눈다
-                    fn_names = {f_["func"].split("::")[-1] for f_ in res["fns"]} | {g_["func"].split("::")[-1] for g_ in res["groups"]}   # (0.18.5) 함수 이름(버퍼 정책을 함수로 한정)
+                    fn_names = {f_["func"] for f_ in res["fns"]} | {g_["func"] for g_ in res["groups"]}   # (0.18.5) 함수 이름(버퍼 정책을 함수로 한정). (0.18.6) 전체 한정 이름
                     csc = _ask_cursor_scope(ask["text"], set(sx_known) | set(ok_names) | fn_names, fn_names)
                     r["cursor_policy"] = {"common": csc["common"], "by": dict(csc["by"]), "evidence": csc["ev"], "notes": csc["notes"]}   # 요청 계획(ask_plan)에 원문 위치와 함께 남긴다
                     for suffix, t in (("-buf", "buffer_fields"), ("-rec", "record_group")):
@@ -26649,7 +26716,7 @@ def _struct_outcome_lines(ctx):
             if not sxs.get("cursor"):
                 continue
             rows_c.append([c["id"], "(공통)", pol_t(sxs["cursor"][0]), sxs["cursor"][1]])
-            rows_c += [[c["id"], n.replace(":", " 함수의 버퍼 "), pol_t(pl), src] for n, pl, src in sxs.get("cursor_by") or []]   # (0.18.4) 대상별 정책(그 함수·버퍼에만)
+            rows_c += [[c["id"], n.replace("|", " 함수의 버퍼 "), pol_t(pl), src] for n, pl, src in sxs.get("cursor_by") or []]   # (0.18.4) 대상별 정책(그 함수·버퍼에만)
         L += ["", "커서 위치 치환(전문 버퍼):", ""] + _table(["요청", "대상", "정책", "근거(원문 위치)"], rows_c)
         cn = [(c["id"], x) for c in cons for x in (c.get("sx") or {}).get("cursor_notes") or []]
         if cn:

@@ -210,18 +210,18 @@ check("A. 'ParseA와 ParseB의 커서는 치환하지 않는다' 는 두 함수 
 check("A. 'ParseA 및 ParseB … 그대로 둔다' 도 두 함수 모두 유지", none_("and"))
 check("A. 허용도 묶음 전체: 'ParseA/ParseB 커서는 치환한다', 'ParseA, ParseB 커서는 치환한다'", both("slash") and both("comma"))
 check("A. 보고서에 묶음의 두 대상 모두 정책을 적음",
-      re.search(r"\| [^|]*-buf \| ParseA \| 바꾸지 않음 \|", res["nolist"]["report"]) is not None and re.search(r"\| [^|]*-buf \| ParseB \| 바꾸지 않음 \|", res["nolist"]["report"]) is not None)
+      re.search(r"\| [^|]*-buf \| (?:CProc::)?ParseA \| 바꾸지 않음 \|", res["nolist"]["report"]) is not None and re.search(r"\| [^|]*-buf \| (?:CProc::)?ParseB \| 바꾸지 않음 \|", res["nolist"]["report"]) is not None)
 check("B. 'ParseA함수의 buf 커서 위치도 치환한다' 는 ParseA 의 buf 만 바꾸고 ParseB 의 같은 이름 buf 는 유지",
       CONV in src("fbuf", "ParseA") and "offsetof" not in src("fbuf", "ParseB")
       and "(요청 대상이 아님)" not in scan_sec(res["fbuf"]["scan"], "ParseB", "buf"))   # ParseB 도 요청 대상(정책만 다름)
 check("B. 보고서에 함수로 한정한 대상(ParseA 함수의 버퍼 buf)을 적음",
-      re.search(r"\| [^|]*-buf \| ParseA 함수의 버퍼 buf \| 바꿈\(근거가 입증된 접근만\) \|", res["fbuf"]["report"]) is not None)
+      re.search(r"\| [^|]*-buf \| (?:CProc::)?ParseA 함수의 버퍼 buf \| 바꿈\(근거가 입증된 접근만\) \|", res["fbuf"]["report"]) is not None)
 check("B. 함수 없이 적은 'buf 커서는 치환한다' 는 이름이 buf 인 버퍼 모두에 적용(넓은 범위)", both("buf"))
 try:
     sc = V._ask_cursor_scope("ParseA와 ParseB의 커서는 치환하지 않는다", ("ParseA", "ParseB", "buf"), ("ParseA", "ParseB"))
     sc2 = V._ask_cursor_scope("커서는 유지한다. ParseA함수의 buf 커서 위치도 치환한다", ("ParseA", "ParseB", "buf"), ("ParseA", "ParseB"))
     check("A·B. _ask_cursor_scope: 묶음 {ParseA, ParseB: keep}, 함수 한정 {ParseA:buf: replace} + 공통 keep",
-          dict(sc["by"]) == {"ParseA": "keep", "ParseB": "keep"} and dict(sc2["by"]) == {"ParseA:buf": "replace"} and sc2["common"] == "keep")
+          dict(sc["by"]) == {"ParseA": "keep", "ParseB": "keep"} and dict(sc2["by"]) in ({"ParseA:buf": "replace"}, {"ParseA|buf": "replace"}) and sc2["common"] == "keep")
 except (AttributeError, TypeError):                       # 0.18.4 까지: 함수 이름 인자가 없다
     check("A·B. _ask_cursor_scope: 묶음 {ParseA, ParseB: keep}, 함수 한정 {ParseA:buf: replace} + 공통 keep", False)
 
