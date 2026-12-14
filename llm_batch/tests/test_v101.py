@@ -71,7 +71,7 @@ CASES = [
     ("Util (2).cpp", False, ["util.cpp"], True), ("Util (2).cpp", False, [], False), ("Main_old.cpp", False, ["main.cpp"], True),
     ("Main_old.cpp", False, [], False), ("Main_org.h", False, ["main.h"], True), ("Main_20231010.cpp", False, ["main.cpp"], True),
     ("Main_20231010.cpp", False, [], False), ("Main_231010.cpp", False, ["main.cpp"], True), ("Main20231010.cpp", False, ["main.cpp"], True),
-    ("Main_20231340.cpp", False, ["main.cpp"], False), ("Report_2023.cpp", False, ["report.cpp"], False), ("DbOld.cpp", False, ["db.cpp"], True),
+    ("Main_20231340.cpp", False, ["main.cpp"], False), ("Report_2023.cpp", False, ["report.cpp"], True),   # (0.19.2) '_' 뒤 4자리 날짜(연도)도 원래 이름이 같은 폴더에 있으면 백업(요청). 쓰이면 되살린다 ("DbOld.cpp", False, ["db.cpp"], True),
     ("DbOld.cpp", False, [], False), ("DbBackup.cpp", False, ["db.cpp"], True), ("DbBackup.cpp", False, [], False), ("Sock_copy.cpp", False, ["sock.cpp"], True),
     ("Backup.cpp", False, [], False), ("BackupMgr.cpp", False, [], False), ("Threshold.cpp", False, ["thresh.cpp"], False),
     ("Callback.cpp", False, ["call.cpp"], False), ("FileCopy.cpp", False, ["file.cpp"], False), ("Main_new.cpp", False, ["main.cpp"], False),

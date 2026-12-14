@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.19.1"
+VERSION = "0.19.2"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -8929,6 +8929,9 @@ def decide_grade(tools):
 #       백업까지 읽으면 같은 구조체와 함수가 두 번 정의된 것으로 보여 분석이 막히고, 쓰지 않는 코드에 탐지와 호출이 든다.
 # 판정: 이름만 본다(backup_reason). 확실한 표시(bak, backup, 백업, 복사본, 'Copy of', ' - Copy', 이중 확장자, old 폴더)는 그것만으로,
 #       약한 표시(_old, _org, _copy, 날짜, (2), ...Old)는 그 표시를 뗀 이름이 같은 폴더에 있을 때만 백업으로 본다.
+#       (0.19.2) 약한 표시는 여러 개를 차례로 뗀다(Mes_20231201_수정 (2) -> Mes). 날짜는 공백을 빼고 '_'·'-' 뒤의 4·6·8자리(4자리는 연도나 월일),
+#       한글·깨진 문자는 그 글자를 빼고, 붙여 쓴 backup(BackupMes, Mesbackup)은 그 낱말을 빼고 견준다.
+#       같은 폴더의 이름과는 대소문자·공백·'_'·'-' 를 빼고 견준다(Mes_Proc_수정.cpp 와 MesProc.cpp).
 # 되살림: 이름은 백업 같아도 쓰이고 있으면 빼지 않는다(s0_prepare).
 #       (1) 백업이 아닌 프로젝트 파일(.sln, .vcxproj, .vcproj, .dsp)이 그 파일을 참조한다
 #       (2) 백업이 아닌 소스가 그 헤더를 include 하고, 같은 이름의 헤더가 백업 밖에는 없다
@@ -8957,6 +8960,101 @@ def _bk_date_ok(digits):
     d = re.sub(r"\D", "", digits)
     mm, dd = (d[2:4], d[4:6]) if len(d) == 6 else (d[4:6], d[6:8])
     return mm.isdigit() and dd.isdigit() and 1 <= int(mm) <= 12 and 1 <= int(dd) <= 31
+
+
+def _bk_date4_ok(d):
+    """(0.19.2) 숫자 4자리가 연도(1990~2099)나 월일(MMDD)로 읽히는가"""
+    return bool(re.match(r"^(?:199\d|20\d\d)$", d)) or (1 <= int(d[:2]) <= 12 and 1 <= int(d[2:]) <= 31)
+
+
+_BK_NONASCII = re.compile(r"[^\x00-\x7f]+")                       # (0.19.2) 한글·한자·깨진 문자(대체 문자, 풀지 못한 바이트, 잘못 푼 글자)
+_BK_SEP = re.compile(r"[\s_\-]+")                                 # (0.19.2) 견줄 때 빼는 구분자
+_BK_NORM_CACHE = {}                                              # (0.19.2) 같은 폴더 이름들의 견줄 꼴(폴더마다 한 번)
+
+
+def _bk_norm(stem):
+    """(0.19.2) 견줄 꼴: 소문자, 공백·'_'·'-' 를 뺀다"""
+    return _BK_SEP.sub("", stem.lower())
+
+
+def _bk_sib_norm(siblings, is_dir):
+    """(0.19.2) 같은 폴더 이름들의 견줄 꼴 -> 원래 이름(소문자). 파일은 (견줄 꼴, 확장자) 로 찾는다"""
+    hit = _BK_NORM_CACHE.get(id(siblings))
+    if hit is not None and hit[0] is siblings and hit[1] == is_dir:
+        return hit[2]
+    out = {}
+    for n in siblings:
+        st_, ex_ = (n, "") if is_dir else os.path.splitext(n)
+        out.setdefault((_bk_norm(st_), ex_.lower()), n)
+    if len(_BK_NORM_CACHE) > 64:
+        _BK_NORM_CACHE.clear()
+    _BK_NORM_CACHE[id(siblings)] = (siblings, is_dir, out)
+    return out
+
+
+def _bk_strips(stem):
+    """(0.19.2) 이름 끝(또는 이름 안)의 약한 표시를 하나 뗀 이름들: [(남은 이름, 뗀 표시, 이것만으로 백업 표시가 되는가)]"""
+    out = []
+    ns = re.sub(r"\s+", "", stem)                                 # 날짜는 공백을 빼고 본다('Mes _ 20231201')
+    m = re.match(r"^(?P<base>.+?)[_\-]?(?P<mark>(?:19|20)\d{2}[-_.]?\d{2}[-_.]?\d{2}(?:[_\-.]?\d{4,6})?)$", ns)
+    if m and _bk_date_ok(m.group("mark")):
+        out.append((m.group("base"), m.group("mark"), True))
+    m = re.match(r"^(?P<base>.+?)[_\-](?P<mark>\d{6})$", ns)
+    if m and _bk_date_ok(m.group("mark")):
+        out.append((m.group("base"), m.group("mark"), True))
+    m = re.match(r"^(?P<base>.+?)[_\-](?P<mark>\d{4})$", ns)
+    if m and _bk_date4_ok(m.group("mark")):
+        out.append((m.group("base"), m.group("mark"), True))
+    m = re.match(r"^(?P<base>.+?)[_\-. ](?P<mark>(?:backup|back|old|org|orig|original|copy|cpy|prev|previous|save|sav)\d*)$", stem, re.I)
+    if m:
+        out.append((m.group("base"), m.group("mark"), True))
+    m = re.match(r"^(?P<base>.+?) ?(?P<mark>\(\d+\)|\[\d+\])$", stem)
+    if m:
+        out.append((m.group("base"), m.group("mark"), True))
+    m = re.match(r"^(?P<base>.+?)[_\-. ](?P<mark>\d{1,2})$", stem)
+    if m:
+        out.append((m.group("base"), m.group("mark"), False))  # 번호(_1, -2)는 다른 표시와 함께일 때만(Step_1.cpp 같은 보통 이름)
+    if _BK_NONASCII.search(stem):                              # 한글·깨진 문자: 그 글자를 빼고 빈 괄호도 뺀다
+        b = re.sub(r"\(\s*\)|\[\s*\]|\{\s*\}", "", _BK_NONASCII.sub("", stem))
+        out.append((b, "한글·깨진 문자", True))
+    m = re.search(r"(?i)backup|bkup", stem)
+    if m:                                                      # 붙여 쓴 backup(BackupMes, Mesbackup, MyBackupX)
+        out.append((stem[:m.start()] + stem[m.end():], stem[m.start():m.end()], True))
+    return [(b.strip(" _-.").strip(), k, f) for b, k, f in out if b.strip(" _-.")]
+
+
+def _bk_chain(stem, ext, name, is_dir, siblings):
+    """(0.19.2) 약한 표시를 차례로 떼어(최대 4번) 같은 폴더의 이름과 견준다. 돌려주는 값: (같은 이름, 뗀 표시들) 또는 None"""
+    sib = _bk_sib_norm(siblings, is_dir)
+    own = name.lower()
+    todo, seen = [(stem, [], False)], {stem}
+    for _depth in range(4):
+        nxt = []
+        for cur, marks, marked in todo:
+            for base, mark, real in _bk_strips(cur):
+                ms, mk = marks + [mark], marked or real
+                hit = sib.get((_bk_norm(base), ext.lower()))
+                if mk and hit and hit != own:
+                    return hit, ms
+                if base not in seen:
+                    seen.add(base)
+                    nxt.append((base, ms, mk))
+        todo = nxt
+        if not todo:
+            break
+    return None
+
+
+def _bk_safe_rel(rel):
+    """(0.19.2) 풀리지 않는 바이트가 든 경로(리눅스에서 다른 인코딩의 파일 이름)를 읽을 수 있는 글로: 바이트를 CP949 로 풀고 안 되면 대체 문자.
+    돌려주는 값: (경로, 바뀌었는가). 상태 DB 와 보고서는 이 글로 적는다(그대로는 UTF-8 로 쓸 수 없어 S0 가 멈췄다)"""
+    if not any(0xdc80 <= ord(c) <= 0xdcff for c in rel):
+        return rel, False
+    raw = rel.encode("utf-8", "surrogateescape")
+    try:
+        return raw.decode("cp949"), True
+    except UnicodeDecodeError:
+        return raw.decode("utf-8", "replace"), True
 
 
 def backup_reason(name, is_dir, siblings):
@@ -8989,6 +9087,9 @@ def backup_reason(name, is_dir, siblings):
         base = m.group("base").rstrip("_-. ")
         if base and (base + ext).lower() in siblings and (base + ext).lower() != name.lower():
             return "같은 폴더에 %s 이(가) 있고 이름 끝에 %s" % (base + ext, m.group("mark"))
+    hit = _bk_chain(stem, ext, name, is_dir, siblings) if siblings else None   # (0.19.2) 여러 표시, 구분자 차이, 4자리 날짜, 한글·깨진 문자, 붙여 쓴 backup
+    if hit:
+        return "같은 폴더에 %s 이(가) 있고 이름에 %s" % (hit[0], " + ".join(hit[1]))
     return ""
 
 
@@ -9282,6 +9383,7 @@ def s0_prepare(ctx):
     skip_bk = (ctx.opts.get("backups") or "skip") != "keep"
     counts = {"copy": 0, "skip": 0}
     rows, entries, dir_bk = [], [], {"": None}
+    odd_rels = set()                                           # (0.19.2) 이름을 풀 수 없던 파일(상태 DB 에는 CP949 로 푼 이름)
     # 1) 파일 목록을 만들며 이름으로 백업 후보를 가린다. 백업 폴더 아래의 것은 모두 후보다
     for root, dirs, names in os.walk(ctx.package):
         dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS
@@ -9295,7 +9397,10 @@ def s0_prepare(ctx):
             dir_bk[child] = mine or ((child, why) if why else None)
         for name in sorted(names):
             src = os.path.join(root, name)
-            rel = norm_rel(os.path.relpath(src, ctx.package))
+            rel, odd = _bk_safe_rel(norm_rel(os.path.relpath(src, ctx.package)))   # (0.19.2) 풀리지 않는 바이트 이름
+            if odd:
+                rel = rel if rel not in odd_rels and not os.path.exists(os.path.join(ctx.package, rel)) else rel + " [바이트 이름]"
+                odd_rels.add(rel)
             why = "" if mine else backup_reason(name, False, low_names)
             entries.append((src, rel, classify(rel), mine or (("", why) if why else None)))
 
@@ -9328,6 +9433,15 @@ def s0_prepare(ctx):
     for src, rel, kind, bk in entries:
         if bk is not None:
             cands.append((src, rel, kind, bk))
+            continue
+        if rel in odd_rels:                                    # (0.19.2) 백업이 아닌데 이름을 풀 수 없음: 원래 이름으로 결과를 낼 수 없어 뺀다
+            try:
+                size_ = os.path.getsize(src)
+            except OSError:
+                size_ = 0
+            rows.append((rel, size_, "", "other", "제외", "파일 이름을 풀 수 없음(이 시스템의 인코딩과 다른 바이트 이름, 원래 종류 %s). 처리하지 않음. 이름을 바꿔 다시 실행한다" % kind))
+            LOG0.warn("파일 이름을 풀 수 없어 처리하지 않습니다: %s (이 시스템의 인코딩과 다른 바이트 이름)" % rel)
+            counts["skip"] += 1
             continue
         data = take(src, rel, kind)
         live_names.add(os.path.basename(rel).lower())
