@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.18.8"
+VERSION = "0.19.0"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -3239,6 +3239,12 @@ def rule_when_text(rule):
     return ", ".join(parts) or "항상"
 
 
+def rule_det_missing(rule):
+    """(0.18.8) 규칙이 등록되지 않은 검출기를 쓰는가(외부 규칙 파일의 detector 이름 오류)"""
+    det = rule.get("detector")
+    return bool(det) and det not in _DETECTORS
+
+
 def load_rules(extra_path):
     """내장 규칙 + (있으면) 외부 규칙 파일. 외부 파일은 RULES 와 같은 형식의 JSON 배열이다."""
     rules = list(RULES)
@@ -3276,11 +3282,6 @@ def load_rules(extra_path):
                         % (r["id"], r["detector"], len(_DETECTORS)))
     return rules
 
-
-def rule_det_missing(rule):
-    """(0.18.8) 규칙이 등록되지 않은 검출기를 쓰는가(외부 규칙 파일의 detector 이름 오류)"""
-    det = rule.get("detector")
-    return bool(det) and det not in _DETECTORS
 
 
 # 규칙의 시험 예(요구사항 C9). 규칙마다 "잡아야 하는 코드"와 "잡지 말아야 하는 코드"를 둔다. vupdate rules --test 가 돌린다.
@@ -11970,32 +11971,9 @@ def _ask_cursor_scope(text, names=(), funcs=()):
     names = sorted({n for n in names if n} | fset | set(short_map), key=len, reverse=True)
     name_rx = re.compile(r"(?<![A-Za-z0-9_:])(%s)(?![A-Za-z0-9_]|::)" % "|".join(re.escape(n) for n in names)) if names else None
     ev, notes = [], []
-
-    def resolve(tok, seg_text):
-        """원문의 이름 -> 대상 이름 목록과 불명확 사유. 전체 이름은 그대로, 축약 이름은 함수 하나와 맞을 때만 그 전체 이름"""
-        if tok in fset or tok not in short_map:
-            return [tok], ""
-        cands = short_map[tok]
-        if len(cands) == 1:
-            return cands, ""
-        return cands, "'%s' 의 함수 이름 %s 이(가) 여러 함수(%s)와 맞아 범위를 정하지 못함(클래스까지 적으면 그 함수에만 적용)" % (
-            seg_text.strip()[:40], tok, ", ".join(cands[:4]))
     for sm in re.finditer(r"[^.。!?\n]+", text or ""):
         sa, sent = sm.start(), sm.group(0)
-        cuts = {0, len(sent)}
-        for m in _ASK_CLAUSE_CUT.finditer(sent):
-            cuts.add(m.end())
-        if name_rx:
-            prev_end, joins = None, []
-            for m in name_rx.finditer(sent):
-                if prev_end is not None and _ASK_NAME_JOIN.match(sent[prev_end:m.start()]):
-                    joins.append((prev_end, m.start() + 1))    # (0.18.5) 나열한 대상: 한 묶음(그 사이에서는 절을 나누지 않는다)
-                    prev_end = m.end()
-                    continue
-                cuts.add(m.start())                            # 대상 이름이 새로 나오는 자리에서도 나눈다
-                prev_end = m.end()
-            cuts = {c for c in cuts if not any(a_ <= c < b_ for a_, b_ in joins)}
-        cuts = sorted(cuts)
+        cuts = _ask_clause_cuts(sent, name_rx)                 # (0.19.0) 절 나누기(나열한 대상은 한 묶음)
         prev_topic, sent_names, cur_named = False, [], set()   # cur_named: 이 문장에서 이미 커서 정책을 받은 대상. sent_names: [(대상, 불명확 사유)]
         prev_grp = None                                        # (0.18.7) 바로 앞 절이 커서 정책 없이 함수 이름만 적은 절이면 그 함수 묶음(버퍼의 소유 함수)
         for i in range(len(cuts) - 1):
@@ -12004,7 +11982,7 @@ def _ask_cursor_scope(text, names=(), funcs=()):
                 continue
             toks = []                                          # (0.18.7) [(대상, 불명확 사유)]: 명시한 대상은 사유 없음, 축약 이름의 후보는 사유 있음
             for m_ in (name_rx.finditer(seg) if name_rx else ()):
-                got_, why_ = resolve(m_.group(1), seg)          # (0.18.6) 축약 이름은 함수 하나로 정해질 때만
+                got_, why_ = _ask_name_resolve(m_.group(1), seg, fset, short_map)   # (0.18.6) 축약 이름은 함수 하나로 정해질 때만
                 toks += [(g_, why_) for g_ in got_]
             toks = list(OrderedDict.fromkeys(toks))
             tn = list(OrderedDict.fromkeys(t_ for t_, _w in toks))
@@ -12023,37 +12001,7 @@ def _ask_cursor_scope(text, names=(), funcs=()):
             pol = "unsure" if unsure else ("keep" if neg else ("replace" if yes else None))
             if pol is None:
                 continue                                       # 커서를 말했지만 정책 말이 없다
-            t_buf = [n for n in tn if n not in fset]
-            all_fn = list(OrderedDict.fromkeys(t_ for t_, _w in sent_names if t_ in fset))
-            if t_buf and fn_toks:                              # (0.18.5) 함수가 함께 적힌 버퍼: 그 함수(들)의 버퍼로 한정
-                own = fn_toks
-            elif t_buf and adj_grp:                            # (0.18.7) 바로 앞 절에 나열한 함수 묶음: 묶음의 함수마다 한정(A|buf, B|buf)
-                own = adj_grp
-            elif t_buf and len(all_fn) == 1:                   # (0.18.5) 같은 문장 앞에서 함수를 하나만 말함
-                own = [x for x in sent_names if x[0] == all_fn[0]][:1]
-            elif t_buf and all_fn:                             # (0.18.7) 앞에서 말한 함수가 여럿이고 이 버퍼의 소유 함수인지 알 수 없음: 넓혀 쓰지 않고 유지
-                own = None
-                notes.append("'%s' 의 버퍼 %s 가 같은 문장의 함수(%s) 가운데 어느 함수의 버퍼인지 정하지 못해 쓰지 않음(함수 이름을 버퍼 바로 앞에 적으면 그 함수에만 적용)"
-                             % (seg.strip()[:40], ", ".join(t_buf), ", ".join(all_fn[:4])))
-            else:
-                own = []
-            if own is None:
-                tgt = [(b_, "") for b_ in t_buf]
-                pol = "unsure"
-            elif own:
-                tgt = [("%s|%s" % (f_, b_), w_) for f_, w_ in own for b_ in t_buf]   # (0.18.6) 함수|버퍼(함수 이름의 :: 와 섞이지 않게)
-            elif toks:
-                tgt = toks
-            elif len({t_ for t_, _w in sent_names}) == 1:
-                tgt = sent_names[:1]                           # 같은 문장 앞에서 말한 대상 하나(그 대상의 절)
-            elif sent_names and not cur_named:
-                tgt = list(OrderedDict.fromkeys(sent_names))   # 'A, B 의 … 커서도 치환' : 함께 나열한 대상 모두
-            elif sent_names:
-                tgt = [(None, "")]
-                notes.append("'%s' 은(는) 같은 문장에 정책이 다른 대상이 여럿(%s)이라 어느 대상의 정책인지 정하지 못해 쓰지 않음" % (seg.strip()[:40], ", ".join(OrderedDict.fromkeys(t_ for t_, _w in sent_names))))
-                pol = "unsure"
-            else:
-                tgt = [(None, "")]
+            tgt, pol = _ask_clause_targets(seg, toks, fset, adj_grp, sent_names, cur_named, pol, notes)   # (0.19.0) 이 절의 정책을 받을 대상
             for t, w in tgt:                                   # (0.18.7) 명시한 대상은 각각 정책을 받고, 축약 이름의 후보 묶음만 범위 불명확(유지)
                 if w and w not in notes:
                     notes.append(w)
@@ -12061,25 +12009,109 @@ def _ask_cursor_scope(text, names=(), funcs=()):
             sent_names += toks
             cur_named.update(t for t, _w in tgt if t)
 
-    def decide(items, who):
-        pols = {x["pol"] for x in items}
-        if not pols:
-            return None
-        if "unsure" in pols:
-            notes.append("%s: 조건부이거나 불명확한 표현('%s', 대상을 정하지 못한 것 포함)이라 바꾸지 않음" % (who, next(x["text"] for x in items if x["pol"] == "unsure")))
-            return "keep"
-        if pols == {"replace"}:
-            return "replace"
-        if pols == {"keep"}:
-            return "keep"
-        notes.append("%s: 허용('%s')과 금지('%s')가 함께 있어 바꾸지 않음" % (
-            who, next(x["text"] for x in items if x["pol"] == "replace"), next(x["text"] for x in items if x["pol"] == "keep")))
-        return "keep"
-    common = decide([x for x in ev if x["target"] is None], "공통")
+    common = _ask_policy_decide([x for x in ev if x["target"] is None], "공통", notes)
     by = OrderedDict()
     for t in OrderedDict.fromkeys(x["target"] for x in ev if x["target"]):
-        by[t] = decide([x for x in ev if x["target"] == t], t)
+        by[t] = _ask_policy_decide([x for x in ev if x["target"] == t], t, notes)
     return {"common": common, "by": by, "ev": ev, "notes": notes}
+
+
+def _ask_clause_cuts(sent, name_rx):
+    """(0.19.0) 문장 하나를 절로 나눌 자리(정렬한 위치 목록). 연결 어미·쉼표(_ASK_CLAUSE_CUT)와 대상 이름이 새로 나오는 자리에서 나눈다.
+    대상 이름 사이가 나열 말(와, 및, 쉼표, / …)뿐이면 한 묶음으로 두고 그 사이에서는 나누지 않는다(0.18.5)."""
+    cuts = {0, len(sent)}
+    for m in _ASK_CLAUSE_CUT.finditer(sent):
+        cuts.add(m.end())
+    if name_rx:
+        prev_end, joins = None, []
+        for m in name_rx.finditer(sent):
+            if prev_end is not None and _ASK_NAME_JOIN.match(sent[prev_end:m.start()]):
+                joins.append((prev_end, m.start() + 1))        # 나열한 대상: 한 묶음
+                prev_end = m.end()
+                continue
+            cuts.add(m.start())                                # 대상 이름이 새로 나오는 자리
+            prev_end = m.end()
+        cuts = {c for c in cuts if not any(a_ <= c < b_ for a_, b_ in joins)}
+    return sorted(cuts)
+
+
+def _ask_name_resolve(tok, seg_text, fset, short_map):
+    """(0.18.6) 원문의 이름 -> (대상 이름 목록, 불명확 사유). 전체 이름은 그대로, 축약 이름은 함수 하나와 맞을 때만 그 전체 이름.
+    여러 함수와 맞으면 후보 모두와 사유를 돌려준다(부르는 쪽이 후보를 유지로 둔다)."""
+    if tok in fset or tok not in short_map:
+        return [tok], ""
+    cands = short_map[tok]
+    if len(cands) == 1:
+        return cands, ""
+    return cands, "'%s' 의 함수 이름 %s 이(가) 여러 함수(%s)와 맞아 범위를 정하지 못함(클래스까지 적으면 그 함수에만 적용)" % (
+        seg_text.strip()[:40], tok, ", ".join(cands[:4]))
+
+
+def _ask_clause_targets(seg, toks, fset, adj_grp, sent_names, cur_named, pol, notes):
+    """(0.19.0) 커서 정책이 있는 절 하나의 대상. 돌려주는 값: ([(대상 또는 None(공통), 불명확 사유)], 정책)
+    버퍼의 소유 함수: 같은 절의 함수 > 바로 앞 절에 나열한 함수 묶음(0.18.7) > 같은 문장 앞의 함수 하나(0.18.5).
+    앞에서 말한 함수가 여럿인데 소유를 알 수 없으면 넓혀 쓰지 않고 유지(사유). 대상 이름이 없는 절은 같은 문장 앞의 대상을 이어받는다."""
+    tn = list(OrderedDict.fromkeys(t_ for t_, _w in toks))
+    fn_toks = [(t_, w_) for t_, w_ in toks if t_ in fset]
+    t_buf = [n for n in tn if n not in fset]
+    all_fn = list(OrderedDict.fromkeys(t_ for t_, _w in sent_names if t_ in fset))
+    if t_buf and fn_toks:                                      # 함수가 함께 적힌 버퍼: 그 함수(들)의 버퍼로 한정
+        own = fn_toks
+    elif t_buf and adj_grp:                                    # 바로 앞 절에 나열한 함수 묶음: 묶음의 함수마다(A|buf, B|buf)
+        own = adj_grp
+    elif t_buf and len(all_fn) == 1:                           # 같은 문장 앞에서 함수를 하나만 말함
+        own = [x for x in sent_names if x[0] == all_fn[0]][:1]
+    elif t_buf and all_fn:                                     # 소유 함수를 알 수 없음
+        notes.append("'%s' 의 버퍼 %s 가 같은 문장의 함수(%s) 가운데 어느 함수의 버퍼인지 정하지 못해 쓰지 않음(함수 이름을 버퍼 바로 앞에 적으면 그 함수에만 적용)"
+                     % (seg.strip()[:40], ", ".join(t_buf), ", ".join(all_fn[:4])))
+        return [(b_, "") for b_ in t_buf], "unsure"
+    else:
+        own = []
+    if own:
+        return [("%s|%s" % (f_, b_), w_) for f_, w_ in own for b_ in t_buf], pol   # (0.18.6) 함수|버퍼(함수 이름의 :: 와 섞이지 않게)
+    if toks:
+        return toks, pol
+    if len({t_ for t_, _w in sent_names}) == 1:
+        return sent_names[:1], pol                             # 같은 문장 앞에서 말한 대상 하나
+    if sent_names and not cur_named:
+        return list(OrderedDict.fromkeys(sent_names)), pol     # 'A, B 의 … 커서도 치환': 함께 나열한 대상 모두
+    if sent_names:
+        notes.append("'%s' 은(는) 같은 문장에 정책이 다른 대상이 여럿(%s)이라 어느 대상의 정책인지 정하지 못해 쓰지 않음"
+                     % (seg.strip()[:40], ", ".join(OrderedDict.fromkeys(t_ for t_, _w in sent_names))))
+        return [(None, "")], "unsure"
+    return [(None, "")], pol
+
+
+def _ask_policy_decide(items, who, notes):
+    """(0.18.4) 한 대상(또는 공통)에 모인 절들의 정책을 하나로. 불명확이 있거나 허용·금지가 섞이면 유지하고 사유를 notes 에 남긴다"""
+    pols = {x["pol"] for x in items}
+    if not pols:
+        return None
+    if "unsure" in pols:
+        notes.append("%s: 조건부이거나 불명확한 표현('%s', 대상을 정하지 못한 것 포함)이라 바꾸지 않음" % (who, next(x["text"] for x in items if x["pol"] == "unsure")))
+        return "keep"
+    if pols == {"replace"}:
+        return "replace"
+    if pols == {"keep"}:
+        return "keep"
+    notes.append("%s: 허용('%s')과 금지('%s')가 함께 있어 바꾸지 않음" % (
+        who, next(x["text"] for x in items if x["pol"] == "replace"), next(x["text"] for x in items if x["pol"] == "keep")))
+    return "keep"
+
+
+def _ask_attach_cursor(ft, csc):
+    """(0.18.4) 요청문에서 읽은 커서 정책(_ask_cursor_scope 의 결과)을 자동 구조 분석 요청 ft 에 붙인다.
+    cursor/_cursor_src: 공통 정책과 원문 위치, _cursor_by: 대상별 [정책, 근거], _cursor_notes: 불명확·충돌 사유. 정책이 없으면 붙이지 않는다"""
+    if not (csc["common"] or csc["by"] or csc["notes"]):
+        return
+    cev = [x for x in csc["ev"] if x["target"] is None]
+    if csc["common"]:
+        ft["cursor"] = csc["common"]
+        ft["_cursor_src"] = "요청문(공통): %s" % " / ".join("'%s'(%d~%d자)" % (x["text"], x["s"], x["e"]) for x in cev)[:200]
+    ft["_cursor_by"] = OrderedDict((n, [pl, "요청문(대상 %s): %s" % (n, " / ".join("'%s'(%d~%d자)" % (x["text"], x["s"], x["e"])
+                                                                       for x in csc["ev"] if x["target"] == n))[:200]])
+                                   for n, pl in csc["by"].items() if pl)
+    ft["_cursor_notes"] = list(csc["notes"])
 
 
 def _ask_cursor_policy(text):
@@ -15600,6 +15632,67 @@ def _cond_target_why(cond, rel, func, names):
     return ""
 
 
+def _sx_cursor_policy(ctx, ft):
+    """(0.19.0) 구조 분석 요청 하나의 커서 위치 치환 정책. 돌려주는 값: (공통 정책, 근거 글, 대상별 정책 {대상: (정책, 근거)}, 불명확 사유 목록)
+    공통 정책: 요청(파일의 cursor, 요청문의 명시) > 실행 설정 limits.sx_cursor > 기본(유지). (0.18.3)
+    요청문이 불명확하거나 충돌했고 대상별 정책도 없으면 실행 설정으로 넘기지 않고 유지한다(0.18.4)."""
+    cur_cfg = str(ctx.cfg["limits"].get("sx_cursor") or "keep").lower()
+    cur_notes = list(ft.get("_cursor_notes") or [])
+    if ft.get("cursor"):
+        cur_pol, cur_src = str(ft["cursor"]).lower(), ft.get("_cursor_src") or "요청 파일의 cursor"
+    elif cur_notes and not ft.get("_cursor_by"):
+        cur_pol, cur_src = "keep", "요청문이 불명확하거나 충돌(%s)" % "; ".join(cur_notes)[:160]
+    elif cur_cfg in ("keep", "replace") and cur_cfg != "keep":
+        cur_pol, cur_src = cur_cfg, "실행 설정 limits.sx_cursor"
+    else:
+        cur_pol, cur_src = "keep", "기본(바꾸지 않음)"
+    return cur_pol, cur_src, OrderedDict(ft.get("_cursor_by") or {}), cur_notes   # (0.18.4) 대상별 정책은 공통보다 앞선다
+
+
+def _sx_cursor_opts(opts, cur_by, func, buf):
+    """(0.19.0) 함수 func 의 버퍼 buf 에 쓸 계획 옵션(커서 정책만 바꾼 사본, 대상별 정책이 없으면 opts 그대로).
+    가장 좁은 범위부터 고른다: 함수|버퍼 > 함수 > 버퍼(함수 한정 없이 적은 것) > 공통(0.18.5). 함수는 전체 한정 이름으로만 맞춘다(0.18.6).
+    같은 범위에 정책이 서로 다르면 유지한다."""
+    hit_by = []
+    for keys_ in (["%s|%s" % (func, buf)], [func], [buf]):
+        hit_by = [v for n, v in cur_by.items() if n in keys_]
+        if hit_by:
+            break
+    if len({v[0] for v in hit_by}) > 1:
+        return dict(opts, cursor="keep")
+    if hit_by:
+        return dict(opts, cursor=hit_by[0][0])
+    return opts
+
+
+def _sx_record_access(stat, rows, rid):
+    """(0.19.0) 요청 rid 가 계획한 접근마다 요청별 기록(by_req: 계획 글, 덧붙임 글)을 남기고 접근 집계(stat["access"])를 센다.
+    이 요청이 계획하지 않은 접근(앞 요청의 결과 글만 남은 것)은 세지 않는다(0.18.6). 갈래: 변환(계획) / 정상 유지 / 불일치·보류 / sLLM 에 맡김"""
+    for r in rows:
+        o_ = r.get("out") or ""
+        if not o_ or r.get("_planned") != rid:
+            continue
+        r["req"] = rid                                         # (0.18.2) 마지막으로 계획한 요청
+        r.setdefault("by_req", OrderedDict())[rid] = {"out": o_, "note": r.get("out_note") or ""}   # (0.18.6) 요청별 결과. (0.18.8) 덧붙임 글도 그 요청의 것
+        ck = _sx_access_cat(o_)
+        ck = "변환(계획)" if ck == "반영" else ck
+        acc = stat.setdefault("access", OrderedDict())
+        acc[ck] = acc.get(ck, 0) + 1
+
+
+def _sx_merge_units(f0, fn0, buf, units):
+    """(0.19.0) 같은 이름을 선언별로 나눠 처리한 단위들(_sx_units)의 접근과 계획을 함수 단위 기록(f0, fn0)에 모은다(0.17.6).
+    이번 요청이 계획하지 않은 선언은 앞 요청의 선언별 계획을 남기고(0.18.7), 어느 요청도 계획하지 않았으면 계획 자리를 비운다."""
+    fn0.rows = [r for r in fn0.rows if r["buf"] != buf] + [r for _f, g, _l in units for r in g.rows if r["buf"] == buf]
+    old_sp = OrderedDict((f0.get("split") or {}).get(buf) or [])   # 앞 요청의 선언별 계획
+    f0.setdefault("split", {})[buf] = [(lab, (uf.get("plans") or {}).get(buf) or old_sp.get(lab)) for uf, _g, lab in units]
+    p0_ = next((p_ for _l, p_ in f0["split"][buf] if p_ is not None), None)
+    if p0_ is not None:
+        f0["plans"][buf] = p0_
+    else:
+        f0["plans"].pop(buf, None)
+
+
 def _sx_request(ctx, ft, files):
     """구조 분석 요청 하나(buffer_fields 또는 record_group)를 처리한다. 돌려주는 값: 변경 계약 dict(보고서에 실린다)
     확인된 것은 수정 레코드(검토 표시)로, 바꾸지 못한 것은 사유와 위치를 적은 수동 검토 이슈로 남긴다."""
@@ -15648,17 +15741,7 @@ def _sx_request(ctx, ft, files):
         stat[box][key] = stat[box].get(key, 0) + n
 
     if kind == "buffer_fields":
-        cur_cfg = str(ctx.cfg["limits"].get("sx_cursor") or "keep").lower()
-        cur_notes = list(ft.get("_cursor_notes") or [])
-        if ft.get("cursor"):                                   # (0.18.3) 커서 치환 정책과 그 근거: 요청(파일·요청문) > 실행 설정 > 기본(유지)
-            cur_pol, cur_src = str(ft["cursor"]).lower(), ft.get("_cursor_src") or "요청 파일의 cursor"
-        elif cur_notes and not ft.get("_cursor_by"):
-            cur_pol, cur_src = "keep", "요청문이 불명확하거나 충돌(%s)" % "; ".join(cur_notes)[:160]   # (0.18.4) 정하지 못한 정책은 실행 설정으로 넘기지 않고 유지
-        elif cur_cfg in ("keep", "replace") and cur_cfg != "keep":
-            cur_pol, cur_src = cur_cfg, "실행 설정 limits.sx_cursor"
-        else:
-            cur_pol, cur_src = "keep", "기본(바꾸지 않음)"
-        cur_by = OrderedDict(ft.get("_cursor_by") or {})       # (0.18.4) 대상별 정책(대상의 함수·버퍼에만): 공통보다 앞선다
+        cur_pol, cur_src, cur_by, cur_notes = _sx_cursor_policy(ctx, ft)   # (0.19.0) 요청의 커서 치환 정책(공통·대상별)과 근거
         stat["cursor"] = [cur_pol, cur_src]
         stat["cursor_by"] = [[n, v[0], v[1]] for n, v in cur_by.items()]
         stat["cursor_notes"] = cur_notes
@@ -15710,17 +15793,7 @@ def _sx_request(ctx, ft, files):
                                      " ".join(fn.d.text[slice(*fn.d.line_span(rs[0]["line"]))].split())[:100],
                                      "%s. 해당 줄 %s" % (cw, ", ".join(str(r["line"]) for r in rs[:12]) + (" 외" if len(rs) > 12 else "")))
                       continue
-                  hit_by = []                                    # (0.18.5) 가장 좁은 범위부터: 함수|버퍼 > 함수 > 버퍼(함수 한정 없이 적은 것) > 공통. (0.18.6) 함수는 전체 한정 이름으로만 맞춘다
-                  for keys_ in (["%s|%s" % (f["func"], buf)], [f["func"]], [buf]):
-                      hit_by = [v for n, v in cur_by.items() if n in keys_]
-                      if hit_by:
-                          break
-                  if len({v[0] for v in hit_by}) > 1:
-                      opts_b = dict(opts, cursor="keep")             # 함수와 버퍼 이름에 서로 다른 정책: 유지
-                  elif hit_by:
-                      opts_b = dict(opts, cursor=hit_by[0][0])
-                  else:
-                      opts_b = opts
+                  opts_b = _sx_cursor_opts(opts, cur_by, f["func"], buf)   # (0.19.0) 이 함수·버퍼에 걸리는 커서 정책
                   plan = _sx_plan_buffer_safe(ctx, f, buf, opts_b, _sx_view(ctx, sx, f["rel"]))
                   for r in plan["rows"]:
                       r["_planned"] = ft["id"]                       # (0.18.6) 이 요청이 계획한 접근(요청 집계는 이것만 센다)
@@ -15908,24 +15981,9 @@ def _sx_request(ctx, ft, files):
                       manual(f["rel"], left[0]["a"], left[0]["line"], "요청사항: 전문 버퍼 %s 의 위치 접근 %d곳을 바꾸지 않음(%s 함수)" % (buf + dlab, len(left), f["func"]),
                              left[0]["out"], summary + (plan.get("hint") or ""))
                       stat["where"].append("%s:%d %s() 버퍼 %s: %s" % (f["rel"], left[0]["line"], f["func"], buf + dlab, summary))
-              for r in [r for _f, g, _l in units for r in g.rows if r["buf"] == buf]:   # (0.18.1) 접근 집계: 변환(계획) / 정상 유지 / 불일치·보류 / sLLM 에 맡김
-                  o_ = r.get("out") or ""
-                  if not o_ or r.get("_planned") != ft["id"]:
-                      continue                                     # (0.18.6) 이 요청이 계획하지 않은 접근(앞 요청의 결과 글)은 세지 않는다
-                  r["req"] = ft["id"]                              # (0.18.2) 최종 집계(S9)가 요청마다 센다
-                  r.setdefault("by_req", OrderedDict())[ft["id"]] = {"out": o_, "note": r.get("out_note") or ""}   # (0.18.6) 요청별 결과. (0.18.8) 덧붙임 글도 그 요청의 것
-                  ck = "sLLM 에 맡김" if ("sLLM" in o_ and ("수정 요청" in o_ or "맡김" in o_)) else _sx_row_cat(o_)
-                  ck = "변환(계획)" if ck == "반영" else ck
-                  stat.setdefault("access", OrderedDict())[ck] = stat.setdefault("access", OrderedDict()).get(ck, 0) + 1
-              if len(units) > 1:                                  # (0.17.6) 나눈 결과를 함수 단위 기록에 모은다(구조 분석 보고서가 선언별로 적는다)
-                  fn0.rows = [r for r in fn0.rows if r["buf"] != buf] + [r for _f, g, _l in units for r in g.rows if r["buf"] == buf]
-                  old_sp = OrderedDict((f0.get("split") or {}).get(buf) or [])   # (0.18.7) 앞 요청의 선언별 계획
-                  f0.setdefault("split", {})[buf] = [(lab, (uf.get("plans") or {}).get(buf) or old_sp.get(lab)) for uf, _g, lab in units]
-                  p0_ = next((p_ for _l, p_ in f0["split"][buf] if p_ is not None), None)
-                  if p0_ is not None:
-                      f0["plans"][buf] = p0_
-                  else:
-                      f0["plans"].pop(buf, None)                 # (0.18.7) 어느 요청도 계획하지 않은 버퍼: 계획 자리에 None 을 두지 않는다(보고서가 깨졌다)
+              _sx_record_access(stat, [r for _f, g, _l in units for r in g.rows if r["buf"] == buf], ft["id"])   # (0.19.0) 요청별 기록과 접근 집계
+              if len(units) > 1:
+                  _sx_merge_units(f0, fn0, buf, units)          # (0.19.0) 선언별로 나눈 결과를 함수 단위 기록에 모은다
             f, fn = f0, fn0
         st.set_meta("sx_layout_checks", layout)               # 검증 단계가 컴파일로 배치를 확인한다(_layout_probe)
         st.set_meta("sx_llm_fix", llm_meta)                   # sLLM 에 맡긴 접근: 지침(_sx_fix_guidance)과 답의 검사(_sx_llm_check)가 쓴다
@@ -16104,6 +16162,45 @@ def _sx_row_cat(out_):
     return "불일치·보류"
 
 
+def _sx_is_llm(out_):
+    """(0.19.0) 접근의 결과 글이 sLLM 에 맡긴 것인가(규칙이 확정하지 못해 맡김, 정해 준 꼴로 수정 요청)"""
+    return "sLLM" in out_ and ("수정 요청" in out_ or "맡김" in out_)
+
+
+def _sx_access_cat(plan_out, final_out=None):
+    """(0.19.0) 접근 집계의 갈래: sLLM 에 맡겼는지는 계획 글로 보고, 나머지(반영/반영 안 됨/정상 유지/불일치·보류)는 최종 글(없으면 계획 글)로 본다"""
+    if _sx_is_llm(plan_out):
+        return "sLLM 에 맡김"
+    return _sx_row_cat(plan_out if final_out is None else final_out)
+
+
+def _sx_row_view(r, final, fin, rel, d):
+    """(0.19.0) 구조 분석 보고서의 접근 한 행. 돌려주는 값: (결과 칸 글, 행의 갈래, [(요청 id, 집계 갈래)])
+    최종(S9)이고 요청별 기록(by_req)이 있으면 기록마다 그 요청의 수정 레코드로 반영 여부를 정한다(0.18.6~0.18.8).
+    여러 요청이 같은 접근을 계획했으면 'REQ: 글' 로 함께 적고, 행의 갈래는 반영 > 정상 유지 > 반영 안 됨 > 불일치·보류 순이다.
+    기록이 없으면(계획 단계, 요청 대상이 아님) 행의 마지막 계획 글로 적는다."""
+    recs = list((r.get("by_req") or {}).items())
+    if final and recs:
+        parts, cats_, acc = [], [], []
+        for rid, rec in recs:
+            ro = rec["out"]                                    # 그 요청의 계획 글
+            fo = _sx_row_final(fin, rel, r, d, rid) if ro == "변환" else ro   # 변환이면 그 요청의 수정 레코드가 남았는지
+            acc.append((rid, _sx_access_cat(ro, fo)))
+            fo_ = fo + ((" — " + rec["note"]) if rec.get("note") and fo.startswith("변환") else "")   # (0.18.8) 그 요청 계획의 덧붙임 글
+            parts.append(("%s: %s" % (rid, fo_)) if len(recs) > 1 else fo_)   # 요청이 하나면 결과 글만
+            cats_.append(_sx_row_cat(fo))
+        return " / ".join(parts), next((c_ for c_ in ("반영", "정상 유지", "반영 안 됨") if c_ in cats_), "불일치·보류"), acc
+    o_ = r.get("out") or "(요청 대상이 아님)"
+    plan_o = o_                                                # 계획 단계의 결과 글
+    if final and o_ == "변환":
+        o_ = _sx_row_final(fin, rel, r, d)
+    acc = [(r["req"], _sx_access_cat(plan_o, o_))] if final and r.get("req") and r.get("out") else []   # (0.18.2) 요청 기록이 없는 옛 행
+    cat = _sx_row_cat(o_)
+    if r.get("out_note") and o_.startswith("변환"):            # (0.18.0) 주소만 바꾼 접근
+        o_ += " — " + r["out_note"]
+    return o_, cat, acc
+
+
 def _sx_write_scan(ctx, final=False):
     """구조 분석의 결과를 out/struct_scan.md 에 쓴다. 전문 버퍼는 문장마다, 병렬 배열은 묶음마다 처리 결과와 사유를 적는다.
     (0.17.9) final=True(S9)면 '변환' 으로 계획한 접근이 최종 결과에 남았는지(사후 검토 제외, 검증 취소, 되돌림) 보고 반영 / 반영 안 됨을 나눈다.
@@ -16162,33 +16259,12 @@ def _sx_write_scan(ctx, final=False):
             elif fn.bufs[buf]["kind"] == "member":
                 L.append("- 선언 인식: 이 함수 안에서 선언을 찾지 못함(멤버·전역으로 봄)")
             outs, row_cats = [], []
-            sllm = lambda t_: "sLLM" in t_ and ("수정 요청" in t_ or "맡김" in t_)
-            for r in rows:
-                recs = list((r.get("by_req") or {}).items())
-                if final and recs:                             # (0.18.6) 요청마다 최종 결과를 적고 따로 센다. (0.18.7) 기록이 하나여도 행의 마지막 상태가 아니라 보존된 기록으로 판정
-                    parts, cats_ = [], []
-                    for rid, rec in recs:
-                        ro = rec["out"]
-                        fo = _sx_row_final(fin, f["rel"], r, fn.d, rid) if ro == "변환" else ro
-                        ck_ = "sLLM 에 맡김" if sllm(ro) else _sx_row_cat(fo)
-                        fin_acc.setdefault(rid, collections.Counter())[ck_] += 1
-                        fo_ = fo + ((" — " + rec["note"]) if rec.get("note") and fo.startswith("변환") else "")   # (0.18.8) 그 요청 계획의 덧붙임 글
-                        parts.append(("%s: %s" % (rid, fo_)) if len(recs) > 1 else fo_)   # 요청이 하나면 지금처럼 결과 글만
-                        cats_.append(_sx_row_cat(fo))
-                    outs.append(" / ".join(parts))
-                    row_cats.append(next((c_ for c_ in ("반영", "정상 유지", "반영 안 됨") if c_ in cats_), "불일치·보류"))   # 이 접근의 최종 상태(바뀐 요청이 하나라도 있으면 반영)
-                    continue
-                o_ = r.get("out") or "(요청 대상이 아님)"
-                plan_o = o_                                    # 계획 단계의 결과 글
-                if final and o_ == "변환":
-                    o_ = _sx_row_final(fin, f["rel"], r, fn.d)
-                if final and r.get("req") and r.get("out"):    # (0.18.2) 요청마다 최종 반영 상태로 센다(report.md 의 접근 집계)
-                    ck_ = "sLLM 에 맡김" if sllm(plan_o) else _sx_row_cat(o_)
-                    fin_acc.setdefault(r["req"], collections.Counter())[ck_] += 1
-                row_cats.append(_sx_row_cat(o_))
-                if r.get("out_note") and o_.startswith("변환"):    # (0.18.0) 주소만 바꾼 접근
-                    o_ += " — " + r["out_note"]
+            for r in rows:                                     # (0.19.0) 행마다 결과 칸 글·행의 갈래·요청별 집계 갈래(_sx_row_view)
+                o_, c_, acc_ = _sx_row_view(r, final, fin, f["rel"], fn.d)
                 outs.append(o_)
+                row_cats.append(c_)
+                for rid, ck_ in acc_:
+                    fin_acc.setdefault(rid, collections.Counter())[ck_] += 1   # report.md 의 요청별 접근 집계
             cat = collections.Counter(row_cats)
             L.append("- 집계: 반영 %d / 반영 안 됨 %d / 정상 유지 %d / 불일치·보류 %d%s" % (cat["반영"], cat["반영 안 됨"], cat["정상 유지"], cat["불일치·보류"],
                                                                          "" if final else " (계획 단계. '반영' 은 계획한 변환이다)"))
@@ -17580,15 +17656,8 @@ def _analyze_asks(ctx, files):
                     for suffix, t in (("-buf", "buffer_fields"), ("-rec", "record_group")):
                         ft = {"id": iid + suffix, "type": t, "targets": list(sx_names), "_auto": True, "_text": it["instruction"],
                               "_struct_hint": list(hints), "_files": list(scope)}   # (0.17.3) 의도의 파일 범위
-                        if t == "buffer_fields" and (csc["common"] or csc["by"] or csc["notes"]):
-                            cev = [x for x in csc["ev"] if x["target"] is None]
-                            if csc["common"]:
-                                ft["cursor"] = csc["common"]
-                                ft["_cursor_src"] = "요청문(공통): %s" % " / ".join("'%s'(%d~%d자)" % (x["text"], x["s"], x["e"]) for x in cev)[:200]
-                            ft["_cursor_by"] = OrderedDict((n, [pl, "요청문(대상 %s): %s" % (n, " / ".join("'%s'(%d~%d자)" % (x["text"], x["s"], x["e"])
-                                                                                               for x in csc["ev"] if x["target"] == n))[:200]])
-                                                           for n, pl in csc["by"].items() if pl)
-                            ft["_cursor_notes"] = list(csc["notes"])
+                        if t == "buffer_fields":
+                            _ask_attach_cursor(ft, csc)        # (0.19.0) 원문에서 읽은 커서 정책(공통·대상별·사유)을 요청에 붙인다
                         req["features"].append(ft)
                         auto_feats.append(ft)
                     r["result"] += ("구조 분석으로 처리(전문 버퍼의 필드 접근 %s-buf, 지역 병렬 배열의 묶음 %s-rec). 대상: %s. "
