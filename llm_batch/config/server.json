@@ -13,6 +13,7 @@
     "timeout_sec": 300,
     "retries": 2,
     "need_context_rounds": 2,
+    "hold_evidence_rounds": 1,
     "server_prompt_reserve_tokens": 0,
     "busy_retries": 5,
     "calibrate_first": true,

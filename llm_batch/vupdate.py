@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.19.0"
+VERSION = "0.19.1"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -451,6 +451,7 @@ DEFAULT_SERVER = {
         "timeout_sec": 300,
         "retries": 2,                # 수정 블록 기각 시 재요청 횟수
         "need_context_rounds": 2,
+        "hold_evidence_rounds": 1,   # (0.19.1) sLLM 이 근거 부족(HOLD)으로 답하면 도구가 코드에서 근거를 찾아 다시 묻는 횟수(0 이면 묻지 않음)
         "server_prompt_reserve_tokens": 0,  # 서버가 공통 프롬프트를 덧붙일 때 그 몫으로 비워 둘 토큰 수
         "busy_retries": 5,           # 과부하 응답(429, 503)일 때 기다렸다 다시 보내는 횟수
         "extra_body": {},            # 요청 본문에 그대로 더할 값(추론 모드 끄기 등 서버별 옵션. 요구사항 D13)
@@ -2469,7 +2470,7 @@ RULES = [
      "title": "없어진 함수 gets, _getws, _getts 사용(C3861)", "pattern": r"(?<![\w.>:])(?:gets|_getws|_getts)\s*\(",   # (0.16.2) _getws, _getts 도
      "guidance": "VS2015 부터 gets, _getws 가 없다(tchar.h 의 _getts 도 없다). 인자가 이 조각 안에서 선언된 배열이면 "
                  "gets_s(이름, _countof(이름)), _getws_s(이름, _countof(이름)), _getts_s(이름, _countof(이름)) 으로 바꾼다. "
-                 "배열인지 알 수 없거나 포인터면 NO_CHANGE 를 쓴다.",
+                 "배열인지 알 수 없거나 포인터면 버퍼 크기의 근거가 없으므로 HOLD: 사유 를 쓴다.",
      "ref": "MS 변경 이력 2015: gets, _getws 제거"},
     {"id": "R-T3-TIMESPEC", "tier": "T3", "category": "CRT", "llm": True, "when": {"since": 2015},
      "title": "struct timespec 의 자체 정의(C2011 재정의)", "detector": "guarded_decl",
@@ -18765,10 +18766,11 @@ SYSTEM_PROMPT = """당신은 C++ 레거시 코드를 새 컴파일러 환경에 
 =======
 바꾼 내용
 >>>>>>> REPLACE
-(나) 수정이 필요 없으면 NO_CHANGE 한 줄만 쓴다. 요청문의 대상이면 NO_CHANGE: 이미 요청대로인 까닭 을 한 줄로 쓴다.
+(나) 수정이 필요 없으면(이미 맞음, 해당 없음) NO_CHANGE: 까닭 한 줄만 쓴다. 요청문의 대상이면 까닭은 이미 요청대로인 까닭이다.
 (다) 판단에 필요한 정의가 없으면 NEED_CONTEXT: 심볼이름 한 줄만 쓴다.
 (라) 고쳐야 하지만 바꿔도 동작이 같다는 근거(입력의 최대 길이, 값의 범위 등)가 없으면 HOLD: 사유 한 줄을 쓴다.
     고친 블록과 함께 쓰면 블록이 없는 대상 줄은 보류로 남는다. NO_CHANGE 는 고칠 필요가 없을 때만 쓴다.
+    크기·범위·정의를 알 수 없어 판단할 수 없으면 NO_CHANGE 가 아니라 HOLD 다.
 3. SEARCH 에는 [코드 조각]의 줄을 한 글자도 바꾸지 않고 복사한다.
 4. /*@@ELIDED 로 시작하는 표식이 있는 줄은 SEARCH 와 REPLACE 에 넣지 않는다."""
 
@@ -19240,6 +19242,172 @@ def _need_decl_snippet(ctx, t, name):
     return out
 
 
+# (0.19.1) NO_CHANGE 의 까닭이 '근거 부족' 인지 가르는 말(이런 까닭이면 고칠 필요가 없는 것이 아니라 보류다)
+_EVID_LACK_RE = re.compile(r"근거\s*(?:가|이)?\s*(?:없|부족)|근거를\s*(?:찾을|확인할)\s*수\s*없|알\s*수\s*없|확인할\s*수\s*없|확인되지\s*않"
+                           r"|판단할\s*수\s*없|정할\s*수\s*없|모르|모름|불명|정의가\s*없|정의를\s*찾지|주어지지\s*않|보이지\s*않|부족"
+                           r"|unknown|cannot|can't|insufficient|not\s+enough|unclear|no\s+evidence", re.I)
+_EV_SKIP = _KW_DECL_STOP | {"int", "char", "void", "unsigned", "signed", "long", "short", "float", "double", "bool", "if", "for", "while", "else",
+                            "NULL", "TRUE", "FALSE", "BOOL", "BYTE", "WORD", "DWORD", "UINT", "LONG", "CHAR", "TCHAR", "WCHAR", "size_t",
+                            "HOLD", "NO_CHANGE", "NEED_CONTEXT", "SEARCH", "REPLACE", "sizeof", "_countof", "strlen", "strcpy", "strncpy",
+                            "strcat", "strncat", "sprintf", "memcpy", "memset", "memmove", "printf", "sscanf", "gets"}   # 근거로 찾지 않는 이름
+
+
+def _fn_param_names(d, f):
+    """(0.19.1) 함수 정의 머리(functions 의 한 행)의 인자 이름 목록(차례대로, 이름 없는 인자는 빈 글)"""
+    head = d.text[f["sig_start"]:f["body_start"]]
+    a, b = head.find("("), head.rfind(")")
+    if a < 0 or b <= a:
+        return []
+    out = []
+    for x, y in _sx_split(head, a + 1, b):
+        piece = re.sub(r"=.*$", "", head[x:y], flags=re.S)       # 기본값은 뺀다
+        piece = re.sub(r"\[[^\]]*\]", "", piece)                # 배열 차원은 뺀다
+        ids = [w for w in re.findall(r"[A-Za-z_]\w*", piece) if w not in ("const", "volatile", "void", "struct", "class", "unsigned", "signed")]
+        out.append(ids[-1] if len(ids) >= 2 else "")             # 타입만 있는 인자는 이름 없음
+    return out
+
+
+def _caller_sites(ctx, fname, limit=3):
+    """(0.19.1) 함수 fname 을 부르는 곳(패키지의 소스, 함수 본문 안의 호출만, 최대 limit 곳).
+    돌려주는 값: [(파일, 줄, 줄 글, 인자 글 목록, Doc, 호출 위치)]"""
+    short = fname.split("::")[-1]
+    if not re.match(r"^[A-Za-z_]\w*$", short):
+        return []
+    rx = re.compile(r"(?<![\w~])%s\s*\(" % re.escape(short))
+    out = []
+    for row in ctx.store.q("SELECT path FROM files WHERE kind='source' ORDER BY path"):
+        rel = row["path"]
+        try:
+            if short.encode("ascii") not in read_bytes(ctx.snap(rel)):
+                continue                                       # 이름이 없는 파일은 읽지 않는다
+            d = get_doc(ctx, rel)
+        except Exception:
+            continue
+        s_ = d.struct
+        fns = ctx.store.q("SELECT sig_start, body_start, end FROM functions WHERE path=?", (rel,))
+        for m in rx.finditer(s_):
+            pos = m.start()
+            if not any(f["body_start"] <= pos < f["end"] for f in fns):
+                continue                                       # 함수 본문 밖(선언, 정의 머리)
+            op = s_.index("(", pos)
+            dep, k = 0, op
+            while k < len(s_) and k < op + 2000:               # 짝 괄호
+                dep += 1 if s_[k] == "(" else (-1 if s_[k] == ")" else 0)
+                if dep == 0:
+                    break
+                k += 1
+            if dep:
+                continue
+            args = [d.text[x:y].strip() for x, y in _sx_split(s_, op + 1, k)]
+            ls_ = d.text.rfind("\n", 0, pos) + 1
+            le_ = d.text.find("\n", pos)
+            out.append((rel, d.line_of(pos), " ".join(d.text[ls_:le_ if le_ >= 0 else len(d.text)].split())[:200], args, d, pos))
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def _hold_evidence(ctx, t, reasons):
+    """(0.19.1) sLLM 이 근거 부족(HOLD)으로 답한 작업에 붙일 근거를 코드에서 찾는다. 돌려주는 값: (붙일 글, 찾은 근거 목록, 사람이 볼 요약 또는 찾아본 이름)
+    찾는 것: (1) 보류 사유와 대상 줄에 나온 이름의 선언·정의(그 자리에서 보이는 선언, 타입·매크로·함수 정의)
+             (2) 대상 줄이나 사유가 이 함수의 인자를 쓰면 이 함수를 부르는 곳(최대 3곳)과 그곳에서 넘긴 인자의 선언
+    이미 조각·참고·추가 정의에 든 글은 다시 붙이지 않는다."""
+    have = " ".join(" ".join(str(t.get(k) or "") for k in ("view", "refs_text", "extra", "prompt")).split())
+    text1, ls1 = t["text1"], t["ls1"]
+    tl = "\n".join(text1[ls1[l - 1]:(ls1[l] if l < len(ls1) else len(text1))] for l, _i in t["plan"]["members"])   # 대상 줄
+    tl_code = mask_code(tl)[0]                                   # 대상 줄의 주석·문자열은 이름으로 보지 않는다
+    names = []
+    for src_ in list(reasons) + [tl_code]:
+        for w in re.findall(r"[A-Za-z_]\w+", src_):
+            if w not in names and w not in _EV_SKIP:
+                names.append(w)
+    parts, found, brief = [], [], []
+    for n in names[:10]:
+        snip = _need_decl_snippet(ctx, t, n) or find_symbol_snippet(ctx, n, t.get("path"))
+        if not snip:
+            continue
+        code = [x for x in snip.split("\n") if x.strip() and not x.strip().startswith("//")]
+        if code and " ".join(code[0].split()) in have:
+            continue                                           # 이미 준 글
+        parts.append(snip)
+        found.append(n)
+        if code:
+            brief.append("%s: %s" % (n, " ".join(code[0].split())[:80]))
+    fn = (t.get("plan") or {}).get("fn") or []
+    if fn:
+        d0 = t["plan"]["d"]
+        pnames = _fn_param_names(d0, fn[0])
+        used = [(k, p) for k, p in enumerate(pnames) if p and re.search(r"(?<!\w)%s(?!\w)" % re.escape(p), tl_code + " " + " ".join(reasons))]
+        if used:
+            for rel, ln, line, args, d2, pos in _caller_sites(ctx, fn[0]["name"]):
+                rows_ = ["// 이 함수(%s)를 부르는 곳 %s:%d: %s" % (fn[0]["name"], rel, ln, line)]
+                for k, p in used:
+                    if k >= len(args):
+                        continue
+                    base = next((w for w in re.findall(r"[A-Za-z_]\w*", args[k]) if w not in _EV_SKIP), None)
+                    dec = None
+                    if base:
+                        try:
+                            dec = lookup_decl(ctx, rel, d2.struct, pos, base)
+                        except Exception:
+                            dec = None
+                    dtxt = " ".join(str((dec or {}).get("text") or "").split())[:160]
+                    rows_.append("//   인자 %s <- %s%s" % (p, args[k][:60], (" : 선언 %s" % dtxt) if dtxt else " : 선언을 찾지 못함"))
+                    if dtxt:
+                        brief.append("%s <- %s(%s:%d) %s" % (p, args[k][:30], rel, ln, dtxt[:60]))
+                parts.append("\n".join(rows_))
+                found.append("%s:%d" % (rel, ln))
+    if not parts:
+        return "", [], names[:10]
+    txt = "[근거 찾기: 도구가 코드에서 찾은 근거]\n" + "\n".join(parts)
+    return txt[:2400], found, brief
+
+
+def _ev_counter(ctx):
+    """(0.19.1) 근거 찾기 통계(asked 다시 물음, none 찾은 근거 없음, fixed 그 뒤 고침, still 그 뒤에도 보류, nochg_hold NO_CHANGE 를 보류로 읽음)"""
+    stat = getattr(ctx, "_ev_stat", None)
+    if stat is None:
+        stat = ctx._ev_stat = collections.Counter()
+    return stat
+
+
+def _hold_evidence_round(ctx, t, holds):
+    """(0.19.1) 근거 부족(HOLD) 답을 받았을 때: 근거를 찾아 다시 물으면 True. 찾은 근거가 없거나 횟수를 다 썼으면 False(부르는 쪽이 보류로 적는다).
+    다시 물어 받은 수정은 모두 검토 대상이며 '근거 보강 후 수정' 으로 적는다."""
+    stat = _ev_counter(ctx)
+    n = int(ctx.cfg["llm"].get("hold_evidence_rounds", 1) or 0)
+    if t.get("ev_rounds", 0) >= n:
+        if t.get("ev_names"):
+            stat["still"] += 1                                 # 근거를 주었는데도 보류
+        return False
+    t["ev_rounds"] = t.get("ev_rounds", 0) + 1
+    txt, found, brief = _hold_evidence(ctx, t, holds)
+    if not txt:
+        stat["none"] += 1
+        t["ev_none"] = list(brief)                             # 찾아본 이름
+        LOG6.trace("C49", "근거찾기 작업=%d 찾은것=없음 찾아본이름=%s" % (t["id"], ",".join(brief)[:200]))
+        return False
+    stat["asked"] += 1
+    t["ev_names"], t["ev_brief"] = found, brief
+    t["extra"] = (t["extra"] + "\n" + txt).strip()
+    t["attempts"] -= 1                                         # 근거 보강은 실패 횟수로 세지 않는다
+    t["feedback"] = ("- 앞 답은 근거 부족(HOLD)이었다: %s. 도구가 코드에서 찾은 근거를 [추가 정의]의 [근거 찾기]에 붙였다. "
+                     "이 근거로 바꿔도 동작이 같다고 확인되면 고친다(이 수정은 사람이 검토한다). 고칠 필요가 없다고 확인되면 NO_CHANGE: 까닭 을, "
+                     "그래도 근거가 부족하면 HOLD: 사유 를 쓴다." % "; ".join(holds)[:200])
+    LOG6.info("%s: 작업 %d 의 근거 부족(HOLD) 답에 코드에서 찾은 근거(%s)를 붙여 다시 묻습니다" % (t["path"], t["id"], ", ".join(found)[:160]))
+    LOG6.trace("C49", "근거찾기 작업=%d 찾은것=%s" % (t["id"], _tv(txt, 600)))
+    return True
+
+
+def _hold_ev_note(t):
+    """(0.19.1) 보류 메모에 덧붙일 근거 찾기 결과(사람이 볼 근거 요약)"""
+    if t.get("ev_names"):
+        return " / 근거 찾기: 찾은 근거를 주고 다시 물었으나 여전히 보류(%s)" % "; ".join(t.get("ev_brief") or t["ev_names"])[:240]
+    if t.get("ev_none") is not None:
+        return " / 근거 찾기: 코드에서 더 찾은 근거 없음(찾아본 이름: %s)" % ", ".join(t["ev_none"][:8])
+    return ""
+
+
 def _mark_manual(ctx, issue_ids, note):
     for iid in issue_ids:
         ctx.store.x("UPDATE issues SET status='manual', note=? WHERE id=?", (note, iid))
@@ -19561,7 +19729,7 @@ def _sizeof_pointer_check(ctx, t, edits):
     if not bad:
         return []
     return ["크기 인자에 포인터의 sizeof 를 썼다: %s. 이 이름은 배열이 아니라 포인터(또는 함수 인자)여서 sizeof 가 버퍼의 크기가 아니다. "
-            "버퍼의 크기를 알 수 없는 호출은 고치지 않는다(NO_CHANGE)" % ", ".join(bad[:4])]
+            "버퍼의 크기를 알 수 없는 호출은 고치지 않고 HOLD: 사유 를 쓴다(근거 부족)" % ", ".join(bad[:4])]
 
 
 # 3단계에서 sLLM 이 새로 써도 되는 보안 CRT 함수와 그 대상 인자의 번호. 이 표 밖의 함수는 동작이나 문장의 구조가 달라져 받지 않는다
@@ -20567,7 +20735,7 @@ def _secure_convert_check(ctx, t, edits):
         if not new_s:
             return []
         if not aux:
-            return ["보안 함수로 바꾼 꼴을 받을 수 없다: %s. 이 작업에는 크기를 판정할 재료가 없다. 보안 함수로 바꾸지 않는다(NO_CHANGE)" % ", ".join(new_s[:3])]
+            return ["보안 함수로 바꾼 꼴을 받을 수 없다: %s. 이 작업에는 크기를 판정할 재료가 없다. 보안 함수로 바꾸지 않고 HOLD: 사유 를 쓴다(근거 부족)" % ", ".join(new_s[:3])]
     elif not aux:
         return []
     why, big = [], (plan.get("big") or ())
@@ -20633,7 +20801,7 @@ def _secure_convert_check(ctx, t, edits):
     if all(w.startswith("보류(") for w in why):                # 확정 결함은 없고 안전성만 증명하지 못함: 보류(다시 묻지 않는다)
         return ["; ".join(why[:4])]
     return ["보안 함수로 바꾼 꼴을 받을 수 없다: %s. 대상이 선언이 보이는 지역·전역 배열이고, 쓸 내용의 최대 길이와 NUL 이 그 배열에 "
-            "들어간다고 확인되는 호출만 고치고, 나머지는 고치지 않는다(NO_CHANGE)" % "; ".join(why[:4])]
+            "들어간다고 확인되는 호출만 고치고, 나머지는 고치지 않고 HOLD: 사유 를 쓴다(근거 부족)" % "; ".join(why[:4])]
 
 
 def _blocked_header_lines(ctx):
@@ -21723,6 +21891,16 @@ def plan_tasks(ctx, only_ids=None):
             tasks.append(task)
     st.commit()
     return tasks
+
+
+def _hold_ev_report(hs):
+    """(0.19.1) 보고서 한 줄: 근거 부족(HOLD) 답의 근거 찾기 결과와 NO_CHANGE 를 보류로 읽은 수"""
+    if not any(hs.values()):
+        return "- 근거 부족(HOLD) 답의 근거 찾기: 없음"
+    return ("- 근거 부족(HOLD) 답의 근거 찾기: 코드에서 근거를 찾아 다시 물은 작업 %d개(그 뒤 고친 것 %d개 — 모두 '적용했지만 사람이 확인해야 하는 수정' 에 "
+            "'근거 보강 후 수정' 으로 표시, 근거를 주었는데도 보류 %d개), 더 찾은 근거가 없어 보류 %d개. "
+            "NO_CHANGE 의 까닭이 근거 부족이라 보류로 읽은 작업 %d개"
+            % (hs.get("asked", 0), hs.get("fixed", 0), hs.get("still", 0), hs.get("none", 0), hs.get("nochg_hold", 0)))
 
 
 def _task_prompt(ctx, task):
@@ -23696,6 +23874,7 @@ def _impact_reset(ctx):
     ctx._prop_queue, ctx._csets, ctx._impact_guide, ctx._site_depth = [], {}, {}, {}
     ctx._impacts, ctx._post_checked, ctx._post_first_done = [], set(), False
     ctx._cl_before, ctx._edit_level, ctx._reviewed_rule, ctx._review_done = {}, {}, {}, set()
+    ctx._ev_stat = collections.Counter()                     # (0.19.1) 근거 찾기 통계(_ev_counter)
     ctx._post_stat = {"cl_pass": 0, "cl_fail": 0, "loose": 0, "review_calls": 0, "review_files": 0, "review_set": set(), "review_skip": [],
                       "rule_flag": 0, "retried": 0, "failed": 0, "loose_list": [], "side_list": [], "isolate_runs": 0, "isolate_fixed": 0, "cl_last": {}}
 
@@ -24607,7 +24786,8 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
                         note = ("수정 뒤 검사에서 걸려 다시 물었으나 고치지 못함(%s). 1차 수정의 문제: %s"
                                 % (note or verdict, "; ".join(t.get("post_err") or [])))[:500]
                         ctx._post_stat["failed"] += 1
-                    _mark_unchanged(ctx, [x for x in t["issue_ids"] if x not in (t.get("hold_done") or ())], "sLLM 수정 실패: " + (note or verdict),
+                    head_ = "sLLM 이 고치지 않음(NO_CHANGE): " if (verdict == "변경없음" and not t.get("forced") and not t.get("post_round")) else "sLLM 수정 실패: "   # (0.19.1)
+                    _mark_unchanged(ctx, [x for x in t["issue_ids"] if x not in (t.get("hold_done") or ())], head_ + (note or verdict),
                                     failed=(verdict != "변경없음" or bool(t.get("forced")) or bool(t.get("post_round"))))
                     st.x("UPDATE tasks SET status='manual', attempts=?, note=? WHERE id=?", (t["attempts"], note or verdict, t["id"]))
                     if t.get("group"):
@@ -24707,6 +24887,7 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
         _cset_settle(ctx, final=True)                          # (0.11.0) 끝나지 않은 변경 묶음: 실패면 되돌리고, 대기면 이번 결과에서 뺀다
     except Exception as ex:
         LOG6.warn("변경 묶음을 정리하지 못함(%s)" % ex)
+    st.set_meta("hold_evidence", dict(getattr(ctx, "_ev_stat", None) or {}))   # (0.19.1) 근거 찾기 통계(보고서)
     st.set_meta("chunk_groups", {"total": len(seen_groups), "cancelled": len(cancelled),
                                  "parts": st.one("SELECT COUNT(*) FROM tasks WHERE grp>0 AND status!='replanned'") or 0})
     st.set_meta("llm_stats", {"ratio": round(float(llm.get("_ratio", 1.0)), 3), "overhead": overhead_tokens(llm),
@@ -24911,7 +25092,7 @@ def _edit_checks(ctx, t, edits):
                 ptr = bool(r.get("is_pointer")) or (r["kind"] == "param" and bool(r.get("is_array")))
                 if ptr and r.get("certain"):
                     reasons.append("sizeof(%s) 를 크기로 썼는데 %s 은(는) 포인터다(%s). 포인터의 크기는 버퍼의 크기가 아니다. "
-                                   "버퍼 크기를 알 수 없으면 NO_CHANGE 를 쓴다" % (n, n, " ".join(str(r.get("text") or "").split())[:60]))
+                                   "버퍼 크기를 알 수 없으면 HOLD: 사유 를 쓴다(근거 부족)" % (n, n, " ".join(str(r.get("text") or "").split())[:60]))
                 elif ptr or not r.get("certain"):
                     memo.append("sizeof(%s): 배열인지 확정하지 못함(%s)" % (n, r["kind"]))
         if mode != "off":
@@ -25459,11 +25640,24 @@ def _handle_response(ctx, t, ok, content, kind=""):
         return "재요청", "호출 실패: %s" % content[:200]
     blocks = _SR_RE.findall(content)
     holds = [h.strip() for h in _HOLD_RE.findall(content or "") if h.strip()]   # (0.14.4) 근거 부족: NO_CHANGE 와 따로 적는다
+    nochg_why = ""
+    if not blocks and not holds and "NO_CHANGE" in (content or "") and not _NEED_RE.search(content or ""):
+        mw0 = re.search(r"NO_CHANGE\s*:\s*(\S.*)", content or "")
+        nochg_why = mw0.group(1).strip()[:300] if mw0 else ""
+        tool_hold = set(t.get("scrt_hold") or {}) & set(t["issue_ids"])
+        if nochg_why and _EVID_LACK_RE.search(nochg_why) and not (tool_hold and tool_hold >= set(t["issue_ids"])):
+            holds = ["NO_CHANGE 로 답했으나 까닭이 근거 부족: " + nochg_why]   # (0.19.1) 고칠 필요가 없는 것이 아니라 보류다
+            t["nochg_hold"] = True
+            _ev_counter(ctx)["nochg_hold"] += 1
+            LOG6.trace("C48", "NO_CHANGE->보류 작업=%d 까닭=%s" % (t["id"], _tv(nochg_why, 300)))
     t["model_hold"] = holds
     if not blocks and holds:
-        msg = "보류(근거 부족, 모델 판단): " + "; ".join(holds)[:400]
+        if _hold_evidence_round(ctx, t, holds):                # (0.19.1) 코드에서 근거를 찾아 한 번 더 묻는다
+            return "재요청", "근거 찾기: %s" % ", ".join(t.get("ev_names") or [])[:160]
+        msg = "보류(근거 부족, 모델 판단): " + "; ".join(holds)[:400] + _hold_ev_note(t)
         for _l, i in t["plan"]["members"]:
-            st.x("UPDATE issues SET status='manual', note=? WHERE id=?", (_hold_note(ctx, i, [msg]), i["id"]))
+            ws = ([t["scrt_hold"][i["id"]], msg] if t.get("nochg_hold") and i["id"] in (t.get("scrt_hold") or {}) else [msg])   # 도구가 보류로 본 줄은 도구 사유도
+            st.x("UPDATE issues SET status='manual', note=? WHERE id=?", (_hold_note(ctx, i, ws), i["id"]))
         LOG6.trace("C48", "모델보류 작업=%d 사유=%s" % (t["id"], _tv(msg, 400)))
         return "보류", "모델이 근거 부족으로 보류함: %s" % "; ".join(holds)[:200]
     if not blocks:
@@ -25516,7 +25710,7 @@ def _handle_response(ctx, t, ok, content, kind=""):
                 t["hold_done"] |= {i["id"] for i in req}
                 if not why:
                     return "수동", "요청 미충족(사유 없는 NO_CHANGE 두 번)"
-            return "변경없음", "sLLM 이 수정 불필요로 판단함. 사람이 확인해야 함"
+            return "변경없음", "sLLM 이 수정 불필요로 판단함%s. 사람이 확인해야 함" % ((" (까닭: %s)" % nochg_why[:200]) if nochg_why else "")   # (0.19.1) 까닭
         t["feedback"] = "- 출력 형식이 맞지 않는다. 수정 블록, NO_CHANGE, NEED_CONTEXT, HOLD 중 하나만 쓴다."
         return "재요청", "형식 오류"
     # (0.15.5) 블록 정리: 같은 블록은 하나로, 겹친 블록은 줄 단위로 합치고, 걸린 블록이 있어도 나머지는 받아 둔다(걸린 것만 다시 묻는다)
@@ -25732,6 +25926,8 @@ def _handle_response(ctx, t, ok, content, kind=""):
         memo = ([("분할 순차 %d/%d" % (t["part"], t["parts"]))] if t.get("group") else []) + list(memos.get(k) or [])
         if t.get("forced"):
             memo.append("근거 없이 강제 수정(정의를 찾지 못함: %s). 이 이름의 타입과 크기를 확인한다" % ", ".join(t["forced"]))
+        if t.get("ev_names"):                                  # (0.19.1) 근거 부족(HOLD) 뒤 도구가 찾은 근거로 고친 수정
+            memo.append("근거 보강 후 수정(도구가 찾은 근거: %s). 그 근거로 바꿔도 동작이 같은지 확인한다" % "; ".join(t.get("ev_brief") or t["ev_names"])[:240])
         es, ee, bf, eids = e["start"], e["end"], e["before"], ids
         repl = []
         if t.get("view_edits"):                               # (0.14.1) 재처리: 고친 뒤 본문의 위치 -> 규칙 수정 반영 본문의 위치
@@ -25765,6 +25961,9 @@ def _handle_response(ctx, t, ok, content, kind=""):
                     ",".join(str(x) for x in alt_ids[k]), 1, "candidate", "겹친 수정 후보(같은 작업의 블록 %s): S6 끝에서 재판정" % e.get("bi", "?")))
         LOG6.trace("C24", "후보수정=%d 작업=%d 파일=%s 위치=%d~%d 이슈=%s 앞=%s 뒤=%s" % (
             cur.lastrowid, t["id"], t["path"], e["start"], e["end"], ",".join(str(x) for x in alt_ids[k]), _tv(e["before"][:200], 220), _tv(e["after"][:200], 220)))
+    if t.get("ev_names") and not t.get("ev_counted"):          # (0.19.1) 근거 보강 뒤 고친 작업
+        t["ev_counted"] = True
+        _ev_counter(ctx)["fixed"] += 1
     return "수용", "수정 블록 %d개%s%s" % (len(edits), (", 고치지 않은 지점 %d곳은 수동 검토로" % len(missed)) if missed else "",
                                      (", 겹친 수정 후보 %d개" % len(alts)) if alts else "")
 
@@ -26982,10 +27181,12 @@ _SCRT_CAUSES = (
     ("너비나 정밀도를 인자", "너비·정밀도가 *", "출력 너비를 실행 중에 정한다", "그대로 둔다"),
     ("반환값을 쓰거나", "반환값을 씀", "보안 함수는 반환 형식이 다르다(sprintf 는 같다)", "sprintf 만 개선 검토"),
     ("들어가지 않을 수 있다", "최대 길이가 버퍼보다 큼", "쓸 내용의 최대 길이와 NUL 이 버퍼에 들어간다고 보장할 수 없다", "그대로 둔다(넘칠 수 있음)"),
+    ("포인터의 sizeof 를 썼다", "크기 인자에 포인터의 sizeof", "목적지가 포인터나 함수 인자라 sizeof 가 버퍼의 크기가 아니다(크기 근거 없음)", "그대로 둔다"),   # (0.19.1)
     ("가 포인터다", "목적지가 포인터", "가리키는 버퍼의 크기를 모른다", "그대로 둔다"),
     ("함수 인자다", "목적지가 함수 인자", "부르는 곳의 버퍼 크기를 증명하지 못했다", "그대로 둔다"),
     ("필드", "구조체 필드", "필드의 정의를 찾지 못했거나 크기를 증명하지 못했다", "그대로 둔다"),
     ("멤버", "구조체·클래스 멤버", "크기를 증명하지 못했다", "그대로 둔다"),
+    ("근거 부족", "근거 부족(sLLM 의 보류)", "sLLM 이 크기·길이의 근거가 없다고 보류했다(근거 찾기 결과는 메모에)", "사람이 확인"),   # (0.19.1)
 )
 
 
@@ -27324,6 +27525,7 @@ def s9_report(ctx):
           "- 작업 상태: %s" % (", ".join("%s %d건" % (r["status"], r["n"]) for r in tstat) or "작업 없음"),
           "- 분할 순차(한 번에 보낼 수 없어 나눠 처리한 구간): %d개, 조각 %d개, 그중 취소된 구간 %d개. "
           "이 경로의 수정은 모두 검토 대상이다" % (cg.get("total", 0), cg.get("parts", 0), cg.get("cancelled", 0)),
+          _hold_ev_report(st.get_meta("hold_evidence", None) or {}),
           "- 요청과 응답 원문: `logs/llm/`", "", "## 7. 변경 파일", "",
           "- 검증 수준: L3 = 컴파일 검사 통과(새 컴파일 오류 없음. 수정 상태 verified), L2 = 정적 검사만 통과(괄호·구문 수준. 컴파일 검사 미수행. "
           "수정 상태 static_ok). **어느 것도 동작(실행 결과)을 확인한 것은 아니다.** 동작은 실제 빌드와 시험으로 확인한다.", ""]
