@@ -242,7 +242,12 @@ try:
     check("C2. 선행 타입 오류(DAO.h:6 C2061)를 원인으로 보류: 형식 정의 없음, 만들거나 바꾸지 않음, 후속 진단을 묶음",
           h6.get("status") == "manual" and "정의를 패키지에서 찾지 못함" in (h6.get("note") or "") and "새로 만들거나" in (h6.get("note") or "")
           and "Src/DAO.cpp:4 C2065 'pDto'" in (h6.get("note") or ""))
-    check("C3. 형식과 이어지지 않는 다른 오류(missing_symbol)는 지금처럼 sLLM 에 보냄", any("missing_symbol" in p for p in ps))
+    f5 = at.get(("Src/DAO.cpp", 5)) or {}
+    if tuple(int(x) for x in V.VERSION.split(".")) >= (0, 19, 4):   # (0.19.4) 분석에 실패한 함수(DAO::get) 안의 오류는 묶어 보류한다. 독립 함수의 오류를 보내는 것은 test_v194 A2
+        check("C3. 분석에 실패한 함수 안의 다른 오류(missing_symbol)도 후속 진단으로 묶어 보류(0.19.4)",
+              f5.get("status") == "manual" and "분석에 실패한 함수 DAO::get" in (f5.get("note") or "") and not any("missing_symbol" in p for p in ps))
+    else:
+        check("C3. 형식과 이어지지 않는 다른 오류(missing_symbol)는 지금처럼 sLLM 에 보냄", any("missing_symbol" in p for p in ps))
     check("C4. build_errors.md 의 처리 칸에 묶어 보류한 것을 적음", "보류(선행 타입 오류): DTO" in be and "보류(선행 타입 오류의 후속): DTO" in be)
     put(cpkg, "Src/Types.h", "typedef struct\n{\n    int nAge;\n} DTO;\n")    # 정의는 있으나 이 번역 단위가 include 하지 않음
     rows2, be2, ps2 = run_c("c2", cpkg)

@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.19.3"
+VERSION = "0.19.4"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -7652,31 +7652,36 @@ LLM_PING_USER = "연결 확인: OK 라고만 답하세요."               # (0.1
 
 def llm_connect_check(llm_cfg):
     """(0.17.2) sLLM 에 실제로 닿는지 짧게 확인한다. 돌려주는 값: (닿음, 설명 글)
-    1) 모델 목록(/models)을 묻는다: 응답이 오면 닿음(설정한 모델이 목록에 없으면 설명에 적는다. 별칭을 쓰는 중계 서버가 있어 멈추지는 않는다).
-       401·403 은 키 거부, 연결 오류·시간 초과·5xx 는 닿지 않음. 501(GET 을 받지 않는 서버)은 서버가 응답했으므로 닿음.
-    2) 404·405(이 주소에 모델 목록이 없음: 주소의 경로가 틀렸을 수 있다)면 출력 몇 토큰짜리 채팅 한 번으로 확인한다."""
+    1) 모델 목록(/models)을 묻는다: 설정한 모델이 목록에 있으면 닿음.
+       401·403 은 키 거부, 연결 오류·시간 초과·5xx·JSON 이 아닌 응답은 닿지 않음.
+    2) 404·405(이 주소에 모델 목록이 없음: 주소의 경로가 틀렸을 수 있다), 501(목록을 받지 않는 서버),
+       (0.19.4) 목록에 설정한 모델이 없거나 목록이 빈 응답(다른 서비스·다른 모델 서버일 수 있다. 별칭을 쓰는 중계 서버도 있다)이면
+       출력 몇 토큰짜리 채팅 한 번으로 확인한다. 채팅이 실패하면 닿지 않음(잘못된 주소로 분석을 끝까지 돌지 않게)."""
     ep = str(llm_cfg.get("endpoint") or "").rstrip("/")
     note = ""
     try:
         req = urllib.request.Request(ep + "/models", headers=_llm_headers(llm_cfg))
         with _NO_PROXY_OPENER.open(req, timeout=min(15, int(llm_cfg.get("timeout_sec") or 15))) as r:
             data = json.loads(r.read().decode("utf-8", "replace") or "{}")
-        ids = [str(x.get("id")) for x in (data.get("data") or []) if isinstance(x, dict) and x.get("id")]
-        if not ids or llm_cfg.get("model") in ids:
-            return True, "모델 목록 응답(%s)" % ("모델 %s 있음" % llm_cfg.get("model") if ids else "목록 비어 있음")
-        return True, "모델 목록 응답. 단 설정한 모델(%s)이 목록에 없음(서버 목록: %s). 이름이 틀리면 호출이 실패한다" % (llm_cfg.get("model"), ", ".join(ids[:5]))
+        ids = [str(x.get("id")) for x in (data.get("data") or []) if isinstance(x, dict) and x.get("id")] if isinstance(data, dict) else []
+        if ids and llm_cfg.get("model") in ids:
+            return True, "모델 목록 응답(모델 %s 있음)" % llm_cfg.get("model")
+        # (0.19.4) 목록에 설정한 모델이 없거나 목록이 비었으면(다른 서비스·다른 모델 서버일 수 있다) 짧은 채팅으로 실제로 답하는지 본다
+        note = ("모델 목록 응답. 단 설정한 모델(%s)이 목록에 없음(서버 목록: %s). " % (llm_cfg.get("model"), ", ".join(ids[:5]))) if ids \
+            else "모델 목록 응답(목록 비어 있음). "
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
             return False, "HTTP %d: sLLM 키가 없거나 거부됨(server.json 의 llm.api_key, llm.api_key_header·api_key_prefix 확인)" % e.code
-        if e.code == 501:
-            return True, "서버 응답(HTTP 501: 모델 목록 요청을 받지 않는 서버)"
-        if e.code not in (404, 405):
+        if e.code == 501:                                      # (0.19.4) 모델 목록을 받지 않는 서버: 짧은 채팅으로 확인한다
+            note = "모델 목록 요청을 받지 않는 서버(HTTP 501). "
+        elif e.code not in (404, 405):
             return False, "모델 목록 요청이 HTTP %d %s 로 실패" % (e.code, e.reason)
-        note = "이 주소에 모델 목록이 없음(HTTP %d). " % e.code
+        else:
+            note = "이 주소에 모델 목록이 없음(HTTP %d). " % e.code
     except Exception as e:                                     # 연결 거부, 이름 풀이 실패, 시간 초과 등
         reason = getattr(e, "reason", None) or e
         return False, "서버에 닿지 않음(%s: %s)" % (type(e).__name__, str(reason)[:200])
-    ping = dict(llm_cfg, max_output_tokens=8, timeout_sec=min(60, int(llm_cfg.get("timeout_sec") or 60)))
+    ping = dict(llm_cfg, max_output_tokens=8, timeout_sec=min(60, int(llm_cfg.get("timeout_sec") or 60)), busy_retries=1)   # (0.19.4) 확인은 빨리 끝낸다(과부하 대기 1번)
     ok, body, _ms, _info = llm_chat(ping, "연결 확인", LLM_PING_USER)
     if ok:
         return True, note + "짧은 채팅 응답 받음"
@@ -9872,6 +9877,20 @@ def _build_cascade(ctx, tu, src, diags, real):
             except Exception:
                 line_txt = ""
         loc.append((frel, line_txt))
+    fn_cache = {}
+
+    def fn_ranges(frel):                                       # (0.19.4) 파일의 함수 범위 [(시그니처 글, 첫 줄, 끝 줄, 이름)]
+        if frel not in fn_cache:
+            out_ = []
+            try:
+                d_ = get_doc(ctx, frel)
+                for f_ in ctx.store.q("SELECT name, sig_start, body_start, end FROM functions WHERE path=?", (frel,)):
+                    out_.append((mask_code(d_.text[f_["sig_start"]:f_["body_start"]])[0], d_.line_of(f_["sig_start"]), d_.line_of(max(f_["end"] - 1, f_["sig_start"])), f_["name"]))
+            except Exception:
+                pass
+            fn_cache[frel] = out_
+        return fn_cache[frel]
+
     for i, dg in enumerate(diags):
         frel, line_txt = loc[i]
         if not frel or dg["kind"] == "warning":
@@ -9882,14 +9901,19 @@ def _build_cascade(ctx, tu, src, diags, real):
                 roots.append({"type": nm.group(1), "file": frel, "line": dg["line"], "code": dg["code"], "msg": dg["msg"][:160], "i": i,
                               "defs": _build_type_defs(ctx, nm.group(1)), "follow": []})
                 continue
-        if not roots or dg["code"] not in _BUILD_FOLLOW_CODES:
+        if not roots:
             continue
         for r in roots:                                        # 앞선 선행 오류 가운데 이 진단과 이어지는 것
             if r["i"] >= i:
                 continue
             tw = r"(?<!\w)%s(?!\w)" % re.escape(r["type"])
             why = ""
-            if re.search(tw, line_txt):
+            span = next((x for x in fn_ranges(frel) if x[1] <= dg["line"] <= x[2] and re.search(tw, x[0])), None)
+            if span is not None:                               # (0.19.4) 시그니처에 그 형식이 있어 분석에 실패한 함수의 범위(선언 줄~닫는 줄) 안의 오류는 코드와 상관없이 후속
+                why = "시그니처에 형식 %s 가 있어 분석에 실패한 함수 %s(%d~%d줄) 안" % (r["type"], span[3], span[1], span[2])
+            elif dg["code"] not in _BUILD_FOLLOW_CODES:
+                continue
+            elif re.search(tw, line_txt):
                 why = "줄에 형식 %s 가 있음" % r["type"]
             elif nm and dg["code"] != "C2061":
                 try:
@@ -10449,6 +10473,35 @@ def _merged_lines(ctx, rel, merged):
     return []
 
 
+_C4430_UNSURE = ("형식 지정자가 빠졌다는 진단이지만, 이 줄이 형식을 생략한 선언인지 도구가 확인하지 못했다(앞선 오류의 결과일 수 있다). "
+                 "int 나 새 변수·선언을 넣지 않는다. 이 줄만 보고 원인을 정할 근거가 없으면 HOLD: 사유 를 쓴다")   # (0.19.4)
+_C4430_QUALS = r"(?:static|const|extern|register|volatile|inline|virtual|mutable|friend)"
+
+
+def _c4430_omitted(ctx, doc, line_no):
+    """(0.19.4) C4430 이 난 줄이 실제로 형식을 생략한 선언인가(예전 컴파일러가 int 로 보던 꼴). 확인한 것만 True.
+      (가) 저장·한정 키워드 바로 뒤에 이름과 = ; , [ 가 온다(const MAX = 10; static n;)
+      (나) 함수 본문 밖에서 이름( 또는 클래스::이름( 으로 시작하는 함수 선언·정의(반환 형식 없음). 생성자·소멸자, 대문자 매크로 꼴은 아님"""
+    try:
+        a, b = doc.line_span(line_no)
+        txt = " ".join(mask_code(doc.text[a:b])[0].split())
+    except Exception:
+        return False
+    if re.match(r"^(?:%s\s+)+[A-Za-z_]\w*\s*(?:=|;|,|\[)" % _C4430_QUALS, txt):
+        return True
+    m = re.match(r"^(?:%s\s+)*(?:([A-Za-z_]\w*)\s*::\s*)?(~?[A-Za-z_]\w*)\s*\(" % _C4430_QUALS, txt)
+    if not m or m.group(2).startswith("~") or re.match(r"^[A-Z0-9_]+$", m.group(2)) or m.group(1) == m.group(2):
+        return False
+    try:
+        rows = ctx.store.q("SELECT name, body_start, end FROM functions WHERE path=?", (doc.rel,))
+    except Exception:
+        return False
+    if any(r["body_start"] <= a < r["end"] for r in rows):
+        return False                                           # 함수 본문 안: 식이나 호출이지 선언이 아니다
+    classes = {r["name"].split("::")[-2] for r in rows if "::" in r["name"]}
+    return m.group(2) not in classes                           # 클래스 안의 생성자 선언은 아님
+
+
 def _det_build_error(rule, doc, env=None):
     """(0.16.4) build_error_scan 이 모은 이 파일의 오류 줄. 다른 규칙이 이미 잡은 줄은 뺀다(같은 곳을 두 번 보내지 않는다)"""
     ctx = _DET.get("ctx")
@@ -10487,9 +10540,12 @@ def _det_build_error(rule, doc, env=None):
                 t_ = m_ if e["code"] == e0["code"] else "[%s] %s" % (e["code"], m_)
                 if t_ not in msgs:
                     msgs.append(t_)
-        hint = _BUILD_LLM_ERR.get(e0["code"]) or _BUILD_LLM_WARN.get(e0["code"]) or ""
-        more_hints = ["[%s] %s" % (c_, _BUILD_LLM_ERR.get(c_) or _BUILD_LLM_WARN.get(c_) or "")
-                      for c_ in OrderedDict.fromkeys(e["code"] for e in keep) if c_ != e0["code"]]
+        def hint_of(c_):                                       # (0.19.4) C4430 의 'int 를 적는다' 는 형식을 생략한 선언임을 확인한 줄에만
+            if c_ == "C4430" and not _c4430_omitted(ctx, doc, line_no):
+                return _C4430_UNSURE
+            return _BUILD_LLM_ERR.get(c_) or _BUILD_LLM_WARN.get(c_) or ""
+        hint = hint_of(e0["code"])
+        more_hints = ["[%s] %s" % (c_, hint_of(c_)) for c_ in OrderedDict.fromkeys(e["code"] for e in keep) if c_ != e0["code"]]
         msg = msgs[0] + ("" if len(msgs) == 1 else " (같은 자리의 다른 진단: %s)" % " / ".join(msgs[1:])[:400])
         hit = {"start": a + lead, "end": b, "detail": "%s: %s | 고치는 방법: %s" % (e0["code"], msg, " / ".join([hint] + more_hints))}
         held = [e for e in keep if e.get("hold")]
@@ -15165,14 +15221,57 @@ def _sx_owner_field(fn, buf):
     return (e, node) if node is not None else (None, None)
 
 
+def _sx_owner_member(fn, buf):
+    """(0.19.4) '변수->필드', '변수.필드' 꼴이고 변수의 선언 타입이 아는 구조체이며, 멤버 목록(선언)에 그 필드 경로가 있으면 (구조체 항목, 멤버, 경로). 아니면 (None, None, "").
+    _sx_owner_field 와 달리 바이트 배치(ok)를 요구하지 않는다: '이미 구조체의 필드인가' 는 선언·멤버 타입만으로 정한다(정상 유지 판정용).
+    숫자 위치를 바꾸는 경로는 지금처럼 배치를 확정한 _sx_owner_field 와 노드를 쓴다."""
+    parts = [x for x in re.split(r"\s*(?:->|\.)\s*", buf) if x]
+    if len(parts) < 2 or not all(re.match(r"^[A-Za-z_]\w*$", x) for x in parts):
+        return None, None, ""
+    try:
+        e = fn.decl_struct(parts[0])                           # 변수의 선언 타입(지역·인자·멤버·전역)
+    except Exception:
+        e = None
+    if e is None:
+        return None, None, ""
+    cur, mem = e, None
+    for i, name in enumerate(parts[1:]):                       # 필드 경로를 멤버 선언으로 따라간다
+        mem = next((m for m in (cur.get("mem") or []) if m.get("name") == name and not m.get("static")), None)
+        if mem is None:                                        # 이름 없는 공용체·구조체 멤버 안의 필드
+            for am in cur.get("mem") or []:
+                if not am.get("name") and isinstance(am.get("inner"), dict):
+                    mem = next((m for m in am["inner"].get("mem") or [] if m.get("name") == name), None)
+                    if mem is not None:
+                        break
+        if mem is None:
+            return None, None, ""
+        if i < len(parts) - 2:                                 # 다음 단계는 그 멤버의 타입(아는 구조체)
+            nxt = None
+            for w in re.findall(r"[A-Za-z_]\w*", str(mem.get("type") or "")):
+                if w in fn.sx["by_name"]:
+                    nxt = fn.sx["by_name"][w]
+                    break
+            if nxt is None and mem.get("inner") is not None and isinstance(mem.get("inner"), dict):
+                nxt = mem["inner"]                             # 안에서 정의한 구조체
+            if nxt is None:
+                return None, None, ""
+            cur = nxt
+    return e, mem, ".".join(parts[1:])
+
+
 def _sx_type_keep(fn, buf):
     """(0.19.3) 도구가 선언 타입으로 '이미 구조체'임을 확인한 버퍼면 그 근거 글, 아니면 빈 글. 이런 버퍼의 접근은 S5 에서 정상 유지다(sLLM 에 보내지 않는다).
       '변수->필드', '변수.필드' 꼴이고 그 변수의 선언 타입이 아는 구조체이며 그 필드가 있다(_sx_owner_field)
       이름 하나이고 함수 밖(클래스 멤버, 파일 범위)의 선언 타입이 아는 구조체다(구조체 배열·구조체 변수·구조체 포인터. char 류 버퍼는 아님)
     sLLM 이 '이미 구조체'라고 답한 것은 근거로 쓰지 않는다. 선언을 찾지 못했거나 타입이 char 류면 빈 글(지금처럼 분석한다)."""
-    owner, onode = _sx_owner_field(fn, buf)                    # 구조체 변수의 필드인가
+    owner, onode = _sx_owner_field(fn, buf)                    # 구조체 변수의 필드인가(배치까지 확정)
     if owner is not None:
         return "이미 구조체 %s 의 필드 %s(%d바이트)인 버퍼(선언 타입 확인). 다른 구조체에 연결하지 않고 그대로 둠" % (owner["names"][-1], onode["path"], onode["size"])
+    owner, om, opath = _sx_owner_member(fn, buf)               # (0.19.4) 배치를 확정하지 못해도 선언·멤버 타입으로 필드임을 확인
+    if owner is not None:
+        return ("이미 구조체 %s 의 필드 %s(선언 `%s`)인 버퍼(선언·멤버 타입 확인, 바이트 배치는 확정하지 못함). 다른 구조체에 연결하지 않고 그대로 둠"
+                % (owner["names"][-1], opath, " ".join(("%s %s%s%s" % (om.get("type") or "", "*" * int(om.get("ptr") or 0), om.get("name") or "",
+                                                                       "".join("[%s]" % x for x in (om.get("dims") or [])))).split())[:60]))
     if not re.match(r"^[A-Za-z_]\w*$", buf):                  # 경로 꼴인데 선언 타입을 확인하지 못함
         return ""
     try:
@@ -19502,7 +19601,9 @@ def _sx_type_snippet(ctx, name, rel=None, limit=3600):
             else:
                 continue
             break
-    return "\n".join(out)[:limit + 200]
+    full = "\n".join(out)
+    cap = max(limit + 200, min(len(out[0]), 8000))             # (0.19.4) 정의 본문 자체는 잘라 요약으로 만들지 않는다(8000자까지)
+    return full if len(full) <= cap else full[:cap] + "\n// (정의가 길어 %d자에서 잘랐다)" % cap
 
 
 def find_symbol_snippet(ctx, name, rel=None):
@@ -19744,14 +19845,27 @@ def _hold_evidence(ctx, t, reasons):
         snip = _need_decl_snippet(ctx, t, n) or find_symbol_snippet(ctx, n, t.get("path"))
         if not snip:
             continue
-        code = [x for x in snip.split("\n") if x.strip() and not x.strip().startswith("//")]
-        if code and " ".join(code[0].split()) in have:
-            continue                                           # 이미 준 글
-        parts.append(snip)
+        code = [" ".join(x.split()) for x in snip.split("\n") if x.strip() and not x.strip().startswith("//")]
+        missing = [x for x in code if x not in have]           # (0.19.4) 첫 줄이 아니라 정의 본문 전체(모든 코드 줄)가 이미 있는가로 본다
+        if code and not missing:
+            continue                                           # 정의 전체를 이미 준 글
+        partial = bool(code) and len(missing) < len(code)      # 앞서 준 것은 선언 요약(일부 줄)이었다
+        parts.append(("// (앞서 준 것은 선언 요약이었다. 아래가 완전한 정의)\n" + snip) if partial else snip)
         found.append(n)
         if code:
-            brief.append("%s: %s" % (n, " ".join(code[0].split())[:80]))
+            brief.append("%s: %s%s" % (n, code[0][:80], " (완전한 정의, 앞서 준 것은 요약)" if partial else ""))
+        if snip.startswith("// ") and t.get("path") and not snip.startswith("// %s" % t["path"]):
+            t["ev_full_other"] = True                          # 다른 파일(헤더)의 완전한 정의를 주었다
     fn = (t.get("plan") or {}).get("fn") or []
+    if fn:
+        try:
+            pair = _decl_impl_pair(ctx, t["plan"]["d"], fn[0])     # (0.19.4) 클래스 안의 선언과 구현 머리를 함께 비교
+        except Exception:
+            pair = ""
+        if pair and any(" ".join(x.split()) not in have for x in pair.split("\n")[1:3]):
+            parts.append(pair)
+            found.append("선언·구현 " + fn[0]["name"])
+            brief.append(pair.split("\n")[-1].replace("// ", "")[:100])
     if fn:
         d0 = t["plan"]["d"]
         pnames = _fn_param_names(d0, fn[0])
@@ -19778,7 +19892,62 @@ def _hold_evidence(ctx, t, reasons):
     if not parts:
         return "", [], names[:10]
     txt = "[근거 찾기: 도구가 코드에서 찾은 근거]\n" + "\n".join(parts)
-    return txt[:2400], found, brief
+    if len(txt) > 8000:                                        # (0.19.4) 완전한 정의를 주려고 2400자에서 늘렸다. 넘으면 잘랐다고 적는다
+        txt = txt[:8000] + "\n// (근거가 길어 8000자에서 잘랐다)"
+    return txt, found, brief
+
+
+def _param_types(head):
+    """(0.19.4) 함수 머리 글의 인자 형식 목록(이름·기본값을 뺀 꼴). 참고 비교용이다"""
+    a, b = head.find("("), head.rfind(")")
+    if a < 0 or b <= a:
+        return None
+    out = []
+    for x, y in _sx_split(head, a + 1, b):
+        p = re.sub(r"=.*$", "", head[x:y]).strip()            # 기본값
+        p = re.sub(r"\[[^\]]*\]", "[]", p)                     # 배열 크기
+        toks = re.findall(r"[A-Za-z_]\w*|\*|&|\[\]|\.\.\.", p)
+        ids = [k for k, w in enumerate(toks) if re.match(r"[A-Za-z_]", w) and w not in ("const", "volatile", "struct", "class", "unsigned", "signed")]
+        if len(ids) >= 2:                                      # 마지막 이름은 인자 이름
+            toks.pop(ids[-1])
+        if toks and toks != ["void"]:
+            out.append(" ".join(toks))
+    return out
+
+
+def _decl_impl_pair(ctx, d0, f):
+    """(0.19.4) 메서드 f(Class::method)의 클래스 안 선언 줄과 구현 머리를 나란히 적은 근거 글. 클래스 정의(구조 분석)에서 선언을 찾지 못하면 빈 글.
+    인자 형식을 견주어 같음·다름·견주지 못함을 적는다(오버로드가 여럿이면 인자 수가 맞는 것)."""
+    parts_ = f["name"].split("::")
+    if len(parts_) < 2:
+        return ""
+    cls, m = parts_[-2], parts_[-1]
+    es = _sx_structs(ctx)["defs"].get(cls) or []
+    if not es:
+        return ""
+    e = es[_pick_by_file(ctx, d0.rel, [x["rel"] for x in es])[0][0]] if len(es) > 1 else es[0]
+    dc = get_doc(ctx, e["rel"])
+    body = dc.struct[e["pos"]:e["end"]]                        # 주석·문자열을 가린 클래스 본문
+    impl = " ".join(d0.text[f["sig_start"]:f["body_start"]].split()).rstrip("{ ").strip()
+    it = _param_types(impl)
+    best = None
+    for mm in re.finditer(r"(?<![\w~:])%s\s*\(" % re.escape(m), body):
+        a = body.rfind(";", 0, mm.start())
+        a = max(a, body.rfind("{", 0, mm.start()), body.rfind("}", 0, mm.start()), body.rfind(":", 0, mm.start()) if body[mm.start() - 1:mm.start()] != ":" else -1) + 1
+        z = re.search(r"[;{]", body[mm.start():])
+        if not z:
+            continue
+        pos = e["pos"] + a
+        decl = " ".join(dc.text[pos:e["pos"] + mm.start() + z.start()].split())
+        dt = _param_types(decl)
+        if best is None or (dt is not None and it is not None and len(dt) == len(it)):
+            best = (dc.line_of(pos + (len(dc.text[pos:]) - len(dc.text[pos:].lstrip()))), decl, dt)
+    if best is None:
+        return ""
+    ln, decl, dt = best
+    cmpw = "견주지 못함" if (dt is None or it is None) else ("인자 형식 같음" if dt == it else "인자 형식 다름: 선언 (%s) / 구현 (%s)" % (", ".join(dt), ", ".join(it)))
+    return ("// 선언과 구현 시그니처(%s)\n// 선언 %s:%d: %s\n// 구현 %s:%d: %s\n// 비교: %s"
+            % (f["name"], e["rel"], ln, decl[:200], d0.rel, d0.line_of(f["sig_start"]), impl[:200], cmpw))
 
 
 def _ev_counter(ctx):
@@ -19794,6 +19963,11 @@ def _hold_evidence_round(ctx, t, holds):
     다시 물어 받은 수정은 모두 검토 대상이며 '근거 보강 후 수정' 으로 적는다."""
     stat = _ev_counter(ctx)
     n = int(ctx.cfg["llm"].get("hold_evidence_rounds", 1) or 0)
+    if t.get("ev_rounds", 0) >= 1 and t.get("ev_full_other") and _EV_HDR_RE.search(" ".join(holds)):
+        stat["hdr"] += 1                                       # (0.19.4) 완전한 정의를 준 뒤에도 헤더(선언)를 고쳐야 한다는 보류: 이 작업 범위 밖이라 다시 묻지 않는다
+        stat["still"] += 1
+        t["ev_hdr"] = True
+        return False
     if t.get("ev_rounds", 0) >= n:
         if t.get("ev_names"):
             stat["still"] += 1                                 # 근거를 주었는데도 보류
@@ -19817,8 +19991,14 @@ def _hold_evidence_round(ctx, t, holds):
     return True
 
 
+_EV_HDR_RE = re.compile(r"헤더|선언부|클래스 선언|선언을 (?:고|바꾸|수정)|\.h\b|header|declaration", re.I)   # (0.19.4) 헤더(선언)를 고쳐야 한다는 보류 사유
+
+
 def _hold_ev_note(t):
     """(0.19.1) 보류 메모에 덧붙일 근거 찾기 결과(사람이 볼 근거 요약)"""
+    if t.get("ev_hdr"):                                        # (0.19.4)
+        return (" / 근거 찾기: 완전한 정의를 주었으나 헤더(선언)를 고쳐야 한다는 보류. 이 작업 범위에서 헤더를 고칠 수 없어 보류(다시 묻지 않음)(%s)"
+                % "; ".join(t.get("ev_brief") or t.get("ev_names") or [])[:200])
     if t.get("ev_names"):
         return " / 근거 찾기: 찾은 근거를 주고 다시 물었으나 여전히 보류(%s)" % "; ".join(t.get("ev_brief") or t["ev_names"])[:240]
     if t.get("ev_none") is not None:
@@ -22326,7 +22506,8 @@ def _hold_ev_report(hs):
     return ("- 근거 부족(HOLD) 답의 근거 찾기: 코드에서 근거를 찾아 다시 물은 작업 %d개(그 뒤 고친 것 %d개 — 모두 '적용했지만 사람이 확인해야 하는 수정' 에 "
             "'근거 보강 후 수정' 으로 표시, 근거를 주었는데도 보류 %d개), 더 찾은 근거가 없어 보류 %d개. "
             "NO_CHANGE 의 까닭이 근거 부족이라 보류로 읽은 작업 %d개"
-            % (hs.get("asked", 0), hs.get("fixed", 0), hs.get("still", 0), hs.get("none", 0), hs.get("nochg_hold", 0)))
+            % (hs.get("asked", 0), hs.get("fixed", 0), hs.get("still", 0), hs.get("none", 0), hs.get("nochg_hold", 0))
+            + ((". 완전한 정의를 준 뒤에도 헤더 수정이 필요해 다시 묻지 않은 작업 %d개" % hs["hdr"]) if hs.get("hdr") else ""))   # (0.19.4)
 
 
 def _task_prompt(ctx, task):

@@ -79,7 +79,7 @@ class Mock:
                 self.wfile.write(b)
 
             def do_GET(self):
-                self._send({"data": [{"id": "mock"}]})
+                self._send({"data": [{"id": "mock"}, {"id": V.DEFAULT_SERVER["llm"]["model"]}]})
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))

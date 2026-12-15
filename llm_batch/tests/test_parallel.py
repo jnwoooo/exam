@@ -56,6 +56,14 @@ lock = threading.Lock()
 class H(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
+        if "-----BEGIN CODE-----" not in body["messages"][-1]["content"]:   # (0.19.4) 연결 확인의 짧은 채팅: 세지 않고 답한다
+            data = json.dumps({"choices": [{"message": {"content": "OK"}}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         with lock:
             stat["cur"] += 1
             stat["calls"] += 1
