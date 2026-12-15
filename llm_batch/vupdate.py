@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.19.7"
+VERSION = "0.19.8"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -19800,17 +19800,26 @@ def _fn_param_range(d, f):
     return len(pieces) - len([x for x in pieces if "=" in x]), len(pieces)
 
 
-def _caller_sites(ctx, fname, limit=3, nargs=None):
+def _caller_sites(ctx, fname, limit=3, nargs=None, target=None):
     """(0.19.1) 함수 fname 을 부르는 곳(패키지의 소스, 함수 본문 안의 호출만, 최대 limit 곳).
     돌려주는 값: [(파일, 줄, 줄 글, 인자 글 목록, Doc, 호출 위치)]
-    (0.19.3) 이름만 같은 다른 함수의 호출을 섞지 않는다. 도구가 확인한 호출만 받는다:
-      클래스 메서드(Class::method): Class::method( 호출, 선언 타입에 Class 가 있는 변수의 obj.method( / obj->method(,
-                                   Class 의 메서드 본문 안의 한정 없는 method( / this->method(
-      자유 함수: 한정 없는 method( 와 ::method( 만(다른 객체의 같은 이름 메서드 호출은 아님)
-      nargs=(최소, 최대)를 주면 인자 수가 그 범위인 호출만(최대 None 은 가변 인자). 객체 식이 이름 하나가 아니거나(a.b.get(), arr[i].get()) 선언을 찾지 못하면 받지 않는다."""
-    parts_ = fname.split("::")
-    short, cls = parts_[-1], (parts_[-2] if len(parts_) >= 2 and parts_[-2] else None)   # 메서드 이름과 소속 클래스
+    (0.19.3) 이름만 같은 다른 함수의 호출을 섞지 않는다.
+    (0.19.8) 처음 물음의 참고 선택과 같은 판별(_call_ref: 전체 한정명, 객체 사슬의 형식, 감싼 메서드·이름공간, 파일 가시성, 인자 수)을 쓴다.
+      부르는 곳마다 _call_ref 가 고른 정의가 대상 정의(target: functions 표의 행, 없으면 fname 으로 하나를 찾음)와 같을 때만 받는다.
+      대상 정의를 하나로 정하지 못하면(같은 이름이 여러 이름공간에 있는데 target 이 없음) 빈 목록. nargs 는 옛 호출과의 호환으로만 받는다."""
+    short = fname.split("::")[-1]
     if not re.match(r"^[A-Za-z_]\w*$", short):
+        return []
+    if target is None:                                         # 대상 정의 찾기
+        rows = [dict(r) for r in ctx.store.q("SELECT name, path, sig_start, body_start, end FROM functions WHERE name=?", (fname,))]
+        if len(rows) != 1:
+            return []
+        target = rows[0]
+    try:
+        tpath = target["path"]
+        tdoc = get_doc(ctx, tpath)
+        tline = tdoc.line_of(target["sig_start"])
+    except Exception:
         return []
     rx = re.compile(r"(?<![\w~])%s\s*\(" % re.escape(short))
     out = []
@@ -19823,36 +19832,17 @@ def _caller_sites(ctx, fname, limit=3, nargs=None):
         except Exception:
             continue
         s_ = d.struct
-        fns = ctx.store.q("SELECT name, sig_start, body_start, end FROM functions WHERE path=?", (rel,))
+        fns = ctx.store.q("SELECT body_start, end FROM functions WHERE path=?", (rel,))
         for m in rx.finditer(s_):
             pos = m.start()
-            encl = [f for f in fns if f["body_start"] <= pos < f["end"]]
-            if not encl:
+            if not any(f["body_start"] <= pos < f["end"] for f in fns):
                 continue                                       # 함수 본문 밖(선언, 정의 머리)
-            pre = s_[max(0, pos - 200):pos]                    # 호출 이름 앞의 글(객체·한정자)
-            mq = re.search(r"(?:([A-Za-z_]\w*)\s*)?::\s*$", pre)   # X::get( 또는 ::get(
-            mo = re.search(r"([A-Za-z_]\w*|\)|\])\s*(?:->|\.)\s*$", pre)   # obj.get( / obj->get( (괄호·첨자 뒤면 복잡한 식)
-            if mq:
-                ok = (mq.group(1) == cls) if cls else (mq.group(1) is None)
-            elif mo:
-                obj = mo.group(1)
-                if not cls or not re.match(r"[A-Za-z_]", obj):
-                    ok = False                                 # 자유 함수에 객체 호출은 다른 함수다. 식이 복잡하면 타입을 확인하지 못한다
-                elif re.search(r"(?:->|\.|::)\s*%s\s*(?:->|\.)\s*$" % re.escape(obj), pre):
-                    ok = False                                 # a.b.get(): 객체 식이 이름 하나가 아니다
-                elif obj == "this":
-                    ok = any(f["name"].startswith(cls + "::") for f in encl)
-                else:
-                    try:
-                        dec = lookup_decl(ctx, rel, s_, pos, obj)
-                    except Exception:
-                        dec = None
-                    tt = _decl_before(str((dec or {}).get("text") or ""), obj) if dec and dec.get("kind") != "candidates" else ""
-                    ok = bool(re.search(r"(?<!\w)%s(?!\w)" % re.escape(cls), tt))   # 선언 타입에 그 클래스가 있다
-            else:                                              # 한정 없는 호출
-                ok = (not cls) or any(f["name"].startswith(cls + "::") for f in encl)
-            if not ok:
-                continue
+            try:
+                cr = _call_ref(ctx, rel, s_, pos, short)       # 처음 물음의 참고와 같은 판별
+            except Exception:
+                cr = None
+            if not cr or cr.get("kind") != "ok" or cr.get("path") != tpath or cr.get("line") != tline:
+                continue                                       # 다른 정의를 부르거나 하나로 정할 수 없는 호출
             op = s_.index("(", pos)
             dep, k = 0, op
             while k < len(s_) and k < op + 2000:               # 짝 괄호
@@ -19864,8 +19854,6 @@ def _caller_sites(ctx, fname, limit=3, nargs=None):
                 continue
             args = [d.text[x:y].strip() for x, y in _sx_split(s_, op + 1, k)]
             args = [a_ for a_ in args if a_] if len(args) == 1 else args   # 빈 인자 목록 f() 은 0개
-            if nargs is not None and (len(args) < nargs[0] or (nargs[1] is not None and len(args) > nargs[1])):
-                continue                                       # 인자 수가 다르다: 같은 이름의 다른 함수(오버로드 포함)
             ls_ = d.text.rfind("\n", 0, pos) + 1
             le_ = d.text.find("\n", pos)
             out.append((rel, d.line_of(pos), " ".join(d.text[ls_:le_ if le_ >= 0 else len(d.text)].split())[:200], args, d, pos))
@@ -19928,7 +19916,11 @@ def _hold_evidence(ctx, t, reasons):
             brief.append("%s: %s" % (f_["name"], pair.split("\n")[-1].replace("// ", "")[:100]))
     d0 = (t.get("plan") or {}).get("d")
     tfns = _task_fns(ctx, t) if d0 is not None else []
-    for f_ in tfns[:4]:                                        # (0.19.7) 첫 함수만이 아니라 대상 줄이 속한 함수마다 인자 계약을 부르는 곳에서 본다(함수 4개까지)
+    over = []                                                  # (0.19.8) 근거 글 상한이나 함수 수 상한 때문에 부르는 곳을 넣지 못한 함수
+    for n_f, f_ in enumerate(tfns):                            # (0.19.7) 대상 줄이 속한 함수마다 인자 계약을 부르는 곳에서 본다. (0.19.8) 4개로 자르지 않는다
+        if n_f >= _EV_CALLER_FN_MAX:
+            over.append(f_["name"])                            # 안전 상한(작업의 대상 줄 수 상한보다 크다)
+            continue
         try:
             fe = f_["end"]
         except (IndexError, KeyError):                         # 계획의 함수 행에 end 가 없을 수 있다: 함수 표에서 다시 읽는다
@@ -19941,7 +19933,11 @@ def _hold_evidence(ctx, t, reasons):
         used = [(k, p) for k, p in enumerate(pnames) if p and re.search(r"(?<!\w)%s(?!\w)" % re.escape(p), tl_f_code + " " + " ".join(reasons))]
         if not used:
             continue
-        for rel, ln, line, args, d2, pos in _caller_sites(ctx, f_["name"], nargs=_fn_param_range(d0, f_)):   # (0.19.3) 소속 클래스·인자 수를 확인한 호출만
+        if len("\n".join(parts)) >= _EV_TEXT_MAX - 300:
+            over.append(f_["name"])                            # 근거 글 상한에 거의 닿았다
+            continue
+        sites = _caller_sites(ctx, f_["name"], target={"path": t["path"], "sig_start": f_["sig_start"]})   # (0.19.8) 처음 물음의 참고와 같은 판별로, 이 정의를 부르는 곳만
+        for rel, ln, line, args, d2, pos in sites:
             rows_ = ["// 이 함수(%s)를 부르는 곳 %s:%d: %s" % (f_["name"], rel, ln, line)]
             for k, p in used:
                 if k >= len(args):
@@ -19957,14 +19953,28 @@ def _hold_evidence(ctx, t, reasons):
                 rows_.append("//   인자 %s <- %s%s" % (p, args[k][:60], (" : 선언 %s" % dtxt) if dtxt else " : 선언을 찾지 못함"))
                 if dtxt:
                     brief.append("%s <- %s(%s:%d) %s" % (p, args[k][:30], rel, ln, dtxt[:60]))
-            parts.append("\n".join(rows_))
+            block = "\n".join(rows_)
+            if len("\n".join(parts)) + len(block) > _EV_TEXT_MAX - 200:
+                if f_["name"] not in over:
+                    over.append(f_["name"])                    # 이 함수의 남은 부르는 곳은 넣지 못함
+                break
+            parts.append(block)
             found.append("%s:%d" % (rel, ln))
+    if over:                                                   # (0.19.8) 넣지 못한 것을 밝힌다
+        t["ev_caller_over"] = list(over)
+        parts.append("// 호출자 근거 컨텍스트 초과: %s 의 부르는 곳(인자 근거)은 넣지 못함(근거 글 상한 %d자, 함수 %d개까지)"
+                     % (", ".join(over[:6]) + (" 외 %d개" % (len(over) - 6) if len(over) > 6 else ""), _EV_TEXT_MAX, _EV_CALLER_FN_MAX))
+        brief.append("호출자 근거 컨텍스트 초과: " + ", ".join(over[:4]))
     if not parts:
         return "", [], names[:10]
     txt = "[근거 찾기: 도구가 코드에서 찾은 근거]\n" + "\n".join(parts)
-    if len(txt) > 8000:                                        # (0.19.4) 완전한 정의를 주려고 2400자에서 늘렸다. 넘으면 잘랐다고 적는다
-        txt = txt[:8000] + "\n// (근거가 길어 8000자에서 잘랐다)"
+    if len(txt) > _EV_TEXT_MAX:                                # (0.19.4) 완전한 정의를 주려고 2400자에서 늘렸다. 넘으면 잘랐다고 적는다
+        txt = txt[:_EV_TEXT_MAX] + "\n// (근거가 길어 %d자에서 잘랐다)" % _EV_TEXT_MAX
     return txt, found, brief
+
+
+_EV_TEXT_MAX = 8000                                            # (0.19.4) 근거 찾기 글의 상한(글자)
+_EV_CALLER_FN_MAX = 16                                         # (0.19.8) 부르는 곳을 찾는 함수 수의 안전 상한(작업의 대상 줄 상한 limits.task_max_targets 기본 8 보다 크다)
 
 
 def _param_types(head):
@@ -20144,6 +20154,11 @@ _EV_NEED_RE = re.compile(r"(?:정의|선언|타입|형식|구조체|클래스|�
                          r"|(?:more|additional|missing)\s+(?:definitions?|declarations?|types?|context|information)|(?:need|needs|require|requires)\s+(?:the\s+)?(?:definition|declaration)|unknown\s+(?:type|size)", re.I)   # 정의가 더 필요
 _EV_TAG_RE = re.compile(r"^\s*\[\s*(근거\s*부족|범위\s*밖|need|modify|out[-\s]of[-\s]scope)\s*\]", re.I)   # (0.19.6) 모델이 붙인 갈래
 _EV_HDR_RE = _EV_MOD_RE                                        # (0.19.4 이름) 이제 '고쳐야 함' 만 뜻한다
+_NOCHG_OK_RE = re.compile(                                     # (0.19.8) '고칠 필요가 없다' 는 정상 사유(보류 아님). 분류 전에 이 말들을 뺀다
+    r"(?:수정|변경|고칠|고치|바꿀|바꾸|손댈|추가할|처리할|조치)\S{0,3}\s*(?:이|을|를|할|은|는)?\s*필요\s*(?:가|는|도|성은?|성이)?\s*(?:없|없음|없다|없어|없으|없고|없습)"
+    r"|필요(?:하지|치)\s*않|불필요|(?:문제|오류|위험|영향|차이|이상)\s*(?:가|는|이|도|은)?\s*(?:없|보이지\s*않|발생하지\s*않|생기지\s*않)"
+    r"|이미\s*\S{0,12}?(?:맞|같|되어|돼|적용|반영|처리|요청대로|올바|안전|충분|있)|해당\s*(?:사항)?\s*(?:이|은)?\s*없|그대로\s*(?:둔다|두어도|맞)"
+    r"|no\s+(?:change|fix|modification)s?\s+(?:is\s+|are\s+)?(?:needed|required)|not\s+(?:needed|required)|already\s+\w+|is\s+safe|unnecessary", re.I)
 _EV_TOOL_PREFIX = re.compile(r"^\s*(?:NO_CHANGE 로 답했으나 까닭이 (?:근거 부족|작업 범위 밖 수정 필요)\s*:\s*)+")   # (0.19.7) 도구가 붙인 설명
 
 
@@ -20161,7 +20176,7 @@ def _ev_hold_kind(holds):
             kinds.append("need" if w in ("근거부족", "need") else "modify")
     if kinds:
         return "need" if "need" in kinds else "modify"
-    txt = " ".join(holds)
+    txt = _NOCHG_OK_RE.sub(" ", " ".join(holds))               # (0.19.8) '수정할 필요 없음' 같은 정상 사유는 갈래 판단에 넣지 않는다
     if _EV_NEED_RE.search(txt):
         return "need"
     if _EV_MOD_RE.search(txt):
@@ -22209,8 +22224,17 @@ def _call_target(ctx, rel, struct1, pos, name):
     (0.19.7) 한정자는 전체(A::C)를 보존한다. 객체는 이름 사슬(root.node -> ["root", "node"])로 읽고, 괄호·첨자가 낀 식이면 chain 을 None 으로 둔다."""
     pre = struct1[max(0, pos - 300):pos]
     mq = re.search(r"(::\s*)?((?:[A-Za-z_]\w*\s*::\s*)+)$", pre)
+    if mq and re.match(r"(?:return|case|else|new|delete|throw|sizeof|goto|co_return|co_await|co_yield|typename|do)\b", mq.group(2)):
+        rest = re.sub(r"^(?:return|case|else|new|delete|throw|sizeof|goto|co_return|co_await|co_yield|typename|do)\s*", "", mq.group(2))
+        mq2 = re.match(r"(::\s*)?((?:[A-Za-z_]\w*\s*::\s*)+)$", rest) if rest.strip() != "::" else None
+        if mq2 is None:                                        # (0.19.8) 'return ::f(' : 키워드 뒤의 전역 한정
+            mq = None
+            pre = pre[:len(pre) - len(rest)] + " " + rest
+        else:
+            mq = mq2
+    glob_ = (not mq) and bool(re.search(r"(?<![\w>)\]:])::\s*$", pre))   # (0.19.8) ::f( : 전역 이름공간의 f
     chain, obj = None, None
-    if not mq and re.search(r"(?:\.|->)\s*$", pre):
+    if not mq and not glob_ and re.search(r"(?:\.|->)\s*$", pre):
         k = len(pre)
         names = []
         while True:
@@ -22244,7 +22268,7 @@ def _call_target(ctx, rel, struct1, pos, name):
     for r in ctx.store.q("SELECT name, path, sig_start, body_start, end FROM functions WHERE path=?", (rel,)):
         if r["body_start"] <= pos < r["end"]:
             encl, encl_row = r["name"], dict(r)
-    return {"qual": re.sub(r"\s+", "", mq.group(2))[:-2] if mq else None, "rooted": bool(mq and mq.group(1)),
+    return {"qual": re.sub(r"\s+", "", mq.group(2))[:-2] if mq else ("" if glob_ else None), "rooted": bool(mq and mq.group(1)) or glob_,
             "obj": obj, "chain": chain, "nargs": nargs, "encl": encl, "encl_row": encl_row}
 
 
@@ -22269,7 +22293,9 @@ def _call_ref(ctx, rel, struct1, pos, name):
     here = _ns_chain(ctx, rel, pos)                            # 쓰는 곳의 이름공간
     own = _fn_full_scope(ctx, ct["encl_row"]) if ct["encl_row"] and "::" in (ct["encl"] or "") else ""
     want_list, basis = None, ""
-    if ct["qual"]:                                             # 한정 호출: 전체 한정명으로
+    if ct["qual"] == "" and ct["rooted"]:                      # (0.19.8) ::f( : 전역 이름공간의 자유 함수만(감싼 이름공간의 같은 이름이 아님)
+        want_list, basis = [""], "전역 한정 ::"
+    elif ct["qual"]:                                           # 한정 호출: 전체 한정명으로
         q = ct["qual"]
         basis = "한정자 %s%s::" % ("::" if ct["rooted"] else "", q)
         cands_k = [q] if ct["rooted"] else ["::".join(here[:k] + [q]) for k in range(len(here), -1, -1)]
@@ -26709,7 +26735,8 @@ def _handle_response(ctx, t, ok, content, kind=""):
         nochg_why = mw0.group(1).strip()[:300] if mw0 else ""
         tool_hold = set(t.get("scrt_hold") or {}) & set(t["issue_ids"])
         k0 = _ev_hold_kind([nochg_why]) if nochg_why else ""   # (0.19.7) 덧붙일 설명 없이 원래 까닭으로 먼저 나눈다
-        if nochg_why and (k0 == "modify" or _EVID_LACK_RE.search(nochg_why)) and not (tool_hold and tool_hold >= set(t["issue_ids"])):
+        lack = _EVID_LACK_RE.search(_NOCHG_OK_RE.sub(" ", nochg_why)) if nochg_why else None   # (0.19.8) 정상 사유 문구('문제가 보이지 않음', '수정할 필요 없음')는 빼고 본다
+        if nochg_why and (k0 == "modify" or lack) and not (tool_hold and tool_hold >= set(t["issue_ids"])):
             holds = [nochg_why]                                # (0.19.1) 고칠 필요가 없는 것이 아니라 보류다. (0.19.7) 범위 밖 까닭도. 원문만 담는다
             t["nochg_hold"], t["hold_src"] = True, "NO_CHANGE"   # 'NO_CHANGE 로 답함' 은 메모를 만들 때 붙인다(분류에 섞지 않는다)
             _ev_counter(ctx)["nochg_hold"] += 1
