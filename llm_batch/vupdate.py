@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.19.5"
+VERSION = "0.19.6"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -19195,6 +19195,12 @@ ELIDE_MARK = "/*@@ELIDED"
 _SR_RE = re.compile(r"<{5,}[ \t]*SEARCH[ \t]*\r?\n(.*?)\r?\n={5,}[ \t]*\r?\n(.*?)(?:\r?\n)?>{5,}[ \t]*REPLACE", re.S)
 _NEED_RE = re.compile(r"NEED_CONTEXT\s*:\s*([A-Za-z_~][\w:~]*)")
 _HOLD_RE = re.compile(r"(?m)^[ \t]*HOLD[ \t]*:[ \t]*(.+?)[ \t]*$")     # (0.14.4) 근거가 없어 바꿔도 동작이 같은지 확인할 수 없음
+_HOLD_TAG_FIX = re.compile(r"(?m)^([ \t]*)HOLD[ \t]*[\[(（]([^\])）\n]{1,12})[\])）][ \t]*:")   # (0.19.6) HOLD[범위밖]: · HOLD(근거부족): 꼴
+
+
+def _hold_norm(content):
+    """(0.19.6) 'HOLD[갈래]: 사유', 'HOLD(갈래): 사유' 를 'HOLD: [갈래] 사유' 로 맞춘다(_HOLD_RE 가 읽도록)"""
+    return _HOLD_TAG_FIX.sub(lambda m: "%sHOLD: [%s]" % (m.group(1), m.group(2).strip()), content or "")
 _ALLOW_MARGIN_LINES = 10
 
 SYSTEM_PROMPT = """당신은 C++ 레거시 코드를 새 컴파일러 환경에 맞게 최소한으로 고치는 도구다.
@@ -19212,6 +19218,8 @@ SYSTEM_PROMPT = """당신은 C++ 레거시 코드를 새 컴파일러 환경에 
 (라) 고쳐야 하지만 바꿔도 동작이 같다는 근거(입력의 최대 길이, 값의 범위 등)가 없으면 HOLD: 사유 한 줄을 쓴다.
     고친 블록과 함께 쓰면 블록이 없는 대상 줄은 보류로 남는다. NO_CHANGE 는 고칠 필요가 없을 때만 쓴다.
     크기·범위·정의를 알 수 없어 판단할 수 없으면 NO_CHANGE 가 아니라 HOLD 다.
+    사유 앞에 갈래를 붙인다: 정의·값이 더 있으면 판단할 수 있으면 HOLD: [근거부족] 필요한 이름,
+    조각 밖(헤더·클래스 선언·다른 파일)을 고쳐야만 풀리면 HOLD: [범위밖] 고쳐야 할 곳과 까닭.
 3. SEARCH 에는 [코드 조각]의 줄을 한 글자도 바꾸지 않고 복사한다.
 4. /*@@ELIDED 로 시작하는 표식이 있는 줄은 SEARCH 와 REPLACE 에 넣지 않는다."""
 
@@ -19874,6 +19882,15 @@ def _hold_evidence(ctx, t, reasons):
             if w not in names and w not in _EV_SKIP:
                 names.append(w)
     parts, found, brief = [], [], []
+    try:
+        fixes = _ref_recheck(ctx, t)                           # (0.19.6) 처음 준 함수 참고를 다시 고른 결과와 견주어 틀린 것은 빼고 무효라고 적는다
+    except Exception as e:
+        LOG6.debug("작업 %s: 참고 다시 보기 실패(%s)" % (t.get("id"), e))
+        fixes = []
+    if fixes:
+        parts.append("// [참고 정정] 처음 물음의 [참고: 선언]에서 뺀 것(이 호출과 소속·인자 수가 맞지 않거나 하나로 정할 수 없다. 쓰지 않는다)\n" + "\n".join("// " + x for x in fixes))
+        found.append("참고 정정 %d건" % len(fixes))
+        brief.append("참고 정정: " + "; ".join(fixes)[:120])
     for n in names[:10]:
         snip = _need_decl_snippet(ctx, t, n) or find_symbol_snippet(ctx, n, t.get("path"))
         if not snip:
@@ -19895,9 +19912,12 @@ def _hold_evidence(ctx, t, reasons):
             pair = _decl_impl_pair(ctx, t["plan"]["d"], f_)    # (0.19.4) 클래스 안의 선언과 구현 머리
         except Exception:
             pair = ""
-        if pair and any(" ".join(x.split()) not in have for x in pair.split("\n")[1:3]):
+        if pair and any(" ".join(x.replace("// ", "", 1).split()) not in have for x in pair.split("\n")[1:3]):   # (0.19.6) 처음 물음의 참고(// 없는 꼴)에 있으면 다시 넣지 않는다
             parts.append(pair)
             found.append("선언·구현 " + f_["name"])
+            mdp = re.search(r"^// 선언 ([^\s:]+):\d+", pair, re.M)
+            if mdp and mdp.group(1) != t.get("path"):
+                t["ev_full_other"] = True                      # (0.19.6) 다른 파일(헤더)의 선언을 주었다
             brief.append("%s: %s" % (f_["name"], pair.split("\n")[-1].replace("// ", "")[:100]))
     if fn:
         d0 = t["plan"]["d"]
@@ -19945,6 +19965,46 @@ def _param_types(head):
             toks.pop(ids[-1])
         if toks and toks != ["void"]:
             out.append(" ".join(toks))
+    return out
+
+
+_REF_FN_LINE = re.compile(r"(?m)^- ([A-Za-z_]\w*) \(함수(?: ([^,()]+), ([^)]+))?\): (.+)$")   # [참고: 선언]의 함수 줄
+
+
+def _ref_recheck(ctx, t):
+    """(0.19.6) 작업의 [참고: 선언]에 든 함수 참고를 대상 줄의 호출마다 _call_ref 로 다시 고른다. 고른 정의와 다르거나 하나로 정할 수 없으면
+    그 참고 줄을 작업의 참고 글과 물음 문맥에서 빼고, 뺀 까닭 목록을 돌려준다(근거 찾기 글에 '참고 정정' 으로 붙인다)."""
+    refs = str(t.get("refs_text") or "")
+    lines = list(_REF_FN_LINE.finditer(refs))
+    if not lines:
+        return []
+    d = get_doc(ctx, t["path"])
+    ls = d.line_starts
+    out = []
+    for m in lines:
+        name, sig = m.group(1), " ".join(m.group(4).split())
+        if sig.startswith(("이 호출", "객체 ", "같은 소속", "소속(", "같은 이름")):
+            continue                                           # 이미 '붙이지 않음' 이라고 적은 줄
+        verdicts = []
+        for l, _i in (t.get("plan") or {}).get("members") or []:
+            a = ls[l - 1]
+            b = ls[l] if l < len(ls) else len(d.struct)
+            for cm in re.finditer(r"(?<![\w~])%s\s*\(" % re.escape(name), d.struct[a:b]):
+                cr = _call_ref(ctx, t["path"], d.struct, a + cm.start(), name)
+                verdicts.append(cr)
+        if not verdicts:
+            continue
+        good = [v for v in verdicts if v["kind"] == "ok" and " ".join(v["sig"].split())[:200] == sig[:200]]
+        if good:
+            continue
+        v = next((v for v in verdicts if v["kind"] == "ok"), verdicts[0])
+        why = ("이 호출에 맞는 정의는 %s(%s:%d)" % (v["name"], v["path"], v["line"])) if v["kind"] == "ok" else v.get("why") or "하나로 정할 수 없음"
+        out.append("`- %s (함수…): %s` -> 무효: %s" % (name, sig[:80], why[:160]))
+        for key in ("refs_text",):                             # 참고 글에서 뺀다
+            t[key] = str(t.get(key) or "").replace(m.group(0) + "\n", "").replace(m.group(0), "")
+        fmt = t.get("fmt") or {}
+        if "context" in fmt:                                   # 다시 물을 때의 문맥에서도 뺀다
+            fmt["context"] = fmt["context"].replace(m.group(0), "- %s (함수): (처음 준 참고는 이 호출과 맞지 않아 뺐다. [근거 찾기]의 참고 정정을 본다)" % name)
     return out
 
 
@@ -20026,7 +20086,8 @@ def _hold_evidence_round(ctx, t, holds):
     n = hold_evidence_rounds(ctx)                              # (0.19.5) 명령줄 --hold-evidence-rounds, 설정, 기본 1
     kind = _ev_hold_kind(holds)                                # (0.19.5) '정의가 더 필요' 와 '선언·헤더 자체를 고쳐야 함' 을 나눈다
     t.setdefault("ev_kinds", []).append(kind or "그 밖")
-    if t.get("ev_rounds", 0) >= 1 and kind == "modify" and t.get("ev_full_other") and not _ev_unprovided(ctx, t, holds):
+    given = (t.get("ev_rounds", 0) >= 1 and t.get("ev_full_other")) or _ev_other_given(t)   # (0.19.6) 처음 물음에 다른 파일의 선언(선언·구현 대조)을 이미 줬어도 된다
+    if kind == "modify" and given and not _ev_unprovided(ctx, t, holds):
         stat["hdr"] += 1                                       # (0.19.4) 완전한 정의를 실제로 준 뒤에도 작업 범위 밖(헤더·선언)을 고쳐야 한다는 보류: 다시 묻지 않는다
         stat["still"] += 1
         t["ev_hdr"] = True
@@ -20054,25 +20115,45 @@ def _hold_evidence_round(ctx, t, holds):
     return True
 
 
-_EV_TGT = r"(?:헤더|선언부|선언|클래스 선언|프로토타입|\.h\b|header|declaration|prototype)"
-_EV_MOD_RE = re.compile(_EV_TGT + r"[^.。\n]{0,30}?(?:고쳐야|고치지 않으면|수정해야|수정이 필요|수정 필요|바꿔야|바꾸어야|변경해야|변경이 필요|맞춰야|맞추어야|"
-                        r"must be (?:changed|modified|updated)|needs? to be (?:changed|modified|updated)|requires? (?:changing|modifying))"
-                        r"|(?:작업 범위|이 작업|이 조각|이 파일)[^.。\n]{0,10}(?:밖|에서는? 고칠 수 없)|out of (?:the )?scope", re.I)   # (0.19.5) 선언·헤더 자체를 고쳐야 함
-_EV_NEED_RE = re.compile(r"(?:정의|선언|타입|형식|구조체|클래스|멤버|매크로|definition|declaration|type)\S{0,3}\s*(?:가|이|을|를)?\s*(?:더\s*|추가로\s*)?"
-                         r"(?:필요|부족|없어|없다|없음|모르|모름|확인할 수 없|확인되지 않|찾지 못|찾을 수 없|보이지 않|주어지지|제공되지)"
-                         r"|(?:more|additional|missing)\s+(?:definitions?|declarations?|types?|context)|(?:need|needs|require|requires)\s+(?:the\s+)?(?:definition|declaration)", re.I)   # 정의가 더 필요
+_EV_TGT = r"(?:헤더|선언부|선언|클래스\s*선언|프로토타입|시그니처|인터페이스|다른\s*파일|\.h\b|header|declaration|prototype|signature)"
+_EV_MODV = (r"(?:고쳐야|고치지\s*않으면|수정해야|수정이\s*필요|수정\s*필요|바꿔야|바꾸어야|변경해야|변경이\s*필요|맞춰야|맞추어야|"
+            r"(?:수정|변경|고칠|고치|바꿀|바꾸|손댈|건드릴)\S{0,2}\s*수\s*(?:가\s*)?없|불가능|불가|해결(?:이|할\s*수)?\s*(?:없|안\s*된|되지\s*않)|"
+            r"must\s+be\s+(?:changed|modified|updated)|needs?\s+to\s+be\s+(?:changed|modified|updated)|requires?\s+(?:changing|modifying)|cannot\s+be\s+(?:fixed|changed|modified))")
+_EV_MOD_RE = re.compile(r"%s[^.。\n]{0,40}?%s|%s[^.。\n]{0,40}?%s" % (_EV_TGT, _EV_MODV, _EV_MODV, _EV_TGT)
+                        + r"|(?:작업\s*범위|이\s*작업|이\s*조각|이\s*파일|조각)[^.。\n]{0,12}(?:밖|벗어|에서는?\s*(?:고칠|수정할|바꿀)\s*수\s*없|만으로는?\s*(?:고칠|수정할|해결할|바꿀)\s*수\s*없)"
+                        + r"|범위\s*밖|out\s+of\s+(?:the\s+)?scope", re.I)   # (0.19.5·0.19.6) 선언·헤더 자체를 고쳐야 함(고칠 수 없어 해결 불가 포함)
+_EV_NEED_RE = re.compile(r"(?:정의|선언|타입|형식|구조체|클래스|멤버|매크로|크기|길이|값|정보|근거|내용|definition|declaration|type)\S{0,3}\s*(?:가|이|을|를|는|은)?\s*(?:더\s*|추가로\s*|전혀\s*)?"
+                         r"(?:필요|부족|없어|없다|없음|없으|없고|모르|모름|알\s*수\s*없|확인할\s*수\s*없|확인되지\s*않|찾지\s*못|찾을\s*수\s*없|보이지\s*않|주어지지|제공되지|일부만)"
+                         r"|(?:more|additional|missing)\s+(?:definitions?|declarations?|types?|context|information)|(?:need|needs|require|requires)\s+(?:the\s+)?(?:definition|declaration)|unknown\s+(?:type|size)", re.I)   # 정의가 더 필요
+_EV_TAG_RE = re.compile(r"^\s*\[\s*(근거\s*부족|범위\s*밖|need|modify|out[-\s]of[-\s]scope)\s*\]", re.I)   # (0.19.6) 모델이 붙인 갈래
 _EV_HDR_RE = _EV_MOD_RE                                        # (0.19.4 이름) 이제 '고쳐야 함' 만 뜻한다
 
 
 def _ev_hold_kind(holds):
     """(0.19.5) 보류 사유의 갈래. need: 정의·선언이 더 필요(근거를 더 찾을 일), modify: 선언·헤더 자체를 고쳐야 함(작업 범위 밖일 수 있음), "": 그 밖.
-    '헤더' 같은 낱말만으로 정하지 않는다: 고쳐야 한다는 말이 함께 있어야 modify. 둘 다 있으면 need(근거를 더 찾는 쪽)를 앞세운다."""
+    (0.19.6) 1) 모델이 붙인 갈래([근거부족]·[범위밖])를 먼저 쓴다(지시문이 요구한다). 2) 없으면 문구로 본다:
+       '수정해야 한다' 뿐 아니라 '수정할 수 없어 해결이 불가능하다', '시그니처가 달라 헤더를 바꿀 수 없다' 같은 '고칠 수 없음' 도 modify.
+       정의·크기·정보가 없다·모른다는 말이 있으면 need 를 앞세운다(근거를 더 찾는 쪽). '헤더' 같은 낱말만으로는 정하지 않는다."""
+    kinds = []
+    for h in holds:
+        m = _EV_TAG_RE.match(h or "")
+        if m:
+            w = re.sub(r"[\s-]", "", m.group(1).lower())
+            kinds.append("need" if w in ("근거부족", "need") else "modify")
+    if kinds:
+        return "need" if "need" in kinds else "modify"
     txt = " ".join(holds)
     if _EV_NEED_RE.search(txt):
         return "need"
     if _EV_MOD_RE.search(txt):
         return "modify"
     return ""
+
+
+def _ev_other_given(t):
+    """(0.19.6) 처음 물음의 참고에 다른 파일(헤더)에 있는 선언을 선언·구현 대조로 이미 주었는가"""
+    refs = str(t.get("refs_text") or "") + "\n" + str((t.get("fmt") or {}).get("context") or "")
+    return any(m.group(1) != t.get("path") for m in re.finditer(r"선언·구현 대조\([^)]*\): 선언 ([^\s:]+):\d+", refs))
 
 
 def _ev_unprovided(ctx, t, holds):
@@ -20090,6 +20171,14 @@ def _ev_unprovided(ctx, t, holds):
         if code and any(x not in have for x in code):
             out.append(w)
     return out
+
+
+def _hold_head(t):
+    """(0.19.6) 모델 보류 메모의 머리. 마지막 사유 갈래가 modify 면 '작업 범위 밖 수정 필요', 아니면 지금처럼 '근거 부족'"""
+    kinds = t.get("ev_kinds") or []
+    if (kinds[-1] if kinds else _ev_hold_kind(t.get("model_hold") or [])) == "modify":
+        return "보류(작업 범위 밖 수정 필요, 모델 판단): "
+    return "보류(근거 부족, 모델 판단): "
 
 
 def _hold_ev_note(t):
@@ -21965,9 +22054,15 @@ def _decl_refs(ctx, rel, struct1, text1, ls1, big, members, a, b, limit):
             seen.add(name)
             pos = ps + m.start()
             if re.match(r"\s*\(", struct1[ps + m.end():ps + m.end() + 4]):       # 함수 호출: 머리글 한 줄
-                row = ctx.store.q("SELECT path, sig_start, body_start FROM functions WHERE name=? OR name LIKE ? LIMIT 1", (name, "%::" + name))
-                if row:
-                    add("- %s (함수): %s" % (name, " ".join(get_doc(ctx, row[0]["path"]).text[row[0]["sig_start"]:row[0]["body_start"]].split())[:200]))
+                try:                                           # (0.19.6) 이름만으로 첫 후보를 고르지 않는다: 클래스·이름공간·파일 가시성·인자 수로 하나를 정한다
+                    cr = _call_ref(ctx, rel, struct1, pos, name)
+                except Exception as e:
+                    LOG6.debug("%s: 호출 %s 의 참고를 고르지 못함(%s)" % (rel, name, e))
+                    cr = None
+                if cr and cr["kind"] == "ok":
+                    add("- %s (함수 %s, %s:%d): %s" % (name, cr["name"], cr["path"], cr["line"], cr["sig"][:200]))
+                elif cr and cr["kind"] in ("amb", "none") and cr.get("n_name"):
+                    add("- %s (함수): %s" % (name, cr["why"]))  # 모호하거나 맞는 것이 없다: 후보를 붙이지 않고 그렇다고만 적는다
                 continue
             dc = lookup_decl(ctx, rel, struct1, pos, name, big)
             if dc is None:
@@ -21983,15 +22078,123 @@ def _decl_refs(ctx, rel, struct1, text1, ls1, big, members, a, b, limit):
                 return out
             type_ref(dc["text"], name)
             if dc["kind"] == "local" and "=" in dc["text"]:    # 초기값에 쓰인 이름을 한 단계 따라간다(char* p = user->name 에서 user)
-                for n2 in re.findall(r"[A-Za-z_]\w*", dc["text"].split("=", 1)[1])[:3]:
-                    if n2 in _REF_SKIP or n2 in seen:
-                        continue
+                init = dc["text"].split("=", 1)[1]
+                for n2 in re.findall(r"[A-Za-z_]\w*", init)[:3]:
+                    if n2 in _REF_SKIP or n2 in seen or re.search(r"(?<![\w])%s\s*\(" % re.escape(n2), init):
+                        continue                               # (0.19.6) 호출 이름은 여기서 보지 않는다(뒤에서 함수 참고로 고른다)
                     seen.add(n2)
                     d2 = lookup_decl(ctx, rel, struct1, dpos, n2, big)
                     if d2 and not (d2["kind"] in ("local", "param") and a <= d2.get("pos", -1) < b):
                         add("- %s: %s  (%s)" % (n2, d2["text"], kind_ko.get(d2["kind"], d2["kind"])))
                         type_ref(d2["text"], n2)
+    try:                                                       # (0.19.6) 대상 줄이 속한 함수마다 선언·구현 대조(근거 보강과 같은 것)를 처음 물음에도 넣는다
+        d0 = get_doc(ctx, rel)
+        for f_ in _task_fns(ctx, {"path": rel, "plan": {"d": d0, "fn": [], "members": list(members)}}):
+            pair = _decl_impl_pair(ctx, d0, f_)
+            if pair:
+                body = " / ".join(x.replace("// ", "", 1) for x in pair.split("\n")[1:])
+                if not add("- 선언·구현 대조(%s): %s" % (f_["name"], body[:420])):
+                    break
+    except Exception as e:
+        LOG6.debug("%s: 선언·구현 대조를 참고에 넣지 못함(%s)" % (rel, e))
     return out
+
+
+def _call_target(ctx, rel, struct1, pos, name):
+    """(0.19.6) 호출 name( 의 꼴: 한정자(X::), 객체(obj. obj->), 인자 수, 감싼 함수. 돌려주는 값: {"qual", "obj", "nargs", "encl"}"""
+    pre = struct1[max(0, pos - 200):pos]
+    mq = re.search(r"([A-Za-z_]\w*)\s*::\s*$", pre)
+    mo = re.search(r"([A-Za-z_]\w*|\)|\])\s*(?:->|\.)\s*$", pre)
+    op = struct1.find("(", pos)
+    dep, k = 0, op
+    while 0 <= k < len(struct1) and k < op + 3000:            # 짝 괄호
+        dep += 1 if struct1[k] == "(" else (-1 if struct1[k] == ")" else 0)
+        if dep == 0:
+            break
+        k += 1
+    nargs = None
+    if op >= 0 and dep == 0:
+        args = [struct1[x:y].strip() for x, y in _sx_split(struct1, op + 1, k)]
+        nargs = len([x for x in args if x]) if len(args) == 1 else len(args)
+    encl = None
+    for r in ctx.store.q("SELECT name, sig_start, body_start, end FROM functions WHERE path=?", (rel,)):
+        if r["body_start"] <= pos < r["end"]:
+            encl = r["name"]
+    return {"qual": mq.group(1) if mq else None, "obj": (mo.group(1) if mo else None) if not mq else None, "nargs": nargs, "encl": encl}
+
+
+def _call_ref(ctx, rel, struct1, pos, name):
+    """(0.19.6) 호출 name( 의 참고로 붙일 함수 정의 하나를 고른다. 이름만 같은 다른 클래스·다른 인자 구조의 함수를 붙이지 않는다.
+    차례: 소속(한정자 X::, 객체의 선언 타입, this·한정 없는 호출은 감싼 메서드의 클래스, 그 밖은 자유 함수) -> 파일 가시성(_pick_by_file) -> 인자 수(_fn_param_range).
+    돌려주는 값: {"kind": ok|amb|none, "name", "path", "line", "sig", "why", "n_name"}. 하나로 정하지 못하면 amb, 맞는 것이 없으면 none(첫 후보를 붙이지 않는다)."""
+    ct = _call_target(ctx, rel, struct1, pos, name)
+    esc = name.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    rows = [dict(r) for r in ctx.store.q("SELECT name, path, sig_start, body_start, end FROM functions WHERE name=? OR name LIKE ? ESCAPE '\\'",
+                                         (name, "%::" + esc)) if r["name"] == name or r["name"].endswith("::" + name)]
+    res = {"kind": "none", "n_name": len(rows), "why": ""}
+    if not rows:
+        return res
+    scope_of = lambda r: r["name"].rsplit("::", 1)[0] if "::" in r["name"] else ""
+    want, basis = None, ""
+    if ct["qual"]:                                             # X::name( : 클래스나 이름공간 X
+        want, basis = ct["qual"], "한정자 %s::" % ct["qual"]
+    elif ct["obj"]:
+        if ct["obj"] == "this":
+            want, basis = (ct["encl"] or "").rsplit("::", 1)[0] if "::" in (ct["encl"] or "") else None, "this"
+        elif re.match(r"[A-Za-z_]", ct["obj"]):
+            try:
+                dec = lookup_decl(ctx, rel, struct1, pos, ct["obj"])
+            except Exception:
+                dec = None
+            tt = _decl_before(str((dec or {}).get("text") or ""), ct["obj"]) if dec and dec.get("kind") != "candidates" else ""
+            scopes = {scope_of(r) for r in rows if scope_of(r)}
+            hit = [sc for sc in scopes if re.search(r"(?<!\w)%s(?!\w)" % re.escape(sc.split("::")[-1]), tt)]
+            if len(hit) == 1:
+                want, basis = hit[0], "객체 %s 의 선언 타입" % ct["obj"]
+            else:
+                res.update(kind="amb" if rows else "none",
+                           why="객체 %s 의 선언 타입%s 으로 소속 클래스를 정하지 못해 같은 이름의 후보 %d곳(%s)을 붙이지 않는다"
+                               % (ct["obj"], (" `%s`" % " ".join(tt.split())[:40]) if tt else "(선언을 찾지 못함)", len(rows), ", ".join(sorted({r["name"] for r in rows}))[:120]))
+                return res
+        else:
+            res.update(kind="amb", why="객체 식이 이름 하나가 아니라 소속 클래스를 정하지 못해 같은 이름의 후보 %d곳을 붙이지 않는다" % len(rows))
+            return res
+    cand = rows
+    if want is not None:
+        cand = [r for r in rows if scope_of(r) == want or scope_of(r).endswith("::" + want)]
+    elif not ct["obj"]:                                        # 한정 없는 호출: 감싼 메서드의 클래스 -> 자유 함수
+        own = (ct["encl"] or "").rsplit("::", 1)[0] if "::" in (ct["encl"] or "") else ""
+        mine = [r for r in rows if own and scope_of(r) == own]
+        cand = mine if mine else [r for r in rows if not scope_of(r) or (own and own.startswith(scope_of(r)))]
+        basis = ("감싼 메서드의 클래스 %s" % own) if mine else "자유 함수"
+    if not cand:
+        res.update(why="이 호출(%s)과 소속이 맞는 정의를 찾지 못함. 이름만 같은 다른 함수(%s)는 붙이지 않는다"
+                       % (basis or "한정 없음", ", ".join(sorted({r["name"] for r in rows}))[:120]))
+        return res
+    if len({r["path"] for r in cand}) > 1:                     # 파일 가시성
+        idx, _b = _pick_by_file(ctx, rel, [r["path"] for r in cand])
+        if idx and len(idx) < len(cand):
+            cand = [cand[i] for i in idx]
+    if ct["nargs"] is not None:                                # 인자 수
+        fit = []
+        for r in cand:
+            rg = _fn_param_range(get_doc(ctx, r["path"]), r)
+            if rg is None or (rg[0] <= ct["nargs"] and (rg[1] is None or ct["nargs"] <= rg[1])):
+                fit.append(r)
+        if not fit:
+            res.update(why="소속(%s)은 맞으나 인자 %d개와 맞는 정의가 없다(후보 %s). 붙이지 않는다"
+                           % (basis or "한정 없음", ct["nargs"], ", ".join(sorted({r["name"] for r in cand}))[:120]))
+            return res
+        cand = fit
+    if len(cand) > 1:
+        res.update(kind="amb", why="같은 소속·인자 수의 정의가 %d곳(%s)이라 하나를 정하지 못해 붙이지 않는다"
+                                   % (len(cand), ", ".join("%s(%s)" % (r["name"], r["path"]) for r in cand[:3])[:160]))
+        return res
+    r = cand[0]
+    dd = get_doc(ctx, r["path"])
+    res.update(kind="ok", name=r["name"], path=r["path"], line=dd.line_of(r["sig_start"]),
+               sig=" ".join(dd.text[r["sig_start"]:r["body_start"]].split()).rstrip("{ ").strip())
+    return res
 
 
 def _enclosing_refs(text1, blocks1, ls1, pos, la):
@@ -24780,7 +24983,7 @@ def _cf_ask(ctx, rel, la, lb, before_ctx, base, after_ctx, cands):
         cv = re.search(r"(?m)^\s*COVERS\s*:\s*(.+)$", content or "")
         cov = [x for x in re.findall(r"\b([A-Z])\b", cv.group(1)) if x in labs and x != m.group(1)] if cv else []
         return ("select", m.group(1), cov)
-    h = _HOLD_RE.search(content or "")
+    h = _HOLD_RE.search(_hold_norm(content))                   # (0.19.6) 갈래 표시 꼴도
     return ("hold", (h.group(1).strip() if h else "답의 형식이 맞지 않음")[:200])
 
 
@@ -26344,7 +26547,7 @@ def _handle_response(ctx, t, ok, content, kind=""):
             return "수동", "서버가 요청을 거절함(다시 보내도 같으므로 재요청하지 않음): %s" % content[:200]
         return "재요청", "호출 실패: %s" % content[:200]
     blocks = _SR_RE.findall(content)
-    holds = [h.strip() for h in _HOLD_RE.findall(content or "") if h.strip()]   # (0.14.4) 근거 부족: NO_CHANGE 와 따로 적는다
+    holds = [h.strip() for h in _HOLD_RE.findall(_hold_norm(content)) if h.strip()]   # (0.14.4) 근거 부족: NO_CHANGE 와 따로 적는다. (0.19.6) 갈래 표시 꼴도
     nochg_why = ""
     if not blocks and not holds and "NO_CHANGE" in (content or "") and not _NEED_RE.search(content or ""):
         mw0 = re.search(r"NO_CHANGE\s*:\s*(\S.*)", content or "")
@@ -26359,7 +26562,7 @@ def _handle_response(ctx, t, ok, content, kind=""):
     if not blocks and holds:
         if _hold_evidence_round(ctx, t, holds):                # (0.19.1) 코드에서 근거를 찾아 한 번 더 묻는다
             return "재요청", "근거 찾기: %s" % ", ".join(t.get("ev_names") or [])[:160]
-        msg = "보류(근거 부족, 모델 판단): " + "; ".join(holds)[:400] + _hold_ev_note(t)
+        msg = _hold_head(t) + "; ".join(holds)[:400] + _hold_ev_note(t)   # (0.19.6) 갈래(범위 밖·근거 부족)를 머리에
         for _l, i in t["plan"]["members"]:
             ws = ([t["scrt_hold"][i["id"]], msg] if t.get("nochg_hold") and i["id"] in (t.get("scrt_hold") or {}) else [msg])   # 도구가 보류로 본 줄은 도구 사유도
             st.x("UPDATE issues SET status='manual', note=? WHERE id=?", (_hold_note(ctx, i, ws), i["id"]))
@@ -26611,7 +26814,7 @@ def _handle_response(ctx, t, ok, content, kind=""):
             st.x("UPDATE issues SET status='manual', note=? WHERE id=?", (_hold_note(ctx, row[0], [why]), iid))
         left = [x for x in left if x not in tool]
         if left and t.get("model_hold"):               # (0.14.4) 모델이 근거 부족으로 보류한 곳(블록이 없는 대상 줄)
-            msg = "보류(근거 부족, 모델 판단): " + "; ".join(t["model_hold"])[:400]
+            msg = _hold_head(t) + "; ".join(t["model_hold"])[:400]
             for iid in left:
                 row = st.q("SELECT * FROM issues WHERE id=?", (iid,))
                 st.x("UPDATE issues SET status='manual', note=? WHERE id=?", (_hold_note(ctx, row[0], [msg]), iid))
@@ -27891,6 +28094,7 @@ _SCRT_CAUSES = (
     ("함수 인자다", "목적지가 함수 인자", "부르는 곳의 버퍼 크기를 증명하지 못했다", "그대로 둔다"),
     ("필드", "구조체 필드", "필드의 정의를 찾지 못했거나 크기를 증명하지 못했다", "그대로 둔다"),
     ("멤버", "구조체·클래스 멤버", "크기를 증명하지 못했다", "그대로 둔다"),
+    ("작업 범위 밖 수정 필요", "작업 범위 밖 수정(sLLM 의 보류)", "sLLM 이 헤더·선언 등 조각 밖을 고쳐야 풀린다고 보류했다", "사람이 확인"),   # (0.19.6)
     ("근거 부족", "근거 부족(sLLM 의 보류)", "sLLM 이 크기·길이의 근거가 없다고 보류했다(근거 찾기 결과는 메모에)", "사람이 확인"),   # (0.19.1)
 )
 
