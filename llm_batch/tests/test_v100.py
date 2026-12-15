@@ -578,8 +578,8 @@ reqR = os.path.join(work, "reqR.json")
 V.write_bytes(reqR, json.dumps({"features": [{"id": "REQ-BUF", "type": "buffer_fields", "match": "relation"}, {"id": "REQ-REC", "type": "record_group"}]}).encode("utf-8"))
 cli("run", "--package", pkg, "--request", reqR, "--out", os.path.join(work, "AR"), *BASE)
 srcAR = out_text(os.path.join(work, "AR"), "changed", "Src", "MesProc.cpp")
-check("요청문(일반 명칭): 배열 의도가 구조 분석으로 넘어가 요청 파일과 같은 결과가 나옴. 모델 호출은 분석 1회와 규칙이 확정하지 못한 자리의 수정 요청(0.10.3)",
-      srcF == srcAR and mock.calls >= 2 and "구조 분석으로 처리" in planF and "ASK-1-1-buf" in planF and "코드에서 탐지된 전체" in planF)
+check("요청문(일반 명칭): 배열 의도가 구조 분석으로 넘어가 요청 파일과 같은 결과가 나옴. 모델 호출은 분석 1회(0.19.3: 관계 근거가 없는 남은 자리는 수정 요청을 보내지 않음)",
+      srcF == srcAR and mock.calls >= 1 and "구조 분석으로 처리" in planF and "ASK-1-1-buf" in planF and "코드에서 탐지된 전체" in planF)
 issF = rows(os.path.join(work, "F"), "SELECT path, line FROM issues WHERE source='request' AND status='manual'")
 check("요청문(일반 명칭): 미처리 기록에 파일과 줄이 남음", issF and all(i["path"] and i["line"] > 0 for i in issF))
 mock.close()

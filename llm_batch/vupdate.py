@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.19.2"
+VERSION = "0.19.3"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -9825,6 +9825,100 @@ def build_error_files_limit(ctx):
         return 3000
 
 
+_BUILD_ROOT_CODES = {"C2061"}                                  # (0.19.3) 선행 타입 오류: 식별자를 형식 자리에 썼는데 형식으로 보이지 않음
+_BUILD_FOLLOW_CODES = {"C2065", "C3861", "C2039", "C2061", "C4430", "C2143", "C2146", "C2227", "C2228", "C2660", "C2511", "C2238"}   # 그 뒤에 이어지는 진단
+
+
+def _build_type_defs(ctx, name):
+    """(0.19.3) 형식 이름 name 의 정의가 패키지 어디에 있는가. 돌려주는 값: ['파일:줄', ...](없으면 빈 목록).
+    구조 분석의 정의(typedef struct {..} 이름; 포함)와 typedef·#define·struct/class/union/enum 정의를 본다. 앞선 선언(struct X;)은 정의가 아니다"""
+    locs = []
+    try:
+        for e in _sx_structs(ctx)["defs"].get(name) or []:   # 구조 분석이 확보한 정의
+            locs.append("%s:%d" % (e["rel"], e["line"]))
+    except Exception:
+        pass
+    if locs:
+        return locs
+    for p_, pos in _symbol_hits(ctx, name):                    # 그 밖의 정의(typedef, #define, enum, class)
+        try:
+            d_ = get_doc(ctx, p_)
+        except Exception:
+            continue
+        if re.match(r"\s*(?:struct|class|union|enum)\s+\w+\s*;", d_.code[pos:pos + 200]):
+            continue                                           # 앞선 선언뿐
+        locs.append("%s:%d" % (p_, d_.line_of(pos)))
+    return locs
+
+
+def _build_cascade(ctx, tu, src, diags, real):
+    """(0.19.3) 번역 단위 tu 의 진단(나온 차례대로)에서 선행 타입 오류(C2061 '형식')와 그 뒤의 후속 진단을 묶는다.
+    후속 진단으로 보는 것: 선행 오류 뒤의 오류 가운데 (가) 그 줄에 그 형식 이름이 낱말로 있거나 (나) 메시지의 이름(인자·변수)의 선언 형식에 그 형식이 있는 것.
+    돌려주는 값: {진단 번호: {"note": 보류 사유, "cause": {"type", "file", "line", "code", "msg", "defs"}, "role": "root"|"follow"}}
+    형식의 정의가 패키지에 없으면 원인을 보류로 적고, 있어도 이 번역 단위에서 보이지 않는 것이라 본문만 따로 묻지 않는다(없는 형식을 만들거나 다른 형식으로 바꾸지 않는다)."""
+    roots, out = [], {}
+    loc = []                                                   # 진단마다 (패키지 경로, 줄 글) 또는 None
+    for dg in diags:
+        frel = None
+        if not (re.match(r"^[A-Za-z]:[\\/]", dg["file"]) and not sys.platform.startswith("win")):
+            try:
+                frel = _pkg_rel(ctx, dg["file"], os.path.dirname(src), real)
+            except Exception:
+                frel = None
+        line_txt = ""
+        if frel:
+            try:
+                line_txt = mask_code(get_doc(ctx, frel).text.split("\n")[dg["line"] - 1])[0]   # 주석·문자열은 이름으로 보지 않는다
+            except Exception:
+                line_txt = ""
+        loc.append((frel, line_txt))
+    for i, dg in enumerate(diags):
+        frel, line_txt = loc[i]
+        if not frel or dg["kind"] == "warning":
+            continue
+        nm = re.search(r"'([A-Za-z_]\w*)'", dg["msg"])
+        if dg["code"] in _BUILD_ROOT_CODES and nm and re.search(r"(?<!\w)%s(?!\w)" % re.escape(nm.group(1)), line_txt):
+            if not any(r["type"] == nm.group(1) for r in roots):  # 같은 형식의 첫 선행 오류를 원인으로 쓴다
+                roots.append({"type": nm.group(1), "file": frel, "line": dg["line"], "code": dg["code"], "msg": dg["msg"][:160], "i": i,
+                              "defs": _build_type_defs(ctx, nm.group(1)), "follow": []})
+                continue
+        if not roots or dg["code"] not in _BUILD_FOLLOW_CODES:
+            continue
+        for r in roots:                                        # 앞선 선행 오류 가운데 이 진단과 이어지는 것
+            if r["i"] >= i:
+                continue
+            tw = r"(?<!\w)%s(?!\w)" % re.escape(r["type"])
+            why = ""
+            if re.search(tw, line_txt):
+                why = "줄에 형식 %s 가 있음" % r["type"]
+            elif nm and dg["code"] != "C2061":
+                try:
+                    d_ = get_doc(ctx, frel)
+                    p0 = d_.line_starts[dg["line"] - 1]
+                    dec = lookup_decl(ctx, frel, d_.struct, p0 + len(line_txt) - len(line_txt.lstrip()), nm.group(1))
+                except Exception:
+                    dec = None
+                if dec and dec.get("kind") != "candidates" and re.search(tw, _decl_before(str(dec.get("text") or ""), nm.group(1))):
+                    why = "%s 의 선언 형식이 %s" % (nm.group(1), r["type"])
+            if why:
+                r["follow"].append((i, frel, dg["line"], dg["code"], nm.group(1) if nm else "", why))
+                break
+    for r in roots:
+        dtxt = ("정의는 %s 에 있으나 이 번역 단위(%s)에서 보이지 않음(include 순서·경로를 확인)" % (", ".join(r["defs"][:3]), tu)) if r["defs"] \
+            else "형식 %s 의 정의를 패키지에서 찾지 못함" % r["type"]
+        fl = ", ".join("%s:%d %s%s" % (f_, l_, c_, (" '%s'" % n_) if n_ else "") for _i, f_, l_, c_, n_, _w in r["follow"][:6]) + (" 외" if len(r["follow"]) > 6 else "")
+        cause = {"type": r["type"], "file": r["file"], "line": r["line"], "code": r["code"], "msg": r["msg"], "defs": r["defs"]}
+        out[r["i"]] = {"role": "root", "cause": cause,
+                       "note": ("선행 타입 오류(보류): %s(번역 단위 %s 의 %s). 같은 번역 단위의 후속 진단 %d건%s 을 묶어 함께 보류. "
+                                "없는 형식을 새로 만들거나 다른 형식으로 바꾸지 않음. 형식의 정의(헤더)를 확보하면 다시 처리"
+                                % (dtxt, tu, r["code"], len(r["follow"]), ("(%s)" % fl) if fl else ""))}
+        for i, f_, l_, c_, n_, w_ in r["follow"]:
+            out[i] = {"role": "follow", "cause": cause,
+                      "note": ("선행 타입 오류의 후속 진단(보류): 같은 번역 단위 %s 의 앞선 오류 %s:%d %s '%s'(%s)의 결과로 보임(%s). "
+                               "원인을 풀기 전에는 본문 오류만 따로 sLLM 에 묻지 않음" % (tu, r["file"], r["line"], r["code"], r["type"], dtxt, w_))}
+    return out
+
+
 def build_error_scan(ctx):
     """(0.16.4) B안: 원본 번역 단위를 대상 설정으로 컴파일해(cl /Zs) 오류를 모은다(--compat-llm 3 이고 컴파일러가 있을 때, R-T3-BUILD-ERR 이 켜졌을 때).
     고칠 수 있는 코드(_BUILD_LLM_ERR, 범위가 warn 이상이면 _BUILD_LLM_WARN)만 ctx.build_errors 에 넣고, 모든 오류를 out/build_errors.md 에 적는다.
@@ -9840,6 +9934,7 @@ def build_error_scan(ctx):
     real = {r["path"].lower(): r["path"] for r in ctx.store.q("SELECT path FROM files")}   # (0.16.6) 대소문자를 패키지의 이름으로 되돌린다
     tmo = ctx.cfg["limits"]["compile_timeout_sec"]
     rows, seen, n_send, failed = [], set(), 0, []
+    n_hold = 0                                                 # (0.19.3) 선행 타입 오류로 묶어 보류한 진단 수
     ctx.build_err_counts = {}                                  # (0.16.5) (파일, 코드, 메시지) -> 원본의 건수(고친 뒤 다시 볼 때 견준다)
     ctx.build_err_tucounts = {}                                # (0.16.7) (파일, 코드, 메시지, 번역 단위) -> 그 번역 단위에서의 건수
     ctx.build_err_tulocs = {}                                  # (0.16.8) (파일, 코드, 메시지, 번역 단위) -> 원본의 줄 목록(고치지 않은 것 포함)
@@ -9862,7 +9957,13 @@ def build_error_scan(ctx):
             failed.append(rel)
             continue
         write_text(ctx.p("logs", "compile", "build_errors", rel.replace("/", "__") + ".log"), raw or "")
-        for dg in diags:
+        try:
+            casc = _build_cascade(ctx, rel, src, diags, real)   # (0.19.3) 선행 타입 오류와 후속 진단 묶음
+        except Exception as e:
+            LOG2.warn("%s: 선행 타입 오류를 묶지 못함(%s). 진단을 따로 다룹니다" % (rel, e))
+            casc = {}
+        for i_dg, dg in enumerate(diags):
+            cz = casc.get(i_dg)                                # 이 진단이 선행 타입 오류(또는 그 후속)인가
             code, kind = dg["code"], dg["kind"]
             drive = re.match(r"^[A-Za-z]:[\\/]", dg["file"]) is not None and not sys.platform.startswith("win")   # 다른 OS 의 절대 경로(시험)
             frel = None if drive else _pkg_rel(ctx, dg["file"], os.path.dirname(src), real)   # (0.16.6) 대소문자를 패키지의 이름으로
@@ -9875,6 +9976,8 @@ def build_error_scan(ctx):
                 ctx.build_err_tulocs.setdefault(tck, []).append(dg["line"])
             if key in seen:
                 ent = entry_of.get(key)
+                if ent is not None and cz is not None and not ent.get("hold"):   # (0.19.3) 다른 번역 단위에서 묶인 같은 진단
+                    ent["hold"], ent["cause"] = cz["note"], cz["cause"]
                 if ent is not None and rel not in ent["tus"]:
                     ent["tus"].append(rel)                     # 고친 뒤 이 번역 단위도 다시 컴파일한다
                     ent["tu_keys"][rel] = _diag_msg_key(dg["msg"])   # (0.16.8) 같은 줄이라도 번역 단위마다 메시지가 다를 수 있다(TYPE::missing 의 TYPE)
@@ -9903,6 +10006,8 @@ def build_error_scan(ctx):
                     line_txt = ""
                 if nm and nm.group(1) not in line_txt:
                     why = "메시지의 이름이 그 줄에 없다(다른 곳의 원인)"
+            if cz is not None and frel:                        # (0.19.3) 선행 타입 오류와 후속 진단: 보내지 않고 묶어 보류(수동 검토 이슈로 남긴다)
+                why = ""
             if not why:
                 try:
                     txt = get_doc(ctx, frel).text.split("\n")[dg["line"] - 1].strip()
@@ -9911,11 +10016,17 @@ def build_error_scan(ctx):
                 ent = {"line": dg["line"], "code": code, "msg": dg["msg"][:200], "tu": rel, "tus": [rel],
                        "key": _diag_msg_key(dg["msg"]), "text": txt,
                        "tu_keys": {rel: _diag_msg_key(dg["msg"])}, "tu_msgs": {rel: dg["msg"][:200]}}   # (0.16.8)
+                if cz is not None:
+                    ent["hold"], ent["cause"] = cz["note"], cz["cause"]
+                    n_hold += 1
+                else:
+                    n_send += 1
                 ctx.build_errors.setdefault(frel, []).append(ent)
                 entry_of[key] = ent
-                n_send += 1
             if kind != "warning" or not why.startswith("다루지 않는"):
-                rows.append((frel or fab, dg["line"], code, dg["msg"][:120], why or "sLLM 에 보냄(R-T3-BUILD-ERR)"))
+                done_ = ("보류(%s): %s" % ("선행 타입 오류" if cz["role"] == "root" else "선행 타입 오류의 후속", cz["cause"]["type"])) if (cz is not None and frel) \
+                    else "sLLM 에 보냄(R-T3-BUILD-ERR)"
+                rows.append((frel or fab, dg["line"], code, dg["msg"][:120], why or done_))
     skipped = len(all_tus) - len(tus)
     state = ("실패(컴파일하지 못함)" if tus and len(failed) == len(tus) else "일부 실패" if failed else
              "일부만 검사(상한 %d)" % lim if skipped else "완료")
@@ -9923,21 +10034,24 @@ def build_error_scan(ctx):
          "- 결과: **%s**. 대상 번역 단위 %d개, 검사한 것 %d개(컴파일하지 못한 것 %d개), 상한(--build-error-files 또는 limits.build_error_files = %d) 때문에 검사하지 않은 것 %d개"
          % (state, len(all_tus), len(tus) - len(failed), len(failed), lim, skipped),
          "- sLLM 에 보낸 것은 R-T3-BUILD-ERR 로 고치고 다시 컴파일해 새 오류가 없는지, 같은 오류가 남았는지 본다",
-         "- 보내지 않은 것은 사유와 함께 적었다(빌드 안내와 오류표 참고)", ""]
+         "- 보내지 않은 것은 사유와 함께 적었다(빌드 안내와 오류표 참고)",
+         "- (0.19.3) 같은 번역 단위에서 앞선 타입 오류(C2061 '형식')와 그 뒤에 이어진 진단(그 형식을 쓰는 줄, 그 형식으로 선언한 이름의 오류)은 묶어 보류한다(수동 검토). "
+         "본문 오류만 따로 sLLM 에 묻지 않고, 없는 형식을 만들거나 다른 형식으로 바꾸지 않는다", ""]
     n_err = sum(1 for r in rows if r[1] != "-")
     L += _table(["파일", "줄", "코드", "메시지", "처리"], rows) if rows else [
         ("오류 없음(검사한 번역 단위 %d개에서. 검사하지 않은 것 %d개)" % (len(tus), skipped)) if skipped else
         ("오류 없음(모든 번역 단위를 컴파일했다)" if tus else "컴파일할 번역 단위 없음")]
     write_text(ctx.p("out", "build_errors.md"), "\n".join(L) + "\n")
     ctx.store.set_meta("build_errors", {"tus": len(all_tus), "checked": len(tus) - len(failed), "failed": len(failed), "skipped": skipped,
-                                         "errors": n_err, "send": n_send, "state": state})
+                                         "errors": n_err, "send": n_send, "state": state, "hold": n_hold})
     ctx.store.set_meta("build_errors_detail", {"errors": ctx.build_errors,   # (0.16.6) 재처리가 고친 뒤 다시 보기에 쓴다
                                                 "counts": [[k[0], k[1], k[2], v] for k, v in ctx.build_err_counts.items()],
                                                 "tucounts": [list(k) + [v] for k, v in ctx.build_err_tucounts.items()],   # (0.16.7)
                                                 "tulocs": [list(k) + [v] for k, v in ctx.build_err_tulocs.items()]})      # (0.16.8)
     if failed:
         LOG2.warn("원본 컴파일 오류 수집: 번역 단위 %d개를 컴파일하지 못함(%s)" % (len(failed), state))
-    LOG2.info("원본 컴파일 오류: 번역 단위 %d개, 진단 %d건, sLLM 에 보낼 것 %d건(out/build_errors.md)" % (len(tus), len(rows), n_send))
+    LOG2.info("원본 컴파일 오류: 번역 단위 %d개, 진단 %d건, sLLM 에 보낼 것 %d건%s(out/build_errors.md)"
+              % (len(tus), len(rows), n_send, (", 선행 타입 오류로 묶어 보류 %d건" % n_hold) if n_hold else ""))
     return ctx.build_errors
 
 
@@ -10377,7 +10491,12 @@ def _det_build_error(rule, doc, env=None):
         more_hints = ["[%s] %s" % (c_, _BUILD_LLM_ERR.get(c_) or _BUILD_LLM_WARN.get(c_) or "")
                       for c_ in OrderedDict.fromkeys(e["code"] for e in keep) if c_ != e0["code"]]
         msg = msgs[0] + ("" if len(msgs) == 1 else " (같은 자리의 다른 진단: %s)" % " / ".join(msgs[1:])[:400])
-        hits.append({"start": a + lead, "end": b, "detail": "%s: %s | 고치는 방법: %s" % (e0["code"], msg, " / ".join([hint] + more_hints))})
+        hit = {"start": a + lead, "end": b, "detail": "%s: %s | 고치는 방법: %s" % (e0["code"], msg, " / ".join([hint] + more_hints))}
+        held = [e for e in keep if e.get("hold")]
+        if held:                                               # (0.19.3) 선행 타입 오류와 그 후속 진단: 보내지 않고 보류(사유는 묶음의 원인)
+            hit["hold"] = held[0]["hold"]
+            hit["detail"] = "%s: %s | 원인: %s" % (e0["code"], msg, held[0]["hold"][:300])
+        hits.append(hit)
     return hits
 
 
@@ -15046,6 +15165,66 @@ def _sx_owner_field(fn, buf):
     return (e, node) if node is not None else (None, None)
 
 
+def _sx_type_keep(fn, buf):
+    """(0.19.3) 도구가 선언 타입으로 '이미 구조체'임을 확인한 버퍼면 그 근거 글, 아니면 빈 글. 이런 버퍼의 접근은 S5 에서 정상 유지다(sLLM 에 보내지 않는다).
+      '변수->필드', '변수.필드' 꼴이고 그 변수의 선언 타입이 아는 구조체이며 그 필드가 있다(_sx_owner_field)
+      이름 하나이고 함수 밖(클래스 멤버, 파일 범위)의 선언 타입이 아는 구조체다(구조체 배열·구조체 변수·구조체 포인터. char 류 버퍼는 아님)
+    sLLM 이 '이미 구조체'라고 답한 것은 근거로 쓰지 않는다. 선언을 찾지 못했거나 타입이 char 류면 빈 글(지금처럼 분석한다)."""
+    owner, onode = _sx_owner_field(fn, buf)                    # 구조체 변수의 필드인가
+    if owner is not None:
+        return "이미 구조체 %s 의 필드 %s(%d바이트)인 버퍼(선언 타입 확인). 다른 구조체에 연결하지 않고 그대로 둠" % (owner["names"][-1], onode["path"], onode["size"])
+    if not re.match(r"^[A-Za-z_]\w*$", buf):                  # 경로 꼴인데 선언 타입을 확인하지 못함
+        return ""
+    try:
+        if fn.decl_of(buf) is not None:                        # 지역 변수·인자는 분석이 이미 char 류만 버퍼로 남긴다
+            return ""
+        e, r = fn.outer_struct(buf)                            # 함수 밖 선언과 그 선언이 쓰는 구조체
+    except Exception:
+        return ""
+    if e is None or not r:                                     # 선언을 찾지 못했거나 아는 구조체가 아님
+        return ""
+    stmt = str(r.get("text") or "").split("(")[0].split(";")[0]   # 선언 문장(설명 글을 뺀다)
+    p = _sx_parse_decl(stmt)                                   # '타입 선언자' 꼴로 읽는다
+    x = next((y for y in (p["decls"] if p else []) if y["name"] == buf), None)
+    if x is None or _SX_CHARLIKE.search(p["type"]) or not (set(re.findall(r"[A-Za-z_]\w*", p["type"])) & set(e.get("names") or [])):
+        return ""                                              # 선언 타입이 그 구조체가 아니거나 char 류(전문 버퍼일 수 있음)
+    what = "배열" if x["dims"] else ("포인터" if x["ptr"] else "변수")   # 구조체 배열·포인터·변수
+    return ("이미 구조체 %s 의 %s인 버퍼(선언 `%s`, 요소 타입 확인). 전문 버퍼의 숫자 위치 접근이 아니라 구조체 접근이라 그대로 둠"
+            % (e["names"][-1], what, " ".join(stmt.split())[:80]))
+
+
+def _sx_llm_related(fn, sx, buf, e, rows, named=()):
+    """(0.19.3) sLLM 에 필드 표를 줄 후보 구조체 e 와 버퍼 buf 사이에 도구가 확인한 관계가 있는가. 이름·필드 이름이 조각에 나온 것만으로는 아니다.
+      요청이 그 구조체를 지정했거나 요청문이 이름을 적었다(named)
+      관계 근거(_sx_relation_info: 선언 크기, 캐스팅, 복사, 필드 단위 복사)가 있다
+      버퍼의 접근 문장이 그 구조체 형식으로 선언한 변수의 필드와 데이터를 주고받는다(memcpy(m_stBody.szTc, pBuf + nPos, 5): 위치는 몰라도 그 구조체로 옮기는 전문)"""
+    names = set(e.get("names") or [])
+    if names & set(named or ()):
+        return True
+    try:
+        if _sx_relation_info(fn, sx, buf, e, rows):
+            return True
+    except Exception:
+        pass
+    base = re.split(r"->|\.", buf)[0]                         # 버퍼 자신의 경로는 필드 상대로 보지 않는다
+    for r in rows:
+        try:
+            la, lb = fn.d.line_span(r["line"])
+        except Exception:
+            continue
+        for m in re.finditer(r"(?<![\w.>])([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)?(?:\.|->)\s*(%s)" % _SX_PATH, fn.s[la:lb]):
+            if m.group(1) == base:
+                continue
+            try:
+                t = fn.decl_struct(m.group(1))                 # 그 변수의 선언 형식(지역·인자·멤버)
+            except Exception:
+                t = None
+            path = "".join(m.group(2).split())
+            if t is not None and names & set(t.get("names") or []) and any(x["path"] == path for x in e.get("nodes") or []):
+                return True
+    return False
+
+
 def _sx_relation(fn, sx, buf, e, rows=()):
     """(0.17.0) 버퍼 buf 와 구조체 e 사이에 코드가 보여 주는 관계의 근거 글(없으면 빈 글). 근거의 종류·길이는 _sx_relation_info"""
     x = _sx_relation_info(fn, sx, buf, e, rows)
@@ -15208,6 +15387,17 @@ def _sx_plan_buffer(ctx, f, buf, opts, sx):
             else:
                 r["out"] = "반복 주소: 시작 %d + 바퀴 × %d (커서·반복 변수 %s). 대응할 구조체를 정하지 못함" % (nm[1], nm[2], nm[3])
                 loop_rows.append(r)
+    forced = opts.get("struct")
+    if isinstance(forced, dict):
+        forced = forced.get(f["func"].split("::")[-1]) or forced.get(f["func"]) or forced.get(buf)
+    if not forced:                                             # (0.17.0) 버퍼가 이미 아는 구조체의 필드다: 다른 구조체에 연결하지 않고 그대로 둔다
+        keep_why = _sx_type_keep(fn, buf)                      # (0.19.3) 위치·길이를 모르는 접근만 있어도 먼저 본다(구조체 배열 멤버 포함). 정상 유지라 sLLM 에 보내지 않는다
+        if keep_why:
+            plan["why"], plan["kept_field"] = keep_why, True   # 계획의 사유와 표시
+            for r in rows:                                     # 버퍼 전체를 다루는 문장 말고는 모두 정상 유지로 적는다
+                if r["st"] != "whole":
+                    r["out"], r["kept_field"] = keep_why, True
+            return plan
     if not fixed and not loop_rows:
         return plan
     if not fixed:
@@ -15268,18 +15458,6 @@ def _sx_plan_buffer(ctx, f, buf, opts, sx):
         return plan
     spans = {(r["off"][1], r["len"]) for r in fixed if not r["form"].startswith("elem")}
     elem_spans = {(r["off"][1], 1) for r in fixed if r["form"].startswith("elem")}
-    forced = opts.get("struct")
-    if isinstance(forced, dict):
-        forced = forced.get(f["func"].split("::")[-1]) or forced.get(f["func"]) or forced.get(buf)
-    if not forced:                                             # (0.17.0) 버퍼가 이미 아는 구조체의 필드다: 다른 구조체에 연결하지 않고 그대로 둔다
-        owner, onode = _sx_owner_field(fn, buf)
-        if owner is not None:
-            plan["why"] = "이미 구조체 %s 의 필드 %s(%d바이트)인 버퍼. 다른 구조체에 연결하지 않고 그대로 둠" % (owner["names"][-1], onode["path"], onode["size"])
-            plan["kept_field"] = True
-            for r in rows:
-                if r["st"] != "whole":
-                    r["out"], r["kept_field"] = plan["why"], True
-            return plan
     e, plan["cands"], why = _sx_match(spans, sx, forced, "%s:%d %s() 버퍼 %s" % (f["rel"], fixed[0]["line"], f["func"], buf),
                                       see=lambda c: c["rel"] in _inc_reach(ctx, f["rel"]), extra=elem_spans)
     rel_first, amb = "", ""
@@ -16043,13 +16221,19 @@ def _sx_request(ctx, ft, files):
                       bump("left", "보류한 버퍼라 sLLM 에 보내지 않음", len(sent))
                       sent = []
                   if sent:
-                      anon = []
+                      anon, norel = [], []                       # 이름 없는 후보, 관계 근거가 없는 후보(0.19.3)
                       sxv = _sx_view(ctx, sx, f["rel"])
                       try:
                           if plan["struct"] and plan["struct"] in sxv["by_name"]:   # (0.17.4) 관계 근거로 정한 구조체가 있으면 그것만 준다(위치만 맞는 다른 구조체를 섞지 않는다)
                               cands = [sxv["by_name"][plan["struct"]]]
                           else:
                               cands = _sx_llm_cands(ctx, ft, d.struct[fn.blk["head"]:fn.blk["close"]], sxv, anon)
+                              rows_b = [r for r in fn.rows if r["buf"] == buf]   # (0.19.3) 이름·필드 이름만 맞는 후보는 이 버퍼와의 관계 근거가 있어야 준다
+                              named = set(str(x) for x in (opts.get("hint") or ()))
+                              fs_ = ft.get("struct")
+                              named |= set(str(v) for v in fs_.values()) if isinstance(fs_, dict) else ({str(fs_)} if fs_ else set())
+                              norel = [e for e in cands if not _sx_llm_related(fn, sxv, buf, e, rows_b, named)]
+                              cands = [e for e in cands if e not in norel]
                       except Exception as e:
                           LOG5.warn("%s %s(): sLLM 에 줄 구조체 후보를 고르다 실패했습니다(%s: %s). 이 함수의 남은 자리는 보내지 않습니다"
                                     % (f["rel"], f["func"], type(e).__name__, e))
@@ -16059,7 +16243,15 @@ def _sx_request(ctx, ft, files):
                       if anon:
                           stat["where"].append("%s:%d %s() 버퍼 %s: 이름 없는 구조체 %s 를 sLLM 에 줄 구조체 후보에서 뺌(이름으로 가리킬 수 없음)" % (
                               f["rel"], sent[0]["line"], f["func"], buf + dlab, ", ".join(_sx_anon_text(e) for e in anon[:3]) + (" 외" if len(anon) > 3 else "")))
-                      if not cands:
+                      if not cands and norel:                    # (0.19.3) 후보 전문은 있으나 이 버퍼가 그 전문이라는 근거가 없다(임시 버퍼일 수 있음): 보내지 않고 보류
+                          why_n = ("후보 전문 %s 와 이 버퍼의 관계 근거(선언 크기·캐스팅·복사·필드 단위 복사)가 없어 sLLM 에 보내지 않음. 전문이 아닌 버퍼일 수 있음. "
+                                   "전문이면 요청 파일의 struct 로 지정한다" % ", ".join(e["names"][-1] for e in norel[:3]))
+                          for r in sent:
+                              r["out"] += " (%s)" % why_n
+                          stat.setdefault("hold", []).append("%s:%d %s() 버퍼 %s: %s" % (f["rel"], sent[0]["line"], f["func"], buf + dlab, why_n))
+                          plan["norel"] = why_n                  # 수동 검토 글에 사유를 그대로 붙인다
+                          sent = []
+                      elif not cands:
                           tail = (" 필드 이름이 맞는 구조체는 있으나 이름이 없다: %s. 이름을 붙이면 대상이 된다" % ", ".join(_sx_anon_text(e) for e in anon[:2])) if anon \
                               else " 요청 파일의 struct 로 지정한다"
                           for r in sent:
@@ -16074,7 +16266,8 @@ def _sx_request(ctx, ft, files):
                       cur = st.x(sql_i, (f["rel"], r["a"], r["b"], r["line"], "request", ft["id"], "T3", 1, _SX_LLM_TITLE, d.text[la:lb].strip()[:160], None, 1,
                                          "open", ("규칙이 확정하지 못해 sLLM 의 판단에 맡김(검토 필요): " + r["out"])[:300]))
                       gen = {"kind": "gen", "iid": cur.lastrowid, "buf": buf, "func": fn.blk["name"], "line": r["line"], "rid": ft["id"],
-                             "text": " ".join(d.text[la:lb].split()), "struct": plan["struct"] or ""}
+                             "text": " ".join(d.text[la:lb].split()), "struct": plan["struct"] or "",
+                             "cands": [e["names"][-1] for e in cands]}   # (0.19.3) 관계를 확인한 후보(지침이 조각의 이름으로 다른 구조체를 고르지 않게)
                       gen.update(_sx_llm_ref(fn, r, buf))                # (0.17.4) 앞선 계산(커서 시작·누적)과 도구가 아는 위치·길이를 참고로 준다
                       llm_meta.setdefault(f["rel"], []).append(gen)
                       r["out"] += " -> sLLM 에 수정 요청"
@@ -16093,6 +16286,8 @@ def _sx_request(ctx, ft, files):
                       summary = "; ".join("%s %d곳(줄 %s)" % (k, len(v), ", ".join(str(x) for x in v[:12]) + (" 외" if len(v) > 12 else "")) for k, v in why.items())
                       if plan.get("hold"):                       # (0.17.0) 후보와 보류 사유를 그대로 남긴다(사유를 첫 낱말로 줄이지 않는다)
                           summary = "%s. 해당 줄 %s" % (plan["why"], ", ".join(str(r["line"]) for r in left[:12]) + (" 외" if len(left) > 12 else ""))
+                      if plan.get("norel"):                      # (0.19.3) 관계 근거가 없어 보내지 않은 사유
+                          summary += ". " + plan["norel"]
                       manual(f["rel"], left[0]["a"], left[0]["line"], "요청사항: 전문 버퍼 %s 의 위치 접근 %d곳을 바꾸지 않음(%s 함수)" % (buf + dlab, len(left), f["func"]),
                              left[0]["out"], summary + (plan.get("hint") or ""))
                       stat["where"].append("%s:%d %s() 버퍼 %s: %s" % (f["rel"], left[0]["line"], f["func"], buf + dlab, summary))
@@ -19240,7 +19435,7 @@ def _symbol_hits(ctx, short):
     if c is None:
         c = ctx._sym_hits = {}
     if short not in c:
-        rx = re.compile(r"^[ \t]*(?:#[ \t]*define[ \t]+%s\b.*|(?:typedef\b[^;]*\b%s[ \t]*;)|(?:struct|class|union|enum)[ \t]+%s\b[^;]*)"
+        rx = re.compile(r"^[ \t]*(?:#[ \t]*define[ \t]+%s\b.*|(?:typedef\b[^;{]*\b%s[ \t]*;)|(?:struct|class|union|enum)[ \t]+%s\b[^;]*)"   # (0.19.3) 본문이 있는 typedef 는 넘지 않는다(안쪽 필드를 이름으로 잡지 않음)
                         % ((re.escape(short),) * 3), re.M)
         out = []
         for r in ctx.store.q("SELECT path FROM files WHERE kind='source' AND status IN ('대상','읽기전용','범위제외') ORDER BY path"):
@@ -19253,6 +19448,63 @@ def _symbol_hits(ctx, short):
     return c[short]
 
 
+def _sx_type_snippet(ctx, name, rel=None, limit=3600):
+    """(0.19.3) 구조 분석이 찾은 구조체·공용체·클래스 정의(typedef struct {필드} 이름; 꼴 포함)의 전문. 없으면 빈 글.
+    같은 이름이 여러 파일에 있으면 rel 에서 보이는 것을 고른다(_pick_by_file). 정의의 머리부터 닫는 중괄호 뒤의 ';' 까지(꼬리 이름 포함) 준다.
+    포인터가 아닌 멤버의 타입이 아는 구조체면 그 정의도 붙인다(중첩 타입, 두 단계까지. 본문 안에서 정의한 것은 이미 들어 있다). 전체는 limit 글자까지."""
+    try:
+        defs = _sx_structs(ctx)["defs"]                        # 이름 -> 정의 항목 목록
+    except Exception:
+        return ""
+    short = name.split("::")[-1]
+
+    def pick(n, at):                                           # 이름 n 의 정의 가운데 파일 at 에서 보이는 것
+        es = defs.get(n) or []
+        if not es:
+            return None, ""
+        if len(es) == 1 or not at:
+            return es[0], ("" if len(es) == 1 else " (같은 이름의 정의 %d곳 가운데 처음 것)" % len(es))
+        idx, basis = _pick_by_file(ctx, at, [e["rel"] for e in es])
+        return es[idx[0]], " (같은 이름의 정의 %d곳 가운데 %s)" % (len(es), basis or "처음 것")
+
+    def body(e):                                               # 정의의 전문(줄 머리부터 꼬리 이름의 ';' 까지)
+        txt = get_doc(ctx, e["rel"]).text
+        a = txt.rfind("\n", 0, e["pos"]) + 1
+        m = re.match(r"[^;{}()]*;", txt[e["end"] + 1:e["end"] + 300])
+        b = e["end"] + 1 + (m.end() if m else 0)
+        return txt[a:b]
+
+    e0, note = pick(short, rel)
+    if e0 is None:
+        return ""
+    out, seen, size = ["// %s%s\n%s" % (e0["rel"], note, body(e0))], {id(e0)}, 0   # 머리는 지금까지의 꼴(// 파일 (같은 이름의 정의 ...))
+    size = len(out[0])
+    todo = [(e0, 1)]
+    while todo:                                                # 중첩 타입(멤버의 타입)을 두 단계까지
+        e, depth = todo.pop(0)
+        for m in e.get("mem") or []:
+            if m.get("ptr") or m.get("inner") or not m.get("type"):
+                continue                                       # 포인터는 배치에 들어가지 않고, 안에서 정의한 것은 이미 글에 있다
+            for tn in re.findall(r"[A-Za-z_]\w*", m["type"]):
+                sub, note2 = pick(tn, e["rel"])
+                if sub is None or id(sub) in seen:
+                    continue
+                seen.add(id(sub))
+                part = "// %s%s (멤버 %s 의 타입)\n%s" % (sub["rel"], note2, m.get("name") or "?", body(sub))
+                if size + len(part) > limit:
+                    out.append("// (중첩 타입 %s 등은 길이 제한으로 뺌)" % tn)
+                    todo = []
+                    break
+                out.append(part)
+                size += len(part)
+                if depth < 2:
+                    todo.append((sub, depth + 1))
+            else:
+                continue
+            break
+    return "\n".join(out)[:limit + 200]
+
+
 def find_symbol_snippet(ctx, name, rel=None):
     """NEED_CONTEXT 로 요청된 심볼의 정의를 찾아 앞부분을 돌려준다(없으면 빈 문자열).
     (0.10.8) 같은 이름의 정의가 여러 파일에 있으면 묻는 파일(rel)에서 보이는 것을 고른다(_pick_by_file). rel 이 없으면 처음 것이다."""
@@ -19262,6 +19514,10 @@ def find_symbol_snippet(ctx, name, rel=None):
     rows = st.q("SELECT path, sig_start, end, name FROM functions WHERE name=? OR name LIKE ? ESCAPE '\\' LIMIT 50", (name, "%::" + esc))
     want = name if "::" in name else None                    # LIKE 는 대소문자를 가리지 않는다: 정확히 같은 이름만 남긴다
     rows = [r for r in rows if r["name"] == name or (r["name"].endswith("::" + short) and (want is None or r["name"].endswith(want)))]
+    if "::" not in name:                                       # (0.19.3) 구조 분석이 확보한 구조체 정의를 먼저 쓴다(typedef struct {..} 이름; 전문과 중첩 타입)
+        snip = _sx_type_snippet(ctx, short, rel)
+        if snip:
+            return snip
     hits = _symbol_hits(ctx, short) if "::" not in name else []
     if rows and not hits:                                      # 타입·매크로 정의가 있으면 그것을 먼저 준다(함수 검색이 앞서 엉뚱한 것을 주지 않게)
         row = rows[0]
@@ -19381,10 +19637,30 @@ def _fn_param_names(d, f):
     return out
 
 
-def _caller_sites(ctx, fname, limit=3):
+def _fn_param_range(d, f):
+    """(0.19.3) 함수 정의 머리의 인자 수 범위 (최소, 최대). 기본값이 있는 인자는 최소에서 빼고, '...' 이 있으면 최대는 None. (void) 는 0개"""
+    head = d.text[f["sig_start"]:f["body_start"]]
+    a, b = head.find("("), head.rfind(")")
+    if a < 0 or b <= a:
+        return None
+    pieces = [head[x:y].strip() for x, y in _sx_split(head, a + 1, b)]
+    pieces = [x for x in pieces if x and x != "void"]          # 빈 인자 목록과 (void)
+    if any(x == "..." for x in pieces):
+        n = len([x for x in pieces if x != "..."])
+        return n - len([x for x in pieces if "=" in x]), None
+    return len(pieces) - len([x for x in pieces if "=" in x]), len(pieces)
+
+
+def _caller_sites(ctx, fname, limit=3, nargs=None):
     """(0.19.1) 함수 fname 을 부르는 곳(패키지의 소스, 함수 본문 안의 호출만, 최대 limit 곳).
-    돌려주는 값: [(파일, 줄, 줄 글, 인자 글 목록, Doc, 호출 위치)]"""
-    short = fname.split("::")[-1]
+    돌려주는 값: [(파일, 줄, 줄 글, 인자 글 목록, Doc, 호출 위치)]
+    (0.19.3) 이름만 같은 다른 함수의 호출을 섞지 않는다. 도구가 확인한 호출만 받는다:
+      클래스 메서드(Class::method): Class::method( 호출, 선언 타입에 Class 가 있는 변수의 obj.method( / obj->method(,
+                                   Class 의 메서드 본문 안의 한정 없는 method( / this->method(
+      자유 함수: 한정 없는 method( 와 ::method( 만(다른 객체의 같은 이름 메서드 호출은 아님)
+      nargs=(최소, 최대)를 주면 인자 수가 그 범위인 호출만(최대 None 은 가변 인자). 객체 식이 이름 하나가 아니거나(a.b.get(), arr[i].get()) 선언을 찾지 못하면 받지 않는다."""
+    parts_ = fname.split("::")
+    short, cls = parts_[-1], (parts_[-2] if len(parts_) >= 2 and parts_[-2] else None)   # 메서드 이름과 소속 클래스
     if not re.match(r"^[A-Za-z_]\w*$", short):
         return []
     rx = re.compile(r"(?<![\w~])%s\s*\(" % re.escape(short))
@@ -19398,11 +19674,36 @@ def _caller_sites(ctx, fname, limit=3):
         except Exception:
             continue
         s_ = d.struct
-        fns = ctx.store.q("SELECT sig_start, body_start, end FROM functions WHERE path=?", (rel,))
+        fns = ctx.store.q("SELECT name, sig_start, body_start, end FROM functions WHERE path=?", (rel,))
         for m in rx.finditer(s_):
             pos = m.start()
-            if not any(f["body_start"] <= pos < f["end"] for f in fns):
+            encl = [f for f in fns if f["body_start"] <= pos < f["end"]]
+            if not encl:
                 continue                                       # 함수 본문 밖(선언, 정의 머리)
+            pre = s_[max(0, pos - 200):pos]                    # 호출 이름 앞의 글(객체·한정자)
+            mq = re.search(r"(?:([A-Za-z_]\w*)\s*)?::\s*$", pre)   # X::get( 또는 ::get(
+            mo = re.search(r"([A-Za-z_]\w*|\)|\])\s*(?:->|\.)\s*$", pre)   # obj.get( / obj->get( (괄호·첨자 뒤면 복잡한 식)
+            if mq:
+                ok = (mq.group(1) == cls) if cls else (mq.group(1) is None)
+            elif mo:
+                obj = mo.group(1)
+                if not cls or not re.match(r"[A-Za-z_]", obj):
+                    ok = False                                 # 자유 함수에 객체 호출은 다른 함수다. 식이 복잡하면 타입을 확인하지 못한다
+                elif re.search(r"(?:->|\.|::)\s*%s\s*(?:->|\.)\s*$" % re.escape(obj), pre):
+                    ok = False                                 # a.b.get(): 객체 식이 이름 하나가 아니다
+                elif obj == "this":
+                    ok = any(f["name"].startswith(cls + "::") for f in encl)
+                else:
+                    try:
+                        dec = lookup_decl(ctx, rel, s_, pos, obj)
+                    except Exception:
+                        dec = None
+                    tt = _decl_before(str((dec or {}).get("text") or ""), obj) if dec and dec.get("kind") != "candidates" else ""
+                    ok = bool(re.search(r"(?<!\w)%s(?!\w)" % re.escape(cls), tt))   # 선언 타입에 그 클래스가 있다
+            else:                                              # 한정 없는 호출
+                ok = (not cls) or any(f["name"].startswith(cls + "::") for f in encl)
+            if not ok:
+                continue
             op = s_.index("(", pos)
             dep, k = 0, op
             while k < len(s_) and k < op + 2000:               # 짝 괄호
@@ -19413,6 +19714,9 @@ def _caller_sites(ctx, fname, limit=3):
             if dep:
                 continue
             args = [d.text[x:y].strip() for x, y in _sx_split(s_, op + 1, k)]
+            args = [a_ for a_ in args if a_] if len(args) == 1 else args   # 빈 인자 목록 f() 은 0개
+            if nargs is not None and (len(args) < nargs[0] or (nargs[1] is not None and len(args) > nargs[1])):
+                continue                                       # 인자 수가 다르다: 같은 이름의 다른 함수(오버로드 포함)
             ls_ = d.text.rfind("\n", 0, pos) + 1
             le_ = d.text.find("\n", pos)
             out.append((rel, d.line_of(pos), " ".join(d.text[ls_:le_ if le_ >= 0 else len(d.text)].split())[:200], args, d, pos))
@@ -19453,7 +19757,7 @@ def _hold_evidence(ctx, t, reasons):
         pnames = _fn_param_names(d0, fn[0])
         used = [(k, p) for k, p in enumerate(pnames) if p and re.search(r"(?<!\w)%s(?!\w)" % re.escape(p), tl_code + " " + " ".join(reasons))]
         if used:
-            for rel, ln, line, args, d2, pos in _caller_sites(ctx, fn[0]["name"]):
+            for rel, ln, line, args, d2, pos in _caller_sites(ctx, fn[0]["name"], nargs=_fn_param_range(d0, fn[0])):   # (0.19.3) 소속 클래스·인자 수를 확인한 호출만
                 rows_ = ["// 이 함수(%s)를 부르는 곳 %s:%d: %s" % (fn[0]["name"], rel, ln, line)]
                 for k, p in used:
                     if k >= len(args):
@@ -19763,7 +20067,10 @@ def _sx_llm_guidance(ctx, ft, near_text, rel=None):
             if x.get("kind") == "gen" and x.get("rid", ft.get("id")) == ft.get("id") and x.get("text") and x["text"] in " ".join((near_text or "").split())]
     fixed = [n for n in OrderedDict.fromkeys(x.get("struct") for x in ents if x.get("struct"))]
     cands = [sx["by_name"][n] for n in fixed if n in sx["by_name"] and sx["by_name"][n].get("ok")]
-    if not cands:
+    if not cands and any("cands" in x for x in ents):         # (0.19.3) 요청을 만들 때 관계를 확인한 후보만 쓴다(조각에 나온 이름으로 다시 고르지 않는다)
+        picked = [n for n in OrderedDict.fromkeys(n for x in ents for n in (x.get("cands") or []))]
+        cands = [sx["by_name"][n] for n in picked if n in sx["by_name"] and sx["by_name"][n].get("ok")][:4]
+    if not cands and not any("cands" in x for x in ents):
         try:
             cands = _sx_llm_cands(ctx, ft, near_text, sx)
         except Exception:
@@ -21222,7 +21529,12 @@ def _snippet_cached(ctx, name, rel=None):
     """find_symbol_snippet 의 결과를 이름별로 기억해 둔다(같은 이름을 작업마다 다시 찾지 않게).
     정의가 여러 파일에 있는 이름은 묻는 파일(rel)마다 따로 기억한다(파일마다 보이는 정의가 다르다)."""
     c = ctx._snips
-    key = (name, rel) if (rel and len(_symbol_hits(ctx, name.split("::")[-1])) > 1) else name
+    short = name.split("::")[-1]
+    try:
+        n_sx = len(_sx_structs(ctx)["defs"].get(short) or []) if "::" not in name else 0   # (0.19.3) 구조 분석의 정의도 파일마다 다를 수 있다
+    except Exception:
+        n_sx = 0
+    key = (name, rel) if (rel and (n_sx > 1 or len(_symbol_hits(ctx, short)) > 1)) else name
     if key not in c:
         c[key] = find_symbol_snippet(ctx, name, rel)
     return c[key]
