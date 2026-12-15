@@ -221,6 +221,7 @@ try:
     txt2, found2, brief2 = V._hold_evidence(ctx, t2, ["CBig 의 정의가 없어 판단할 수 없음"])
     t3 = mk(summary)
     t3["ev_rounds"], t3["ev_full_other"], t3["ev_names"] = 1, True, ["CBig"]
+    t3["extra"], t3["view"] = full, d.text                     # (0.19.5) 완전한 정의와 조각을 실제로 준 상태(줬는지 확인한 뒤에만 멈춘다)
     again = V._hold_evidence_round(ctx, t3, ["CBig 의 선언(헤더 big.h)을 고쳐야 하는데 이 작업 범위 밖이다"])
     note3 = V._hold_ev_note(t3)
 finally:
@@ -260,7 +261,7 @@ wurl = "http://127.0.0.1:%d/v1" % wsrv.server_address[1]
 cfg = dict(V.DEFAULT_SERVER["llm"], endpoint=wurl, model="gemma4-31b", timeout_sec=10)
 ok_w, why_w = V.llm_connect_check(cfg)
 ok_m, why_m = V.llm_connect_check(dict(V.DEFAULT_SERVER["llm"], endpoint=url, model="gemma4-31b", timeout_sec=10))
-check("D1. 모델 목록에 설정한 모델이 없고 채팅도 실패하면 닿지 않음으로 판정", ok_w is False and "짧은 채팅 실패" in why_w)
+check("D1. 모델 목록에 설정한 모델이 없고 채팅도 실패하면 닿지 않음으로 판정", ok_w is False and ("짧은 채팅 실패" in why_w or "생성(짧은 채팅): 실패" in why_w))
 check("D2. 목록에 모델이 없어도 채팅이 되는 서버(별칭 중계)는 지금처럼 통과", ok_m is True)
 dpkg = os.path.join(work, "pkg_d")
 put(dpkg, "Src/a.cpp", "int f(int a)\n{\n    return a;\n}\n")

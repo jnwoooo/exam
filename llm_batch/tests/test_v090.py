@@ -83,6 +83,8 @@ class Mock:
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
                 user = body["messages"][-1]["content"]
+                if user == getattr(V, "LLM_PING_USER", None):   # (0.19.5) 연결 확인의 짧은 채팅(생성 확인): 세지 않고 답한다
+                    return self._send(200, {"choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 5, "completion_tokens": 1}})
                 with outer.lock:
                     outer.calls += 1
                     outer.prompts.append(user)

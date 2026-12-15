@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.19.4"
+VERSION = "0.19.5"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -1119,7 +1119,8 @@ def collect_opts(args, saved=None):
     o = {"no_llm": False, "no_compile": False, "compat_llm": 3, "only": [], "caller": "",   # (0.16.2) --compat-llm 기본 3
          "max_parallel": 0, "disable_rules": [], "exceptions": "", "backups": "skip", "ask_match": 0,
          "fix_level": None, "force_fix": None, "impact": None, "post_check": None, "scrt_track": None,
-         "build_error_files": None}                            # (0.16.22) None 이면 설정 limits.build_error_files(기본 3000)
+         "build_error_files": None,                            # (0.16.22) None 이면 설정 limits.build_error_files(기본 3000)
+         "hold_evidence_rounds": None}                         # (0.19.5) None 이면 설정 llm.hold_evidence_rounds(기본 1)
     if saved is not None:
         o.update({k: saved[k] for k in o if k in saved})
     for k in ("no_llm", "no_compile"):
@@ -1160,6 +1161,11 @@ def collect_opts(args, saved=None):
         if n < 0:
             raise UserInputError("--build-error-files 는 0 이상의 정수입니다(0 이면 하지 않는다): %s" % v)
         o["build_error_files"] = n
+    v = getattr(args, "hold_evidence_rounds", None)   # (0.19.5) 근거 보강 재질문 횟수(1~5). 주지 않으면 설정(llm.hold_evidence_rounds, 기본 1)
+    if v is not None:
+        if str(v).strip() not in ("1", "2", "3", "4", "5"):
+            raise UserInputError("--hold-evidence-rounds 는 1~5 의 정수입니다(기본 1: 처음 요청 1회 + 근거 보강 1회): %s" % v)
+        o["hold_evidence_rounds"] = int(str(v).strip())
     v = getattr(args, "post_check", None)      # (0.11.0) 수정 뒤 sLLM 재검토. 주지 않으면 설정(limits.post_check)
     if v is not None:
         o["post_check"] = str(v).lower() == "true"
@@ -7650,42 +7656,58 @@ def llm_probe(llm_cfg):
 LLM_PING_USER = "연결 확인: OK 라고만 답하세요."               # (0.17.2) 연결 확인용 짧은 채팅의 물음(수정 요청과 구별한다)
 
 
-def llm_connect_check(llm_cfg):
-    """(0.17.2) sLLM 에 실제로 닿는지 짧게 확인한다. 돌려주는 값: (닿음, 설명 글)
-    1) 모델 목록(/models)을 묻는다: 설정한 모델이 목록에 있으면 닿음.
-       401·403 은 키 거부, 연결 오류·시간 초과·5xx·JSON 이 아닌 응답은 닿지 않음.
-    2) 404·405(이 주소에 모델 목록이 없음: 주소의 경로가 틀렸을 수 있다), 501(목록을 받지 않는 서버),
-       (0.19.4) 목록에 설정한 모델이 없거나 목록이 빈 응답(다른 서비스·다른 모델 서버일 수 있다. 별칭을 쓰는 중계 서버도 있다)이면
-       출력 몇 토큰짜리 채팅 한 번으로 확인한다. 채팅이 실패하면 닿지 않음(잘못된 주소로 분석을 끝까지 돌지 않게)."""
+def llm_connect_state(llm_cfg):
+    """(0.19.5) sLLM 접속 점검. 모델 목록(/models)과 '생성 가능'(짧은 채팅)을 따로 보고 상태를 나눈다. 돌려주는 값: {"ok", "state", "models", "gen", "why"}
+    state: 생성 가능 / 목록 정상·생성 실패 / 목록에 모델 없음·생성 실패 / 목록 없음·생성 실패 / 키 거부 / 닿지 않음 / 목록 요청 실패
+      1) 모델 목록: 401·403 키 거부, 연결 오류·시간 초과·JSON 이 아닌 응답은 닿지 않음, 404·405·501 은 목록 없음(경로가 틀렸거나 목록을 받지 않는 서버), 그 밖 HTTP 오류는 목록 요청 실패
+      2) 목록이 정상이어도(설정한 모델이 있어도) 출력 8토큰짜리 채팅을 한 번 보내 실제로 생성하는지 본다(과부하 대기 1번). 생성해야 ok
+    별칭을 쓰는 중계 서버(목록 이름과 설정 이름이 달라도 채팅이 되는 서버)는 생성 가능이면 ok."""
     ep = str(llm_cfg.get("endpoint") or "").rstrip("/")
-    note = ""
+    res = {"ok": False, "state": "", "models": "", "gen": "", "why": ""}
     try:
         req = urllib.request.Request(ep + "/models", headers=_llm_headers(llm_cfg))
         with _NO_PROXY_OPENER.open(req, timeout=min(15, int(llm_cfg.get("timeout_sec") or 15))) as r:
             data = json.loads(r.read().decode("utf-8", "replace") or "{}")
         ids = [str(x.get("id")) for x in (data.get("data") or []) if isinstance(x, dict) and x.get("id")] if isinstance(data, dict) else []
         if ids and llm_cfg.get("model") in ids:
-            return True, "모델 목록 응답(모델 %s 있음)" % llm_cfg.get("model")
-        # (0.19.4) 목록에 설정한 모델이 없거나 목록이 비었으면(다른 서비스·다른 모델 서버일 수 있다) 짧은 채팅으로 실제로 답하는지 본다
-        note = ("모델 목록 응답. 단 설정한 모델(%s)이 목록에 없음(서버 목록: %s). " % (llm_cfg.get("model"), ", ".join(ids[:5]))) if ids \
-            else "모델 목록 응답(목록 비어 있음). "
+            res["models"] = "정상(모델 %s 있음)" % llm_cfg.get("model")
+        elif ids:
+            res["models"] = "모델 없음(설정 %s, 서버 목록: %s)" % (llm_cfg.get("model"), ", ".join(ids[:5]))
+        else:
+            res["models"] = "목록 비어 있음"
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
-            return False, "HTTP %d: sLLM 키가 없거나 거부됨(server.json 의 llm.api_key, llm.api_key_header·api_key_prefix 확인)" % e.code
-        if e.code == 501:                                      # (0.19.4) 모델 목록을 받지 않는 서버: 짧은 채팅으로 확인한다
-            note = "모델 목록 요청을 받지 않는 서버(HTTP 501). "
-        elif e.code not in (404, 405):
-            return False, "모델 목록 요청이 HTTP %d %s 로 실패" % (e.code, e.reason)
+            res.update(state="키 거부", why="HTTP %d: sLLM 키가 없거나 거부됨(server.json 의 llm.api_key, llm.api_key_header·api_key_prefix 확인)" % e.code)
+            return res
+        if e.code in (404, 405, 501):
+            res["models"] = "목록 없음(HTTP %d)" % e.code
         else:
-            note = "이 주소에 모델 목록이 없음(HTTP %d). " % e.code
-    except Exception as e:                                     # 연결 거부, 이름 풀이 실패, 시간 초과 등
+            res.update(state="목록 요청 실패", why="모델 목록 요청이 HTTP %d %s 로 실패" % (e.code, e.reason))
+            return res
+    except Exception as e:                                     # 연결 거부, 이름 풀이 실패, 시간 초과, JSON 이 아닌 응답
         reason = getattr(e, "reason", None) or e
-        return False, "서버에 닿지 않음(%s: %s)" % (type(e).__name__, str(reason)[:200])
-    ping = dict(llm_cfg, max_output_tokens=8, timeout_sec=min(60, int(llm_cfg.get("timeout_sec") or 60)), busy_retries=1)   # (0.19.4) 확인은 빨리 끝낸다(과부하 대기 1번)
+        res.update(state="닿지 않음", why="서버에 닿지 않음(%s: %s)" % (type(e).__name__, str(reason)[:200]))
+        return res
+    ping = dict(llm_cfg, max_output_tokens=8, timeout_sec=min(60, int(llm_cfg.get("timeout_sec") or 60)), busy_retries=1)   # 확인은 빨리 끝낸다(과부하 대기 1번)
     ok, body, _ms, _info = llm_chat(ping, "연결 확인", LLM_PING_USER)
+    res["gen"] = "성공" if ok else "실패: " + " ".join(str(body).split())[:300]
     if ok:
-        return True, note + "짧은 채팅 응답 받음"
-    return False, note + "짧은 채팅 실패: " + " ".join(str(body).split())[:300]
+        res.update(ok=True, state="생성 가능")
+    elif res["models"].startswith("정상"):
+        res["state"] = "목록 정상·생성 실패"                   # 모델은 목록에 있으나 생성 요청만 실패(모델 적재 중, 경로, 서버 오류 등)
+    elif res["models"].startswith("모델 없음"):
+        res["state"] = "목록에 모델 없음·생성 실패"
+    else:
+        res["state"] = "목록 없음·생성 실패"
+    res["why"] = "모델 목록: %s. 생성(짧은 채팅): %s" % (res["models"], res["gen"])
+    return res
+
+
+def llm_connect_check(llm_cfg):
+    """(0.17.2) sLLM 에 실제로 닿고 생성하는지 짧게 확인한다. 돌려주는 값: (생성 가능, 설명 글)
+    (0.19.5) 모델 목록에 설정한 모델이 있어도 짧은 채팅으로 생성까지 확인한다. 상태 구분은 llm_connect_state"""
+    res = llm_connect_state(llm_cfg)
+    return res["ok"], "[%s] %s" % (res["state"], res["why"])
 
 
 def llm_chat(llm_cfg, system, user):
@@ -9817,6 +9839,17 @@ def _pkg_rel(ctx, path, base, real):
 def _diag_msg_key(msg):
     """(0.16.5) 진단 메시지를 견줄 꼴로(공백 정리)"""
     return " ".join(str(msg or "").split())[:200]
+
+
+def hold_evidence_rounds(ctx):
+    """(0.19.5) 근거 부족(HOLD) 답에 근거를 찾아 다시 묻는 횟수. 명령줄 --hold-evidence-rounds(1~5), 설정 llm.hold_evidence_rounds, 기본 1 순"""
+    v = (getattr(ctx, "opts", None) or {}).get("hold_evidence_rounds")
+    if v is None:
+        v = (ctx.cfg.get("llm") or {}).get("hold_evidence_rounds", 1)
+    try:
+        return max(0, int(v))
+    except (TypeError, ValueError):
+        return 1
 
 
 def build_error_files_limit(ctx):
@@ -19857,15 +19890,15 @@ def _hold_evidence(ctx, t, reasons):
         if snip.startswith("// ") and t.get("path") and not snip.startswith("// %s" % t["path"]):
             t["ev_full_other"] = True                          # 다른 파일(헤더)의 완전한 정의를 주었다
     fn = (t.get("plan") or {}).get("fn") or []
-    if fn:
+    for f_ in _task_fns(ctx, t):                               # (0.19.5) 첫 함수만이 아니라 대상 이슈가 속한 함수마다(중복 없이) 선언과 구현 머리를 견준다
         try:
-            pair = _decl_impl_pair(ctx, t["plan"]["d"], fn[0])     # (0.19.4) 클래스 안의 선언과 구현 머리를 함께 비교
+            pair = _decl_impl_pair(ctx, t["plan"]["d"], f_)    # (0.19.4) 클래스 안의 선언과 구현 머리
         except Exception:
             pair = ""
         if pair and any(" ".join(x.split()) not in have for x in pair.split("\n")[1:3]):
             parts.append(pair)
-            found.append("선언·구현 " + fn[0]["name"])
-            brief.append(pair.split("\n")[-1].replace("// ", "")[:100])
+            found.append("선언·구현 " + f_["name"])
+            brief.append("%s: %s" % (f_["name"], pair.split("\n")[-1].replace("// ", "")[:100]))
     if fn:
         d0 = t["plan"]["d"]
         pnames = _fn_param_names(d0, fn[0])
@@ -19915,6 +19948,31 @@ def _param_types(head):
     return out
 
 
+def _task_fns(ctx, t):
+    """(0.19.5) 작업의 대상 이슈(대상 줄)가 속한 함수들(나온 차례, 중복 없음). 계획의 첫 함수만 쓰지 않는다. 줄이 함수 밖이면 뺀다"""
+    d0 = (t.get("plan") or {}).get("d")
+    if d0 is None:
+        return list((t.get("plan") or {}).get("fn") or [])[:1]
+    try:
+        rows = [dict(r) for r in ctx.store.q("SELECT name, path, sig_start, body_start, end FROM functions WHERE path=?", (t["path"],))]
+    except Exception:
+        rows = []
+    spans = [(d0.line_of(r["sig_start"]), d0.line_of(max(r["end"] - 1, r["sig_start"])), r) for r in rows]
+    out, seen = [], set()
+    for f_ in list((t.get("plan") or {}).get("fn") or [])[:1]:   # 계획의 첫 함수를 앞에
+        out.append(f_)
+        seen.add((f_["name"], f_["sig_start"]))
+    for l, _i in (t.get("plan") or {}).get("members") or []:
+        inner = [x for x in spans if x[0] <= l <= x[1]]
+        if not inner:
+            continue
+        a, b, r = min(inner, key=lambda x: x[1] - x[0])       # 가장 안쪽 함수
+        if (r["name"], r["sig_start"]) not in seen:
+            seen.add((r["name"], r["sig_start"]))
+            out.append(r)
+    return out
+
+
 def _decl_impl_pair(ctx, d0, f):
     """(0.19.4) 메서드 f(Class::method)의 클래스 안 선언 줄과 구현 머리를 나란히 적은 근거 글. 클래스 정의(구조 분석)에서 선언을 찾지 못하면 빈 글.
     인자 형식을 견주어 같음·다름·견주지 못함을 적는다(오버로드가 여럿이면 인자 수가 맞는 것)."""
@@ -19922,9 +19980,11 @@ def _decl_impl_pair(ctx, d0, f):
     if len(parts_) < 2:
         return ""
     cls, m = parts_[-2], parts_[-1]
+    impl0 = " ".join(d0.text[f["sig_start"]:f["body_start"]].split()).rstrip("{ ").strip()
     es = _sx_structs(ctx)["defs"].get(cls) or []
-    if not es:
-        return ""
+    if not es:                                                 # (0.19.5) 클래스 정의가 없다고 적는다(빈 글로 넘기지 않는다)
+        return ("// 선언과 구현 시그니처(%s)\n// 선언: 패키지에서 클래스 %s 의 정의를 찾지 못함\n// 구현 %s:%d: %s\n// 비교: 대응 선언 없음(클래스 정의 없음)"
+                % (f["name"], cls, d0.rel, d0.line_of(f["sig_start"]), impl0[:200]))
     e = es[_pick_by_file(ctx, d0.rel, [x["rel"] for x in es])[0][0]] if len(es) > 1 else es[0]
     dc = get_doc(ctx, e["rel"])
     body = dc.struct[e["pos"]:e["end"]]                        # 주석·문자열을 가린 클래스 본문
@@ -19942,8 +20002,9 @@ def _decl_impl_pair(ctx, d0, f):
         dt = _param_types(decl)
         if best is None or (dt is not None and it is not None and len(dt) == len(it)):
             best = (dc.line_of(pos + (len(dc.text[pos:]) - len(dc.text[pos:].lstrip()))), decl, dt)
-    if best is None:
-        return ""
+    if best is None:                                           # (0.19.5) 클래스는 있으나 그 메서드의 선언이 없다고 적는다
+        return ("// 선언과 구현 시그니처(%s)\n// 선언: 클래스 %s(%s:%d)에서 대응 선언 %s( 을 찾지 못함\n// 구현 %s:%d: %s\n// 비교: 대응 선언 없음"
+                % (f["name"], cls, e["rel"], e["line"], m, d0.rel, d0.line_of(f["sig_start"]), impl[:200]))
     ln, decl, dt = best
     cmpw = "견주지 못함" if (dt is None or it is None) else ("인자 형식 같음" if dt == it else "인자 형식 다름: 선언 (%s) / 구현 (%s)" % (", ".join(dt), ", ".join(it)))
     return ("// 선언과 구현 시그니처(%s)\n// 선언 %s:%d: %s\n// 구현 %s:%d: %s\n// 비교: %s"
@@ -19962,9 +20023,11 @@ def _hold_evidence_round(ctx, t, holds):
     """(0.19.1) 근거 부족(HOLD) 답을 받았을 때: 근거를 찾아 다시 물으면 True. 찾은 근거가 없거나 횟수를 다 썼으면 False(부르는 쪽이 보류로 적는다).
     다시 물어 받은 수정은 모두 검토 대상이며 '근거 보강 후 수정' 으로 적는다."""
     stat = _ev_counter(ctx)
-    n = int(ctx.cfg["llm"].get("hold_evidence_rounds", 1) or 0)
-    if t.get("ev_rounds", 0) >= 1 and t.get("ev_full_other") and _EV_HDR_RE.search(" ".join(holds)):
-        stat["hdr"] += 1                                       # (0.19.4) 완전한 정의를 준 뒤에도 헤더(선언)를 고쳐야 한다는 보류: 이 작업 범위 밖이라 다시 묻지 않는다
+    n = hold_evidence_rounds(ctx)                              # (0.19.5) 명령줄 --hold-evidence-rounds, 설정, 기본 1
+    kind = _ev_hold_kind(holds)                                # (0.19.5) '정의가 더 필요' 와 '선언·헤더 자체를 고쳐야 함' 을 나눈다
+    t.setdefault("ev_kinds", []).append(kind or "그 밖")
+    if t.get("ev_rounds", 0) >= 1 and kind == "modify" and t.get("ev_full_other") and not _ev_unprovided(ctx, t, holds):
+        stat["hdr"] += 1                                       # (0.19.4) 완전한 정의를 실제로 준 뒤에도 작업 범위 밖(헤더·선언)을 고쳐야 한다는 보류: 다시 묻지 않는다
         stat["still"] += 1
         t["ev_hdr"] = True
         return False
@@ -19991,7 +20054,42 @@ def _hold_evidence_round(ctx, t, holds):
     return True
 
 
-_EV_HDR_RE = re.compile(r"헤더|선언부|클래스 선언|선언을 (?:고|바꾸|수정)|\.h\b|header|declaration", re.I)   # (0.19.4) 헤더(선언)를 고쳐야 한다는 보류 사유
+_EV_TGT = r"(?:헤더|선언부|선언|클래스 선언|프로토타입|\.h\b|header|declaration|prototype)"
+_EV_MOD_RE = re.compile(_EV_TGT + r"[^.。\n]{0,30}?(?:고쳐야|고치지 않으면|수정해야|수정이 필요|수정 필요|바꿔야|바꾸어야|변경해야|변경이 필요|맞춰야|맞추어야|"
+                        r"must be (?:changed|modified|updated)|needs? to be (?:changed|modified|updated)|requires? (?:changing|modifying))"
+                        r"|(?:작업 범위|이 작업|이 조각|이 파일)[^.。\n]{0,10}(?:밖|에서는? 고칠 수 없)|out of (?:the )?scope", re.I)   # (0.19.5) 선언·헤더 자체를 고쳐야 함
+_EV_NEED_RE = re.compile(r"(?:정의|선언|타입|형식|구조체|클래스|멤버|매크로|definition|declaration|type)\S{0,3}\s*(?:가|이|을|를)?\s*(?:더\s*|추가로\s*)?"
+                         r"(?:필요|부족|없어|없다|없음|모르|모름|확인할 수 없|확인되지 않|찾지 못|찾을 수 없|보이지 않|주어지지|제공되지)"
+                         r"|(?:more|additional|missing)\s+(?:definitions?|declarations?|types?|context)|(?:need|needs|require|requires)\s+(?:the\s+)?(?:definition|declaration)", re.I)   # 정의가 더 필요
+_EV_HDR_RE = _EV_MOD_RE                                        # (0.19.4 이름) 이제 '고쳐야 함' 만 뜻한다
+
+
+def _ev_hold_kind(holds):
+    """(0.19.5) 보류 사유의 갈래. need: 정의·선언이 더 필요(근거를 더 찾을 일), modify: 선언·헤더 자체를 고쳐야 함(작업 범위 밖일 수 있음), "": 그 밖.
+    '헤더' 같은 낱말만으로 정하지 않는다: 고쳐야 한다는 말이 함께 있어야 modify. 둘 다 있으면 need(근거를 더 찾는 쪽)를 앞세운다."""
+    txt = " ".join(holds)
+    if _EV_NEED_RE.search(txt):
+        return "need"
+    if _EV_MOD_RE.search(txt):
+        return "modify"
+    return ""
+
+
+def _ev_unprovided(ctx, t, holds):
+    """(0.19.5) 보류 사유에 나온 이름 가운데 코드에 정의가 있는데 아직 다 주지 않은 것(정의 본문의 줄이 하나라도 빠짐). 질의를 멈추기 전에 '대상 정의를 실제로 줬는가' 를 본다"""
+    have = " ".join(" ".join(str(t.get(k) or "") for k in ("view", "refs_text", "extra", "prompt")).split())
+    out = []
+    for w in re.findall(r"[A-Za-z_]\w+", " ".join(holds)):
+        if w in _EV_SKIP or w in out or len(out) >= 4:
+            continue
+        try:
+            snip = _need_decl_snippet(ctx, t, w) or find_symbol_snippet(ctx, w, t.get("path"))
+        except Exception:
+            snip = ""
+        code = [" ".join(x.split()) for x in (snip or "").split("\n") if x.strip() and not x.strip().startswith("//")]
+        if code and any(x not in have for x in code):
+            out.append(w)
+    return out
 
 
 def _hold_ev_note(t):
@@ -28046,6 +28144,8 @@ def s9_report(ctx):
     opt_lines.append("원본 컴파일 오류를 모으는 번역 단위 수의 상한: %d%s" % (build_error_files_limit(ctx), (
         " (--build-error-files)" if o.get("build_error_files") is not None else " (설정 limits.build_error_files, 기본 3000)")
         + (". 0 이라 원본 컴파일 오류를 모으지 않았다" if build_error_files_limit(ctx) == 0 else "")))   # (0.16.22)
+    opt_lines.append("근거 부족(HOLD) 답의 근거 보강 재질문 횟수: %d%s" % (hold_evidence_rounds(ctx), (   # (0.19.5)
+        " (--hold-evidence-rounds)" if o.get("hold_evidence_rounds") is not None else " (설정 llm.hold_evidence_rounds, 기본 1: 처음 요청 1회 + 보강 1회)")))
     for key, text in (("no_llm", "sLLM 을 쓰지 않음(--no-llm). sLLM 대상 이슈는 수동 검토로 보냈다"),
                       ("no_compile", "컴파일 검사를 하지 않음(--no-compile)")):
         if o.get(key):
@@ -28182,7 +28282,7 @@ def s9_report(ctx):
 # ============================================================================
 RETRY_KEEP_STAGES = ("S0", "S1", "S2", "S3", "S4")       # 재처리에서 기준 실행의 결과를 그대로 쓰는 단계
 RETRY_OPTS_OK = ("max_parallel", "vs_path", "sdk_path", "post_check", "ask_match",
-                 "fix_level", "impact", "scrt_track", "force_fix")                       # (0.14.2) 설정 때문에 막힌 곳(F6)을 다른 설정으로 다시 묻는다. 기준 결과에는 쓰지 않는다   # 재처리에서 바꿀 수 있는 옵션
+                 "fix_level", "impact", "scrt_track", "force_fix", "hold_evidence_rounds")   # (0.19.5) 근거 보강 횟수도 재처리에서 바꿀 수 있다. (0.14.2) 설정 때문에 막힌 곳(F6)을 다른 설정으로 다시 묻는다. 기준 결과에는 쓰지 않는다   # 재처리에서 바꿀 수 있는 옵션
 RETRY_IGNORED_ARGS = (("package", "--package"), ("request", "--request"), ("ask", "--ask"),
                       ("profile", "--profile"), ("only", "--only"), ("exceptions", "--exceptions"),
                       ("disable_rule", "--disable-rule"), ("dry_run", "--dry-run"))
@@ -29166,11 +29266,13 @@ def _llm_gate(ctx, plan, skip=()):
         ctx.store.set_meta("llm_gate", {"ok": False, "why": why})
         return why
     t0 = time.time()
-    ok, why = llm_connect_check(llm)
-    if not ok:                                                 # 잠깐 끊긴 것일 수 있어 3초 뒤 한 번 더
+    res = llm_connect_state(llm)                               # (0.19.5) 모델 목록과 생성(짧은 채팅)을 따로 보고 상태를 나눈다
+    if not res["ok"] and res["state"] != "키 거부":            # 잠깐 끊긴 것일 수 있어 3초 뒤 한 번 더(키 거부는 다시 해도 같다)
         time.sleep(3)
-        ok, why = llm_connect_check(llm)
-    ctx.store.set_meta("llm_gate", {"ok": ok, "why": why, "endpoint": llm.get("endpoint"), "sec": round(time.time() - t0, 1)})
+        res = llm_connect_state(llm)
+    ok, why = res["ok"], "[%s] %s" % (res["state"], res["why"])
+    ctx.store.set_meta("llm_gate", {"ok": ok, "state": res["state"], "models": res["models"], "gen": res["gen"], "why": why,
+                                    "endpoint": llm.get("endpoint"), "sec": round(time.time() - t0, 1)})
     if ok:
         LOGM.info("sLLM 연결 확인: %s (%s, %.1f초)" % (llm.get("endpoint"), why, time.time() - t0))
         return ""
@@ -30546,6 +30648,7 @@ def run_options_of(args, base=None):
 
 _OPT_EXAMPLES = {"package": "D:/src/PKG_A", "from-vs": "2008", "to-vs": "2022", "compat-llm": "3", "to-os": "Windows 10",   # (0.16.21) to-os: 없으면 WINVER 는 수동 검토
                  "build-error-files": "3000",                 # (0.16.22) 원본 컴파일 오류를 모으는 번역 단위 수의 상한(기본값)
+                 "hold-evidence-rounds": "1",                 # (0.19.5) 근거 보강 재질문 횟수(기본 1, 1~5)
                  "ask": ["WriteLog 호출에 줄 번호 인자(__LINE__)를 추가한다", "g_data 배열을 구조체 배열로 바꾼다"]}
 
 
@@ -30660,6 +30763,10 @@ def build_parser():
                    help="(0.16.22) 원본 컴파일 오류를 모으는 번역 단위(.cpp 등) 수의 상한. 원본을 대상 설정으로 한 번 컴파일해(cl /Zs) 고칠 수 있는 오류를 "
                         "sLLM 에 보내는 단계(--compat-llm 3 이고 컴파일러가 있을 때)가 이 수까지만 컴파일한다. 기본 3000(0.16.21 까지 300 고정). "
                         "0 이면 하지 않는다. 주지 않으면 서버 설정의 limits.build_error_files. 상한 밖의 번역 단위는 out/build_errors.md 에 수를 적는다")
+    r.add_argument("--hold-evidence-rounds", dest="hold_evidence_rounds", metavar="N", choices=["1", "2", "3", "4", "5"], default=None,
+                   help="(0.19.5) sLLM 이 근거 부족(HOLD)으로 답했을 때 도구가 코드에서 근거를 찾아 다시 묻는 횟수(1~5). "
+                        "기본 1(처음 요청 1회 + 근거 보강 1회, 모두 2회). 주지 않으면 서버 설정의 llm.hold_evidence_rounds. "
+                        "더 찾은 근거가 없거나, 정의를 다 준 뒤에도 작업 범위 밖(헤더·선언)을 고쳐야 한다고 확인되면 횟수가 남아도 멈춘다")
     r.add_argument("--post-check", dest="post_check", choices=["false", "true"], default=None,
                    help="수정 뒤 검사. 컴파일 검사를 할 수 없는 파일(컴파일러 없음, 원본이 헤더를 못 엶, 헤더 파일)의 수정 범위 모두를 sLLM 이 재검토한다. "
                         "false(기본): 하지 않는다. 컴파일할 수 있는 파일은 옵션과 관계없이 병합 결과를 미리 컴파일한다. "

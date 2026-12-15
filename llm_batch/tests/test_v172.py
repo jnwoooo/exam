@@ -111,28 +111,34 @@ check("키 거부(401): 멈춤, 사유에 키 확인 안내", code == V.EXIT_FAI
 m = Mock()
 code, done, log, sec, gate, rd = run("ok", m.url)
 m.close()
-check("모델 목록 응답: 연결 확인 통과, 모든 단계를 돎", code in (V.EXIT_OK, V.EXIT_REVIEW, V.EXIT_PENDING) and done[-1:] == ["S9"]
-      and "sLLM 연결 확인: %s (모델 목록 응답(모델 gemma4-31b 있음)" % m.url in log)
-check("모델 목록 응답: 연결 확인에 채팅을 쓰지 않음", not [s for s in m.seen if s[2] == PING])
+NEW = tuple(int(x) for x in V.VERSION.split(".")) >= (0, 19, 5)   # (0.19.5) 목록이 정상이어도 생성(짧은 채팅)을 확인하고 상태를 적는다
+if NEW:
+    check("모델 목록 응답: 생성까지 확인해 통과(상태 '생성 가능'), 모든 단계를 돎", code in (V.EXIT_OK, V.EXIT_REVIEW, V.EXIT_PENDING) and done[-1:] == ["S9"]
+          and "sLLM 연결 확인: %s ([생성 가능] 모델 목록: 정상(모델 gemma4-31b 있음). 생성(짧은 채팅): 성공" % m.url in log and (gate or {}).get("state") == "생성 가능")
+    check("모델 목록 응답: 생성 확인 채팅을 한 번 씀(0.19.5)", len([s for s in m.seen if s[2] == PING]) == 1)
+else:
+    check("모델 목록 응답: 연결 확인 통과, 모든 단계를 돎", code in (V.EXIT_OK, V.EXIT_REVIEW, V.EXIT_PENDING) and done[-1:] == ["S9"]
+          and "sLLM 연결 확인: %s (모델 목록 응답(모델 gemma4-31b 있음)" % m.url in log)
+    check("모델 목록 응답: 연결 확인에 채팅을 쓰지 않음", not [s for s in m.seen if s[2] == PING])
 
 # 5. 모델 목록이 없는 주소(404) + 채팅 응답: 짧은 채팅으로 확인하고 통과
 m = Mock(models=404)
 code, done, log, sec, gate, rd = run("ping", m.url)
 m.close()
 check("모델 목록 404 + 채팅 응답: 짧은 채팅 한 번으로 확인하고 통과", done[-1:] == ["S9"] and [s for s in m.seen if s[2] == PING]
-      and "짧은 채팅 응답 받음" in log)
+      and ("짧은 채팅 응답 받음" in log or "목록 없음(HTTP 404). 생성(짧은 채팅): 성공" in log))
 
 # 6. 모델 목록 404 + 채팅도 404(주소 경로가 틀림): 멈춤
 m = Mock(models=404, chat=404)
 code, done, log, sec, gate, rd = run("badpath", m.url)
 m.close()
-check("모델 목록 404 + 채팅 404(경로가 틀린 주소): 멈춤", code == V.EXIT_FAIL and done == [] and "짧은 채팅 실패" in log)
+check("모델 목록 404 + 채팅 404(경로가 틀린 주소): 멈춤", code == V.EXIT_FAIL and done == [] and ("짧은 채팅 실패" in log or "생성(짧은 채팅): 실패" in log))
 
 # 7. 목록에 설정한 모델이 없음: 멈추지 않고 설명만(별칭을 쓰는 중계 서버)
 m = Mock(ids=("other-model",))
 code, done, log, sec, gate, rd = run("alias", m.url)
 m.close()
-check("목록에 설정한 모델이 없음: 멈추지 않고 로그에 알림", done[-1:] == ["S9"] and "설정한 모델(gemma4-31b)이 목록에 없음" in log)
+check("목록에 설정한 모델이 없음: 생성되면 멈추지 않고 로그에 알림", done[-1:] == ["S9"] and ("설정한 모델(gemma4-31b)이 목록에 없음" in log or "모델 없음(설정 gemma4-31b" in log))
 
 # 8. 확인하지 않는 경우
 cp = closed_port_url()
