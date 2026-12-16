@@ -153,18 +153,36 @@ def ans_hold_then_fix(user):
     return "HOLD: pszBuf 는 함수 인자라 버퍼 크기를 알 수 없음"
 
 
-m = Mock(ans_hold_then_fix)
+NEW210 = tuple(int(x) for x in V.VERSION.split(".")) >= (0, 21, 0)   # (0.21.0) 포인터 인자를 쓰는 대상 줄은 부르는 곳의 근거를 처음 물음에 준다
+
+
+def ans_fix_when_seen(user):
+    """(0.21.0) 물음에 부르는 곳의 szLine[128] 이 있으면 바로 고친다"""
+    if not gets_line(user):
+        return "NO_CHANGE: 해당 없음"
+    return fix_block(user, 128) if "szLine[128]" in user else "HOLD: pszBuf 는 함수 인자라 버퍼 크기를 알 수 없음"
+
+
+m = Mock(ans_fix_when_seen if NEW210 else ans_hold_then_fix)
 ra = run("a", pkg, m)
 m.close()
 asked = [p for p in m.prompts if gets_line(p)]
-check("A1. HOLD 뒤 도구가 부르는 곳(Main2)에서 넘긴 버퍼의 선언(char szLine[128])을 찾아 한 번 더 물음",
-      len(asked) == 2 and "[근거 찾기: 도구가 코드에서 찾은 근거]" in asked[1] and "부르는 곳 Src/a.cpp:12" in asked[1]
-      and "인자 pszBuf <- szLine : 선언 char szLine[128]" in asked[1] and "근거 부족(HOLD)" in asked[1])
 e_ = [e for e in ra["edits"] if "gets_s(pszBuf, 128)" in (e["after"] or "")]
-check("A2. 그 뒤 받은 수정은 검토 대상이며 '근거 보강 후 수정' 으로 적힘(찾은 근거 요약 포함)",
-      len(e_) == 1 and e_[0]["review"] == 1 and "근거 보강 후 수정" in (e_[0]["note"] or "") and "szLine[128]" in (e_[0]["note"] or ""))
-check("A3. 보고서: 근거 찾기 통계(다시 물음 1, 그 뒤 고침 1)", "근거를 찾아 다시 물은 작업 1개(그 뒤 고친 것 1개" in ra["report"]
-      and ra["ev"].get("asked") == 1 and ra["ev"].get("fixed") == 1)
+if NEW210:
+    check("A1. 처음 물음의 참고에 부르는 곳(Main2)과 넘긴 버퍼의 선언(char szLine[128])이 있어 한 번에 고침(보류 뒤 다시 묻지 않아도 됨)",
+          len(asked) == 1 and "부르는 곳 Src/a.cpp:12" in asked[0] and "인자 pszBuf <- szLine : 선언 char szLine[128]" in asked[0]
+          and "[근거 찾기: 도구가 코드에서 찾은 근거]" not in asked[0])
+    check("A2. 그 수정은 검토 대상이며, 부르는 곳 근거로 새 크기 값(128)을 썼다고 메모에 적힘",
+          len(e_) == 1 and e_[0]["review"] == 1 and "부르는 곳 근거" in (e_[0]["note"] or "") and "128" in (e_[0]["note"] or ""))
+    check("A3. 근거 찾기 통계: 보류가 없었으므로 다시 물은 작업 0", not ra["ev"].get("asked") and not ra["ev"].get("fixed"))
+else:
+    check("A1. HOLD 뒤 도구가 부르는 곳(Main2)에서 넘긴 버퍼의 선언(char szLine[128])을 찾아 한 번 더 물음",
+          len(asked) == 2 and "[근거 찾기: 도구가 코드에서 찾은 근거]" in asked[1] and "부르는 곳 Src/a.cpp:12" in asked[1]
+          and "인자 pszBuf <- szLine : 선언 char szLine[128]" in asked[1] and "근거 부족(HOLD)" in asked[1])
+    check("A2. 그 뒤 받은 수정은 검토 대상이며 '근거 보강 후 수정' 으로 적힘(찾은 근거 요약 포함)",
+          len(e_) == 1 and e_[0]["review"] == 1 and "근거 보강 후 수정" in (e_[0]["note"] or "") and "szLine[128]" in (e_[0]["note"] or ""))
+    check("A3. 보고서: 근거 찾기 통계(다시 물음 1, 그 뒤 고침 1)", "근거를 찾아 다시 물은 작업 1개(그 뒤 고친 것 1개" in ra["report"]
+          and ra["ev"].get("asked") == 1 and ra["ev"].get("fixed") == 1)
 
 
 def ans_hold_always(user):
@@ -178,9 +196,14 @@ m = Mock(ans_hold_always)
 rb = run("b", pkg, m)
 m.close()
 nb = [i["note"] or "" for i in rb["issues"] if i["status"] == "manual"]
-check("A4. 근거를 주었는데도 HOLD 면 보류로 남기고, 찾은 근거를 메모에 적음(사람이 볼 근거)",
-      len([p for p in m.prompts if gets_line(p)]) == 2 and any(n.startswith("보류(근거 부족, 모델 판단): pszBuf") and "여전히 보류" in n
-                                                              and "szLine" in n for n in nb) and rb["ev"].get("still") == 1)
+if NEW210:                                                      # (0.21.0) 근거(부르는 곳)는 처음 물음에 이미 있다: 같은 근거로 다시 묻지 않고 그렇게 적는다
+    check("A4. 처음 물음에 근거를 주었는데도 HOLD 면 다시 묻지 않고 보류로 남기며, 이미 준 근거라고 메모에 적음",
+          len([p for p in m.prompts if gets_line(p)]) == 1 and any(n.startswith("보류(근거 부족, 모델 판단): pszBuf") and "이미 물음에 있어 다시 묻지 않음" in n
+                                                                  for n in nb))
+else:
+    check("A4. 근거를 주었는데도 HOLD 면 보류로 남기고, 찾은 근거를 메모에 적음(사람이 볼 근거)",
+          len([p for p in m.prompts if gets_line(p)]) == 2 and any(n.startswith("보류(근거 부족, 모델 판단): pszBuf") and "여전히 보류" in n
+                                                                  and "szLine" in n for n in nb) and rb["ev"].get("still") == 1)
 m = Mock(ans_hold_always)
 rc = run("c", pkg_alone, m)
 m.close()
@@ -207,9 +230,14 @@ def ans_nochg_lack(user):
 m = Mock(ans_nochg_lack)
 re_ = run("e", pkg, m)
 m.close()
-check("B1. NO_CHANGE 의 까닭이 근거 부족이면 보류로 읽고 근거 찾기를 한다(그 뒤 고친 수정은 검토 대상)",
-      len([p for p in m.prompts if gets_line(p)]) == 2 and any("gets_s(pszBuf, 128)" in (e["after"] or "") and "근거 보강 후 수정" in (e["note"] or "")
-                                                              for e in re_["edits"]) and re_["ev"].get("nochg_hold") == 1)
+if NEW210:                                                      # (0.21.0) 부르는 곳의 근거는 처음 물음에 있다: 보류로 읽되 새 근거가 없어 다시 묻지 않는다
+    check("B1. NO_CHANGE 의 까닭이 근거 부족이면 보류로 읽는다(근거는 처음 물음에 이미 있어 다시 묻지 않음)",
+          len([p for p in m.prompts if gets_line(p)]) == 1 and re_["ev"].get("nochg_hold") == 1
+          and any((i["note"] or "").startswith("보류(근거 부족, 모델 판단): NO_CHANGE 로 답했으나 까닭이 근거 부족") for i in re_["issues"]))
+else:
+    check("B1. NO_CHANGE 의 까닭이 근거 부족이면 보류로 읽고 근거 찾기를 한다(그 뒤 고친 수정은 검토 대상)",
+          len([p for p in m.prompts if gets_line(p)]) == 2 and any("gets_s(pszBuf, 128)" in (e["after"] or "") and "근거 보강 후 수정" in (e["note"] or "")
+                                                                  for e in re_["edits"]) and re_["ev"].get("nochg_hold") == 1)
 
 
 def ans_nochg_lack_always(user):

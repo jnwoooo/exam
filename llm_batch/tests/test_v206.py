@@ -189,8 +189,14 @@ try:
     iss = {r["line"]: r["note"] or "" for r in ctx.store.q("SELECT line, note FROM issues WHERE path='Src/a.cpp' AND rule_id='R-T3-CRT-SECURE-REST'")}
 finally:
     close(ctx)
-check("H4. 보류 사유가 모두 고친 대상의 것이면 남은 대상은 이어 묻지 않고 그 사유로 보류하지도 않음(고치지 않은 줄로 처리)",
-      len(STATE["seen"]) == 1 and "szA 는 헤더" not in iss.get(8, "") and not iss.get(8, "").startswith("보류("))
+NEW210 = tuple(int(x) for x in V.VERSION.split(".")) >= (0, 21, 0)
+if NEW210:                                                      # (0.21.0) 사유도 수정도 없이 빠진 대상은 그 대상만 한 번 더 묻는다(고친 대상의 사유는 넘기지 않는다)
+    check("H4. 보류 사유가 모두 고친 대상의 것이면 그 사유로 보류하지 않고, 빠진 대상만 한 번 더 물음(고친 대상의 사유는 넘기지 않음)",
+          len(STATE["seen"]) == 2 and "szA 는 헤더" not in STATE["seen"][1].split("[코드 조각]")[0].split("[이전 응답이 기각된 이유]")[-1]
+          and "szA 는 헤더" not in iss.get(8, "") and not iss.get(8, "").startswith("보류("))
+else:
+    check("H4. 보류 사유가 모두 고친 대상의 것이면 남은 대상은 이어 묻지 않고 그 사유로 보류하지도 않음(고치지 않은 줄로 처리)",
+          len(STATE["seen"]) == 1 and "szA 는 헤더" not in iss.get(8, "") and not iss.get(8, "").startswith("보류("))
 
 # ---------------------------------------------------------------- G. 분할 묶음·재처리·횟수
 pg = os.path.join(work, "pg")

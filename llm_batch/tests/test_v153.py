@@ -106,8 +106,14 @@ def ans1(user, k):
 m = Mock(ans1)
 code, out, log = run("w", pk, m, compat_llm=3, platform="x64", deprecated="suppress")
 m.srv.shutdown()
-check("프롬프트: [API 명세] 에 SetWindowLongPtr 와 _itoa_s 의 정식 꼴이 붙음",
-      any("[API 명세]" in p and "SetWindowLongPtr(HWND hWnd" in p and "_itoa_s(int value, char* buffer, size_t size, int radix)" in p for p in m.prompts))
+NEW210 = tuple(int(x) for x in V.VERSION.split(".")) >= (0, 21, 0)
+if NEW210:                                                      # (0.21.0) 규칙 작업의 명세는 대상 줄의 호출과 그 대체 함수만(대상이 아닌 줄 _itoa 의 명세는 붙이지 않는다)
+    check("프롬프트: [API 명세] 에 대상 줄의 SetWindowLongPtr 정식 꼴만 붙음(대상이 아닌 줄의 _itoa_s 는 붙이지 않음)",
+          any("[API 명세]" in p and "SetWindowLongPtr(HWND hWnd" in p for p in m.prompts)
+          and not any("_itoa_s(int value, char* buffer, size_t size, int radix)" in p for p in m.prompts))
+else:
+    check("프롬프트: [API 명세] 에 SetWindowLongPtr 와 _itoa_s 의 정식 꼴이 붙음",
+          any("[API 명세]" in p and "SetWindowLongPtr(HWND hWnd" in p and "_itoa_s(int value, char* buffer, size_t size, int radix)" in p for p in m.prompts))
 check("다른 규칙(R-T3-WINDOWLONG)의 작업에서 쓴 _itoa_s(buf, sizeof(buf), ...) 블록은 받지 않고(사유를 로그에), 창 함수의 블록은 받음",
       "_itoa_s(buf" not in out and "    _itoa(n, buf, 10);" in out and "SetWindowLongPtr(h, GWLP_USERDATA, 0);" in out
       and "명세와 맞지 않는 호출: _itoa_s" in log)

@@ -221,12 +221,21 @@ finally:
     srv.shutdown()
 check("D1. 처음 물음: 조각 안 선언 szBuf 의 크기 값을 [참고: 선언]에 붙임(예전에는 참고가 비었다)",
       len(q6) >= 1 and "szBuf 의 배열 크기 [BUFF_SIZE] = 256" in q6[0])
-check("D2. 기각 재질문: 사유 글만 바꾸지 않고 사유에 나온 인자(pDst)를 부르는 곳과 넘긴 배열의 크기 값을 붙임",
-      len(q5) >= 2 and "[근거 찾기: 기각 사유에 나온 이름의 정의·값]" in q5[1] and "인자 pDst <- szBuf" in q5[1] and "[BUFF_SIZE] = 256" in q5[1]
-      and "[근거 찾기: 기각 사유에 나온 이름의 정의·값]" not in q5[0])
+NEW210 = tuple(int(x) for x in V.VERSION.split(".")) >= (0, 21, 0)
+if NEW210:                                                      # (0.21.0) 대상 줄이 포인터 인자(pDst)를 쓰면 부르는 곳과 넘긴 배열의 크기 값을 처음 물음에 준다
+    check("D2. 처음 물음: 대상 줄의 포인터 인자(pDst)를 부르는 곳과 넘긴 배열의 크기 값을 참고에 붙임(기각 뒤에 같은 근거를 다시 붙이지 않음)",
+          len(q5) >= 2 and "인자 pDst <- szBuf" in q5[0] and "[BUFF_SIZE] = 256" in q5[0]
+          and q5[1].count("인자 pDst <- szBuf") == 1)
+else:
+    check("D2. 기각 재질문: 사유 글만 바꾸지 않고 사유에 나온 인자(pDst)를 부르는 곳과 넘긴 배열의 크기 값을 붙임",
+          len(q5) >= 2 and "[근거 찾기: 기각 사유에 나온 이름의 정의·값]" in q5[1] and "인자 pDst <- szBuf" in q5[1] and "[BUFF_SIZE] = 256" in q5[1]
+          and "[근거 찾기: 기각 사유에 나온 이름의 정의·값]" not in q5[0])
 check("D3. 보류(HOLD) 근거 찾기는 기각 재질문에 이미 준 부르는 곳을 다시 붙이지 않음(새 근거가 없으면 다시 묻지 않음)",
       len(q5) == 2 and n5 and "코드에서 더 찾은 근거 없음" in n5[0])
-check("D4. 보고서에 기각 재질문의 근거 보강 수", "기각 사유의 근거(정의·값)를 붙인 작업 1개" in rep5)
+if NEW210:                                                      # (0.21.0) 근거가 처음 물음에 있어 기각 뒤에 새로 붙인 근거가 없다
+    check("D4. 보고서: 기각 뒤에 새로 붙인 근거가 없으면 근거 보강 수를 세지 않음", "기각 사유의 근거(정의·값)를 붙인 작업" not in rep5)
+else:
+    check("D4. 보고서에 기각 재질문의 근거 보강 수", "기각 사유의 근거(정의·값)를 붙인 작업 1개" in rep5)
 check("D5. SEARCH 불일치 재질문: 대상 줄의 원문을 그대로 보여 줌",
       len(q6) >= 2 and "[수정 대상 줄]의 원문:" in q6[1] and "|     return (int)strlen(szBuf) + pPkt->nType + undefined_v + g_missing;" in q6[1])
 ev6 = q6[2].split("[근거 찾기: 도구가 코드에서 찾은 근거]", 1)[-1].split("[이전 응답이 기각된 이유]")[0] if len(q6) >= 3 else ""

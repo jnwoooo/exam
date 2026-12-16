@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+NEW210 = tuple(int(x) for x in V.VERSION.split(".")[:3]) >= (0, 21, 0)   # (0.21.0) 대상 줄과 관계없는 줄을 바꾼 블록은 받지 않는다
 import vtest_shim  # noqa: F401  (0.15.0) 옛 시험은 옛 기본값으로
 
 shutil.rmtree(work, ignore_errors=True)
@@ -351,6 +352,9 @@ int RunG(char* szOut)
             return "NO_CHANGE"
         if "검사에서 문제가 나왔다" in user:
             return block(ln, ln.replace('strcpy(szOut, "A");', 'strncpy(szOut, "A", 2);'))
+        if NEW210:                                            # (0.21.0) 대상 줄과 관계없는 줄(int len = 8;)을 바꾼 블록은 검사 전에 받지 않는다:
+            # 대상 줄만 바꾸되 뒤의 선언(int a2 = 2;)과 부딪히는 선언을 끼워 넣는다(오류는 두 수정 어느 쪽의 앞뒤 1줄도 아닌 11줄에 난다)
+            return block(ln, ln.replace('strcpy(szOut, "A");', 'strncpy(szOut, "A", 2); const char* a2 = "2";'))
         return block(l0 + "\n" + ln, l0.replace("int len = 8;", 'const char* len = "8";') + "\n" + ln.replace('strcpy(szOut, "A");', 'strncpy(szOut, "A", 2);'))   # len 의 타입을 바꾼다(뒤의 return 에서 오류)
     pkG = make_pkg("GG", (("Src/G.cpp", G_CPP),))
     keep = V.ISOLATE_MAX_COMPILES
