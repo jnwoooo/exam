@@ -35,6 +35,8 @@
     "task_max_lines": 150,
     "ref_decl": true,
     "ref_chars": 1500,
+    "ref_budget": "auto",
+    "ref_reserve_tokens": 2500,
     "new_name_check": "mark",
     "known_names": [],
     "decl_change_check": true,

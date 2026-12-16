@@ -540,8 +540,9 @@ check("sLLM 에 주는 필드 표: mes 파일의 물음에 mes 헤더의 정의�
       and "szAddr" not in var_p[0])
 ref_p = [p for p in mock.prompts if "strcpy(g_stPlc.szAddr, pSrc)" in p and "[참고: 선언]" in p]
 check("[참고: 선언]: plc 파일의 물음에 plc 헤더의 정의가 붙음(0.10.7 까지는 경로 순서로 처음인 mes 쪽 정의가 붙었다)",
-      ref_p and "TC_BODY 의 정의(plc/PlcDef.h. 같은 이름의 정의 2곳 가운데 이 파일이 include 하는 헤더의 정의)" in ref_p[0]
-      and "char szAddr[8];" in ref_p[0] and "szLot" not in ref_p[0].split("[코드 조각]")[0])
+      ref_p and ("TC_BODY 의 정의 (plc/PlcDef.h:6) (같은 이름의 정의 2곳 가운데 이 파일이 include 하는 헤더의 정의)" if tuple(int(x) for x in V.VERSION.split(".")) >= (0, 20, 0)
+                 else "TC_BODY 의 정의(plc/PlcDef.h. 같은 이름의 정의 2곳 가운데 이 파일이 include 하는 헤더의 정의)") in ref_p[0]   # (0.20.0) 정의의 파일:줄을 적는 꼴
+      and "char szAddr[8];" in " ".join(ref_p[0].split()) and "szLot" not in ref_p[0].split("[코드 조각]")[0])   # (0.20.0) 정의는 원문 들여쓰기 그대로 붙는다
 check("가리지 못하는 파일(어느 헤더도 include 하지 않음, 폴더도 다름): 어느 정의도 쓰지 않고 사유를 남김",
       not etc.count("pBody->") and "이 파일에서 보이는 것을 하나로 정하지 못함(mes/MesDef.h:6, plc/PlcDef.h:6)" in scan2)
 check("가리지 못해도 두 정의의 배치가 같으면(TC_TAIL) 그 배치로 바꿈", "memcpy(szCrc, pTail->szCrc, 2);" in etc and "memcpy(szEtx, pTail->szEtx, 3);" in etc

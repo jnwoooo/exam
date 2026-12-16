@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.19.9"
+VERSION = "0.20.0"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -468,7 +468,9 @@ DEFAULT_SERVER = {
         "task_max_targets": 8,       # 독립 수정: 작업 하나에 넣는 수정 지점의 최대 수. 0 이면 나누지 않는다(0.7.1 방식)
         "task_max_lines": 150,       # 독립 수정: 작업 하나의 첫 지점과 끝 지점 사이의 최대 줄 수. 0 이면 보지 않는다
         "ref_decl": True,            # 대상 줄에 쓰인 이름의 선언과 감싼 구문의 머리를 [참고]로 붙인다
-        "ref_chars": 1500,           # [참고: 선언]에 넣는 글자 수의 상한
+        "ref_chars": 1500,           # [참고: 선언]에 넣는 글자 수. (0.20.0) ref_budget 이 auto 면 바닥값(송신 토큰 여유가 더 크면 그만큼 넣는다), fixed 면 상한
+        "ref_budget": "auto",        # (0.20.0) auto: 작업마다 남는 송신 토큰(한도 - 출력 상한 - 서버 몫 - 여유 10% - 지금 물음 - ref_reserve_tokens)으로 참고 상한을 정한다 / fixed: ref_chars 그대로
+        "ref_reserve_tokens": 2500,  # (0.20.0) auto 일 때 재질문(기각 사유, 근거 찾기, 앞 조각 변경 내용)을 위해 남겨 두는 입력 토큰
         "new_name_check": "mark",    # 수정에 조각·패키지 어디에도 없는 이름이 생겼을 때: mark(검토 메모만) / reject(기각하고 다시 요청) / off
         "known_names": [],           # 새 이름 검사에서 아는 이름으로 칠 것(사내 공용 함수 등). 표준 C·CRT 의 흔한 이름은 내장돼 있다
         "scrt_raw_calls": [],        # --compat-llm 2 이상: 버퍼를 바이트 단위로 쓰는 자체 함수의 이름(예: SendPacket). 이 함수에 넘기는 버퍼는 보안 CRT 변환에서 뺀다
@@ -19482,6 +19484,14 @@ def _block_feedback(t, reasons, conflicts, held):
     """(0.15.5) 되묻기 안내: 걸린 블록의 사유, 겹친 블록의 줄과 그 줄의 요청, 받아 둔 블록"""
     ln = lambda p: bisect.bisect_right(t["ls1"], p)
     L = ["- " + r for r in reasons[:4]]
+    if any("원문과 일치하지 않음" in r for r in reasons):          # (0.20.0) SEARCH 불일치: 대상 줄의 원문을 그대로 보여 준다(같은 물음만 다시 보내지 않게)
+        src = []
+        for line, _i in (t.get("plan") or {}).get("members") or []:
+            lt = t["text1"][t["ls1"][line - 1]:(t["ls1"][line] - 1 if line < len(t["ls1"]) else len(t["text1"]))]
+            if lt.strip() and lt in (t.get("view") or "") and lt not in src:
+                src.append(lt)
+        if src:
+            L.append("- SEARCH 는 [코드 조각]의 글을 공백·들여쓰기까지 그대로 옮긴다. [수정 대상 줄]의 원문:\n" + "\n".join("    | " + x for x in src[:6]))
     for g in conflicts:
         a, b = ln(min(e["start"] for e in g)), ln(max(max(e["start"], e["end"] - 1) for e in g))
         reqs = list(OrderedDict.fromkeys("[%s] %s" % (i["rule_id"], (i["title"] or "")[:50])
@@ -19624,7 +19634,7 @@ def _sx_type_snippet(ctx, name, rel=None, limit=3600):
     e0, note = pick(short, rel)
     if e0 is None:
         return ""
-    out, seen, size = ["// %s%s\n%s" % (e0["rel"], note, body(e0))], {id(e0)}, 0   # 머리는 지금까지의 꼴(// 파일 (같은 이름의 정의 ...))
+    out, seen, size = ["// %s%s\n%s%s" % (e0["rel"], note, body(e0), ("\n" + _sx_layout_note(ctx, e0)) if e0.get("kind") in ("struct", "union") else "")], {id(e0)}, 0   # 머리는 지금까지의 꼴(// 파일 (같은 이름의 정의 ...)). (0.20.0) 묶음·배치 줄
     size = len(out[0])
     todo = [(e0, 1)]
     while todo:                                                # 중첩 타입(멤버의 타입)을 두 단계까지
@@ -19650,8 +19660,7 @@ def _sx_type_snippet(ctx, name, rel=None, limit=3600):
                 continue
             break
     full = "\n".join(out)
-    cap = max(limit + 200, min(len(out[0]), 8000))             # (0.19.4) 정의 본문 자체는 잘라 요약으로 만들지 않는다(8000자까지)
-    return full if len(full) <= cap else full[:cap] + "\n// (정의가 길어 %d자에서 잘랐다)" % cap
+    return _cap_lines(full, max(limit + 200, _DEF_MAX_CHARS))   # (0.20.0) 글자 위치가 아니라 줄 경계에서, 몇 줄을 뺐는지 적어 자른다
 
 
 def find_symbol_snippet(ctx, name, rel=None):
@@ -19660,7 +19669,7 @@ def find_symbol_snippet(ctx, name, rel=None):
     st = ctx.store
     short = name.split("::")[-1]
     esc = short.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")    # (0.14.4) LIKE 의 '_'·'%' 를 글자 그대로
-    rows = st.q("SELECT path, sig_start, end, name FROM functions WHERE name=? OR name LIKE ? ESCAPE '\\' LIMIT 50", (name, "%::" + esc))
+    rows = st.q("SELECT path, sig_start, body_start, end, name FROM functions WHERE name=? OR name LIKE ? ESCAPE '\\' LIMIT 50", (name, "%::" + esc))   # (0.20.0) 선언문을 자르려고 본문 시작도
     want = name if "::" in name else None                    # LIKE 는 대소문자를 가리지 않는다: 정확히 같은 이름만 남긴다
     rows = [r for r in rows if r["name"] == name or (r["name"].endswith("::" + short) and (want is None or r["name"].endswith(want)))]
     if "::" not in name:                                       # (0.19.3) 구조 분석이 확보한 구조체 정의를 먼저 쓴다(typedef struct {..} 이름; 전문과 중첩 타입)
@@ -19673,7 +19682,12 @@ def find_symbol_snippet(ctx, name, rel=None):
         if rel and len(rows) > 1:
             row = rows[_pick_by_file(ctx, rel, [r["path"] for r in rows])[0][0]]
         d = get_doc(ctx, row["path"])
-        return "// %s (함수 %s)\n%s" % (row["path"], row["name"], d.text[row["sig_start"]:min(row["end"], row["sig_start"] + 1500)])
+        full = d.text[row["sig_start"]:row["end"]]             # (0.20.0) 앞 1500자가 아니라 정의 전체 또는 정확한 선언문
+        n_ln = full.count("\n") + 1
+        if n_ln <= _DEF_FN_LINES:
+            return "// %s:%d (함수 %s 의 정의 전체, %d줄)\n%s" % (row["path"], d.line_of(row["sig_start"]), row["name"], n_ln, full)
+        head = d.text[row["sig_start"]:row["body_start"]].rstrip()
+        return "// %s:%d (함수 %s 의 선언. 본문 %d줄은 길어 넣지 않음)\n%s;" % (row["path"], d.line_of(row["sig_start"]), row["name"], n_ln, head)
     if not hits:
         return ""
     (p, pos), note = hits[0], ""
@@ -19681,7 +19695,20 @@ def find_symbol_snippet(ctx, name, rel=None):
         idx, basis = _pick_by_file(ctx, rel, [h[0] for h in hits]) if rel else (list(range(len(hits))), "")
         p, pos = hits[idx[0]]
         note = " (같은 이름의 정의 %d곳 가운데 %s)" % (len(hits), basis or "처음 것. 이 파일에서 보이는 것인지 확인하지 못함")
-    return "// %s%s\n%s" % (p, note, get_doc(ctx, p).text[pos:pos + 1200])
+    kind, txt, a = _def_span(ctx, p, pos)                      # (0.20.0) 찾은 위치부터 1200자가 아니라 정의 하나의 정확한 범위
+    if not kind:
+        return "// %s%s (정의의 끝을 찾지 못해 그 줄만 넣음)\n%s" % (p, note, get_doc(ctx, p).text[pos:].split("\n", 1)[0])
+    d = get_doc(ctx, p)
+    out = "// %s:%d%s\n%s" % (p, d.line_of(a), note, _cap_lines(txt))
+    if kind == "define":
+        val = _macro_ref_lines(ctx, rel or p, short)           # 객체 꼴 매크로: 값과 계산에 쓴 정의(파일:줄)
+        if val and " = " in val[0].split("(", 1)[0]:
+            out += "\n// 값: " + val[0][2:]
+    elif kind in ("struct", "union"):                         # 클래스는 배치를 계산하지 않는다(적지 않는다)
+        e = _sx_entry_at(ctx, p, d.line_of(a))
+        if e is not None:
+            out += "\n" + _sx_layout_note(ctx, e)             # 묶음(pack)과 배치
+    return out
 
 
 _NOT_FIXABLE = ("이 함수로 바꾸면 동작이나 문장의 구조가 달라진다", "반환값을 쓰거나", "포인터의 sizeof", "배열임을 확인하지 못했다",
@@ -19758,6 +19785,13 @@ def _need_decl_snippet(ctx, t, name):
     out = "// %s 의 선언(%s, %s)\n%s" % (name, kind_ko, t["path"], " ".join(str(r["text"]).split())[:400])
     if r.get("is_pointer") or r["kind"] == "param":
         out += "\n// %s 는 포인터(또는 함수 인자)다. 가리키는 버퍼의 크기(할당한 용량)는 이 선언으로 알 수 없다" % name
+    for dim in _decl_dims(str(r["text"]))[:4]:                 # (0.20.0) 배열 차원에 쓴 매크로의 값과 계산에 쓴 정의(파일:줄)
+        try:
+            ln = _const_ref(ctx, t["path"], dim, "%s 의 배열 크기" % name)
+        except Exception:
+            ln = ""
+        if ln:
+            out += "\n// " + ln[2:]
     return out
 
 
@@ -19862,20 +19896,24 @@ def _caller_sites(ctx, fname, limit=3, nargs=None, target=None):
     return out
 
 
-def _hold_evidence(ctx, t, reasons):
+def _hold_evidence(ctx, t, reasons, only_reasons=False):
     """(0.19.1) sLLM 이 근거 부족(HOLD)으로 답한 작업에 붙일 근거를 코드에서 찾는다. 돌려주는 값: (붙일 글, 찾은 근거 목록, 사람이 볼 요약 또는 찾아본 이름)
     찾는 것: (1) 보류 사유와 대상 줄에 나온 이름의 선언·정의(그 자리에서 보이는 선언, 타입·매크로·함수 정의)
              (2) 대상 줄이나 사유가 이 함수의 인자를 쓰면 이 함수를 부르는 곳(최대 3곳)과 그곳에서 넘긴 인자의 선언
     이미 조각·참고·추가 정의에 든 글은 다시 붙이지 않는다.
     (0.19.9) 근거 조각을 모두 모은 뒤 예산 안에서 차례로 넣는다. 누락 알림 자리(_EV_WARN_RES)를 먼저 떼어 두고, 넣지 못한 조각
     (호출자 근거, 정의)을 머리 바로 아래 [누락] 줄에 적는다. 그래서 본문이 잘려도 무엇이 빠졌는지 모델에게 가고,
-    작업 기록(ev_caller_over, ev_dropped)·찾은 근거·사람용 요약도 실제로 넣은 것과 같다."""
+    작업 기록(ev_caller_over, ev_dropped)·찾은 근거·사람용 요약도 실제로 넣은 것과 같다.
+    (0.20.0) 예산은 고정 8000자가 아니라 이 작업의 남는 송신 토큰이다(_ev_budget_tok. 8000자는 바닥값). 정의는 줄 경계에서만 자른다.
+      조각에 나온 이름인데 패키지에서 정의를 찾지 못한 것은 '찾지 못함' 으로 적는다(없다는 것도 근거다).
+      '앞서 준 것은 요약' 은 '{', '};' 같은 짧은 줄이 아니라 이름이 든 코드 줄로 견준다.
+      only_reasons: 기각 재질문에서 쓴다. 대상 줄이 아니라 기각 사유에 나온 이름만 찾는다(부르는 곳은 찾지 않는다)."""
     have = " ".join(" ".join(str(t.get(k) or "") for k in ("view", "refs_text", "extra", "prompt")).split())
     text1, ls1 = t["text1"], t["ls1"]
     tl = "\n".join(text1[ls1[l - 1]:(ls1[l] if l < len(ls1) else len(text1))] for l, _i in t["plan"]["members"])   # 대상 줄
     tl_code = mask_code(tl)[0]                                   # 대상 줄의 주석·문자열은 이름으로 보지 않는다
     names = []
-    for src_ in list(reasons) + [tl_code]:
+    for src_ in list(reasons) + ([] if only_reasons else [tl_code]):
         for w in re.findall(r"[A-Za-z_]\w+", src_):
             if w not in names and w not in _EV_SKIP:
                 names.append(w)
@@ -19883,27 +19921,35 @@ def _hold_evidence(ctx, t, reasons):
 
     def add(text, kind, name, key, briefs, other=False):
         items.append({"text": text, "kind": kind, "name": name, "key": key, "brief": list(briefs), "other": other})
-    try:
-        fixes = _ref_recheck(ctx, t)                           # (0.19.6) 처음 준 함수 참고를 다시 고른 결과와 견주어 틀린 것은 빼고 무효라고 적는다
+    try:                                                       # (0.20.0) 기각 근거(only_reasons)에서는 사유에 나온 이름만 본다(참고 정정·선언 대조는 보류 근거 찾기에서)
+        fixes = _ref_recheck(ctx, t) if not only_reasons else []   # (0.19.6) 처음 준 함수 참고를 다시 고른 결과와 견주어 틀린 것은 빼고 무효라고 적는다
     except Exception as e:
         LOG6.debug("작업 %s: 참고 다시 보기 실패(%s)" % (t.get("id"), e))
         fixes = []
     if fixes:
         add("// [참고 정정] 처음 물음의 [참고: 선언]에서 뺀 것(이 호출과 소속·인자 수가 맞지 않거나 하나로 정할 수 없다. 쓰지 않는다)\n" + "\n".join("// " + x for x in fixes),
             "fix", "참고 정정", "참고 정정 %d건" % len(fixes), ["참고 정정: " + "; ".join(fixes)[:120]])
+    view_code = mask_code(str(t.get("view") or ""))[0]
+    not_found = []                                             # (0.20.0) 조각에 나온 이름인데 패키지에서 정의를 찾지 못한 것
     for n in names[:10]:
         snip = _need_decl_snippet(ctx, t, n) or find_symbol_snippet(ctx, n, t.get("path"))
         if not snip:
+            if n not in _REF_SKIP and re.search(r"(?<!\w)%s(?!\w)" % re.escape(n), view_code) and not _const_index(ctx).get(n):
+                not_found.append(n)
             continue
+        mv = re.search(r"^// 값: .*?\(계산에 쓴 정의: (.+)\)\s*$", snip, re.M)
+        if mv and " ".join(mv.group(1).split()) in have:
+            continue                                           # (0.20.0) 매크로 값과 계산에 쓴 정의를 처음 물음의 참고에서 이미 줬다
         code = [" ".join(x.split()) for x in snip.split("\n") if x.strip() and not x.strip().startswith("//")]
         missing = [x for x in code if x not in have]           # (0.19.4) 첫 줄이 아니라 정의 본문 전체(모든 코드 줄)가 이미 있는가로 본다
         if code and not missing:
             continue                                           # 정의 전체를 이미 준 글
-        partial = bool(code) and len(missing) < len(code)      # 앞서 준 것은 선언 요약(일부 줄)이었다
+        sig = [x for x in code if len(x) >= 6 and re.search(r"[A-Za-z_]\w", x)]   # (0.20.0) '{', '};' 같은 짧은 줄은 견주지 않는다
+        partial = bool(sig) and any(x in have for x in sig) and any(x not in have for x in sig)   # 앞서 준 것은 선언 요약(일부 줄)이었다
         add(("// (앞서 준 것은 선언 요약이었다. 아래가 완전한 정의)\n" + snip) if partial else snip, "def", n, n,
             ["%s: %s%s" % (n, code[0][:80], " (완전한 정의, 앞서 준 것은 요약)" if partial else "")] if code else [],
             other=bool(snip.startswith("// ") and t.get("path") and not snip.startswith("// %s" % t["path"])))
-    for f_ in _task_fns(ctx, t):                               # (0.19.5) 대상 이슈가 속한 함수마다(중복 없이) 선언과 구현 머리를 견준다
+    for f_ in (_task_fns(ctx, t) if not only_reasons else []):   # (0.19.5) 대상 이슈가 속한 함수마다(중복 없이) 선언과 구현 머리를 견준다
         try:
             pair = _decl_impl_pair(ctx, t["plan"]["d"], f_)    # (0.19.4) 클래스 안의 선언과 구현 머리
         except Exception:
@@ -19912,6 +19958,9 @@ def _hold_evidence(ctx, t, reasons):
             mdp = re.search(r"^// 선언 ([^\s:]+):\d+", pair, re.M)
             add(pair, "pair", f_["name"], "선언·구현 " + f_["name"], ["%s: %s" % (f_["name"], pair.split("\n")[-1].replace("// ", "")[:100])],
                 other=bool(mdp and mdp.group(1) != t.get("path")))
+    if not_found:                                              # (0.20.0) 없다는 것도 근거다
+        add("// [찾지 못함] %s: 패키지의 소스·헤더에서 선언·정의(변수, 매크로, 타입, 함수)를 찾지 못했다. SDK·시스템 헤더의 이름이거나 선언되지 않은 이름일 수 있다"
+            % ", ".join(not_found), "missing", "찾지 못함", "찾지 못함: " + ", ".join(not_found), ["찾지 못함: " + ", ".join(not_found)[:100]])
     d0 = (t.get("plan") or {}).get("d")
     tfns = _task_fns(ctx, t) if d0 is not None else []
     over = []                                                  # (0.19.8) 부르는 곳을 넣지 못한 함수
@@ -19928,7 +19977,7 @@ def _hold_evidence(ctx, t, reasons):
         tl_f = "\n".join(text1[ls1[l - 1]:(ls1[l] if l < len(ls1) else len(text1))] for l, _i in t["plan"]["members"] if fa <= l <= fb)
         tl_f_code = mask_code(tl_f)[0] if tl_f else ""          # 이 함수 안의 대상 줄
         pnames = _fn_param_names(d0, f_)
-        used = [(k, p) for k, p in enumerate(pnames) if p and re.search(r"(?<!\w)%s(?!\w)" % re.escape(p), tl_f_code + " " + " ".join(reasons))]
+        used = [(k, p) for k, p in enumerate(pnames) if p and re.search(r"(?<!\w)%s(?!\w)" % re.escape(p), ("" if only_reasons else tl_f_code) + " " + " ".join(reasons))]   # (0.20.0) 기각 근거는 사유에 나온 인자만
         if not used:
             continue
         sites = _caller_sites(ctx, f_["name"], target={"path": t["path"], "sig_start": f_["sig_start"]})   # (0.19.8) 처음 물음의 참고와 같은 판별로, 이 정의를 부르는 곳만
@@ -19945,25 +19994,43 @@ def _hold_evidence(ctx, t, reasons):
                     except Exception:
                         dec = None
                 dtxt = " ".join(str((dec or {}).get("text") or "").split())[:160]
-                rows_.append("//   인자 %s <- %s%s" % (p, args[k][:60], (" : 선언 %s" % dtxt) if dtxt else " : 선언을 찾지 못함"))
+                szs = []
+                for dim in _decl_dims(dtxt)[:2]:                # (0.20.0) 넘긴 배열의 크기 값(계산에 쓴 정의와 파일:줄)
+                    r_ = _const_eval(ctx, rel, dim)
+                    szs.append(("[%s] = %d (%s)" % (dim, r_["value"], _const_steps_text(r_["steps"]))) if r_["value"] is not None
+                               else ("[%s] 값을 정하지 못함(%s)" % (dim, r_["why"])) if re.search(r"[A-Za-z_]", dim) else "")
+                szs = [x for x in szs if x]
+                rows_.append("//   인자 %s <- %s%s%s" % (p, args[k][:60], (" : 선언 %s" % dtxt) if dtxt else " : 선언을 찾지 못함",
+                                                    (" : 배열 크기 " + "; ".join(szs)) if szs else ""))
                 if dtxt:
                     br.append("%s <- %s(%s:%d) %s" % (p, args[k][:30], rel, ln, dtxt[:60]))
+            if " ".join("\n".join(rows_).split()) in have:
+                continue                                       # (0.20.0) 앞 차례(기각 근거 등)에 이미 준 부르는 곳
             add("\n".join(rows_), "caller", f_["name"], "%s:%d" % (rel, ln), br)
-    if not items and not over:
-        return "", [], names[:10]
+    if not over and all(it["kind"] == "missing" for it in items):
+        return "", [], names[:10]                              # (0.20.0) '찾지 못함' 만으로는 다시 묻지 않는다(새 근거가 없다)
     head = "[근거 찾기: 도구가 코드에서 찾은 근거]"
-    budget = _EV_TEXT_MAX - _EV_WARN_RES - len(head)           # (0.19.9) 누락 알림 자리를 먼저 뗀 본문 예산
+    llm = ctx.cfg["llm"]
+    tok = lambda x: count_tokens(llm, x + "\n")               # (0.20.0) 예산은 토큰으로 센다
+    total = _ev_budget_tok(ctx, t)
+    budget = total - tok("x" * _EV_WARN_RES) - tok(head)       # (0.19.9) 누락 알림 자리를 먼저 뗀 본문 예산
     body, used_n, dropped = [], 0, []
     found, brief = [], []
+    t["ev_budget"] = total                                     # (0.20.0) 이 차례의 근거 예산(토큰)
     for it in items:                                           # 모은 차례대로(정정 -> 정의 -> 선언·구현 -> 부르는 곳) 예산 안에서 넣는다
-        need = len(it["text"]) + 1
+        need = tok(it["text"])
         if used_n + need > budget:
             room = budget - used_n
-            if it["kind"] != "caller" and room > 800:          # 정의는 남은 자리만큼 앞부분을 넣고 잘랐다고 적는다
-                cut = it["text"][:room - 60] + "\n// (이 정의는 근거 글 상한으로 뒷부분을 잘랐다)"
+            if it["kind"] not in ("caller", "missing") and room > tok("x" * 800):   # 정의는 남은 자리만큼 줄 단위로 넣고 몇 줄을 뺐는지 적는다
+                lines_, keep = it["text"].split("\n"), []
+                for x in lines_:
+                    if tok("\n".join(keep + [x])) + tok("x" * 80) > room:
+                        break
+                    keep.append(x)
+                cut = "\n".join(keep) + "\n// (이 정의는 %d줄 가운데 앞 %d줄만 넣음. 나머지 %d줄은 근거 예산으로 뺌)" % (len(lines_), len(keep), len(lines_) - len(keep))
                 body.append(cut)
-                used_n += len(cut) + 1
-                dropped.append("%s 의 정의(뒷부분 잘림)" % it["name"])
+                used_n += tok(cut)
+                dropped.append("%s 의 정의(뒤 %d줄 뺌)" % (it["name"], len(lines_) - len(keep)))
                 found.append(it["key"])
                 brief.extend(it["brief"])
                 t["ev_full_other"] = t.get("ev_full_other") or it["other"]
@@ -19987,10 +20054,10 @@ def _hold_evidence(ctx, t, reasons):
         warn.append("호출자 근거 컨텍스트 초과: %s 의 부르는 곳(인자 근거)은 넣지 못함" % (", ".join(over[:6]) + (" 외 %d개" % (len(over) - 6) if len(over) > 6 else "")))
     if dropped:
         t["ev_dropped"] = list(dropped)
-        warn.append("근거 글 상한으로 빼거나 자른 것: %s" % (", ".join(dropped[:6]) + (" 외 %d개" % (len(dropped) - 6) if len(dropped) > 6 else "")))
+        warn.append("근거 예산으로 빼거나 자른 것: %s" % (", ".join(dropped[:6]) + (" 외 %d개" % (len(dropped) - 6) if len(dropped) > 6 else "")))
     wtxt = ""
     if warn:                                                   # (0.19.9) 머리 바로 아래 고정 자리: 본문보다 먼저 둔다
-        wtxt = ("// [누락] " + " / ".join(warn) + " (근거 글 상한 %d자, 함수 %d개까지)" % (_EV_TEXT_MAX, _EV_CALLER_FN_MAX))[:_EV_WARN_RES - 10]
+        wtxt = ("// [누락] " + " / ".join(warn) + " (근거 예산 %d토큰, 함수 %d개까지)" % (total, _EV_CALLER_FN_MAX))[:_EV_WARN_RES - 10]
         brief.insert(0, " / ".join(warn)[:200])
     if not body and not wtxt:
         return "", [], names[:10]
@@ -19999,7 +20066,20 @@ def _hold_evidence(ctx, t, reasons):
 
 
 _EV_WARN_RES = 600                                             # (0.19.9) 근거 글에서 누락 알림([누락] 줄)에 먼저 떼어 두는 자리(글자)
-_EV_TEXT_MAX = 8000                                            # (0.19.4) 근거 찾기 글의 상한(글자)
+_EV_TEXT_MAX = 8000                                            # (0.19.4) 근거 찾기 글의 상한(글자). (0.20.0) 바닥값: 송신 토큰 여유가 더 크면 그만큼 쓴다(_ev_budget_tok)
+_EV_FB_RESERVE = 700                                           # (0.20.0) 근거와 함께 바뀌는 안내(feedback)를 위해 남기는 토큰
+
+
+def _ev_budget_tok(ctx, t):
+    """(0.20.0) 근거 찾기 글에 쓸 토큰. 이 작업의 지금 물음(조각, 참고, 앞서 붙인 추가 정의)을 뺀 송신 토큰 여유다.
+    예전 상한(_EV_TEXT_MAX 글자)보다 작게 잡지는 않는다(한도를 넘으면 보내기 전 확인이 조각을 다시 계획한다)."""
+    llm = ctx.cfg["llm"]
+    floor = count_tokens(llm, "x" * _EV_TEXT_MAX)
+    try:
+        cur = count_tokens(llm, ctx.system_prompt + _task_prompt(ctx, dict(t, feedback="")))   # 지금 물음(안내는 새로 쓴다)
+    except Exception:
+        return floor
+    return max(floor, _room_tokens(ctx, cur, _EV_FB_RESERVE))
 _EV_CALLER_FN_MAX = 16                                         # (0.19.8) 부르는 곳을 찾는 함수 수의 안전 상한(작업의 대상 줄 상한 limits.task_max_targets 기본 8 보다 크다)
 
 
@@ -20130,6 +20210,57 @@ def _ev_counter(ctx):
     if stat is None:
         stat = ctx._ev_stat = collections.Counter()
     return stat
+
+
+_REJ_EV_NOTE = re.compile(r"^(?:수정 블록 기각|고칠 수 있는 결함으로 받지 않음)")   # (0.20.0) 근거를 붙여 다시 묻는 기각(겹침·형식·대상 줄 누락은 아니다)
+_EV_KEEP_KEYS = ("ev_dropped", "ev_caller_over", "ev_full_other", "ev_budget")   # 근거 찾기가 작업에 남기는 기록(기각 근거는 따로 둔다)
+
+
+def _reject_evidence(ctx, t):
+    """(0.20.0) 수정 블록을 기각해 다시 물을 때, 기각 사유에 나온 이름의 정의·값 가운데 아직 주지 않은 것을 [추가 정의]에 붙인다.
+    예전에는 사유 글만 바뀌고 조각·참고가 같은 물음을 다시 보냈다. 작업마다 한 번. 붙였으면 True(못 찾으면 사유만으로 다시 묻는다)"""
+    if t.get("rej_ev"):
+        return False
+    reasons = [x[2:] if x.startswith("- ") else x for x in (t.get("feedback") or "").split("\n")
+               if x.strip() and not x.startswith("    | ") and not x.startswith("- SEARCH 는 [코드 조각]")]   # 원문 줄 안내는 사유가 아니다
+    if not reasons:
+        return False
+    t["rej_ev"] = True
+    keep = {k: t.get(k) for k in _EV_KEEP_KEYS}               # 보류 근거 찾기의 기록과 섞지 않는다
+    try:
+        txt, found, _brief = _hold_evidence(ctx, t, reasons, only_reasons=True)
+    except Exception as e:
+        LOG6.debug("작업 %s: 기각 사유의 근거를 찾지 못함(%s)" % (t.get("id"), e))
+        txt, found = "", []
+    budget = t.get("ev_budget")
+    for k, v in keep.items():
+        if v is None:
+            t.pop(k, None)
+        else:
+            t[k] = v
+    if not txt:
+        return False
+    t["extra"] = (t["extra"] + "\n" + txt.replace("[근거 찾기: 도구가 코드에서 찾은 근거]", "[근거 찾기: 기각 사유에 나온 이름의 정의·값]", 1)).strip()
+    t["feedback"] = (t.get("feedback") or "") + "\n- 기각 사유에 나온 이름의 정의·값을 [추가 정의]의 [근거 찾기]에 붙였다. 그 근거를 보고 다시 고친다."
+    t["rej_ev_names"] = list(found)
+    _ev_counter(ctx)["rej"] += 1
+    LOG6.info("%s: 작업 %d 의 기각 재질문에 기각 사유의 근거(%s)를 붙입니다" % (t["path"], t["id"], ", ".join(found)[:160]))
+    LOG6.trace("C49", "기각근거 작업=%d 찾은것=%s 예산=%s" % (t["id"], ",".join(found)[:200], budget))
+    return True
+
+
+def _fit_extra(ctx, t, txt, what="정의"):
+    """(0.20.0) [추가 정의]에 붙일 글이 이 작업의 남는 송신 토큰을 넘으면 줄 경계에서 자르고 몇 줄을 뺐는지 적는다"""
+    room = _ev_budget_tok(ctx, t)
+    llm = ctx.cfg["llm"]
+    if count_tokens(llm, txt) <= room:
+        return txt
+    lines_, keep = txt.split("\n"), []
+    for x in lines_:
+        if count_tokens(llm, "\n".join(keep + [x])) + 40 > room:
+            break
+        keep.append(x)
+    return "\n".join(keep) + "\n// (%s가 %d줄이라 앞 %d줄만 넣음. 나머지 %d줄은 송신 토큰 한도로 뺌)" % (what, len(lines_), len(keep), len(lines_) - len(keep))
 
 
 def _hold_evidence_round(ctx, t, holds):
@@ -21980,6 +22111,242 @@ _MEMBER_DECL = (r"(?m)(?:^|(?<=[{;}])|(?<=\bpublic:)|(?<=\bprivate:)|(?<=\bprote
                 r"[A-Za-z_][\w:<>, \t\*&]*?[\s\*&]%s[ \t]*((?:\[[^\]\n]*\])*)[ \t]*(?:=[^;]*|\{[^;]*\})?;")
 
 
+# ---- (0.20.0) 근거 전달: 상수 값 계산(어느 파일의 정의를 골랐는지 함께), 정의의 정확한 범위, 송신 토큰 여유로 정하는 근거 예산
+_CE_DEPTH = 8                                                  # (0.20.0) 매크로 값을 따라가는 깊이 상한
+_CE_CAST = re.compile(r"\(\s*(?:const\s+)?(?:(?:unsigned|signed)\s+)?(?:char|short|int|long(?:\s+long)?|size_t|BYTE|WORD|DWORD|UINT|INT|LONG|ULONG|USHORT|UCHAR)\s*\)")   # 정수 형변환(값을 바꾸지 않는 꼴로 본다)
+_DEF_MAX_CHARS = 12000                                         # (0.20.0) 정의 하나의 안전 상한(넘으면 줄 경계에서 자르고 몇 줄을 뺐는지 적는다)
+_DEF_FN_LINES = 60                                             # (0.20.0) 함수 정의 전체를 주는 줄 수 상한(넘으면 정확한 선언문만)
+
+
+def _const_index(ctx):
+    """(0.20.0) 패키지의 정수 상수 후보 색인(한 번 만든다). 돌려주는 값: {이름: [항목]}
+    항목: {"rel": 파일, "line": 줄, "a"·"b": 원문 범위, "kind": define(객체 꼴)|fdefine(함수 꼴)|enum, "body": 값의 식}
+    #define 은 그 줄과 역슬래시로 이어진 줄만 본다. 열거형 항목에서 값을 쓰지 않은 것은 '앞 항목 + 1' 식으로 담는다(0 부터)."""
+    c = getattr(ctx, "_c_index", None)                         # 실행마다 한 번 만든다
+    if c is not None:
+        return c
+    idx = {}
+    rx = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)(\([^)\n]*\))?((?:[^\n\\]|\\\r?\n|\\.)*)", re.M)   # _sx_defines 와 같은 꼴
+    for r in ctx.store.q("SELECT path FROM files WHERE kind='source' ORDER BY path"):
+        try:
+            d = get_doc(ctx, r["path"])
+        except Exception:
+            continue                                           # 읽지 못한 파일은 건너뛴다
+        if not d.ok:
+            continue
+        if "define" in d.code:
+            for m in rx.finditer(d.code):
+                body = _strip_comments(d.text[m.start(3):m.end(3)])   # 주석을 지운 본문
+                body = " ".join(re.sub(r"\\\r?\n", " ", body).split())   # 줄 이음을 이어 붙인다
+                idx.setdefault(m.group(1), []).append({"rel": r["path"], "line": d.line_of(m.start()), "a": m.start(), "b": m.end(),
+                                                       "kind": "fdefine" if m.group(2) else "define", "body": body})
+        if "enum" in d.code:
+            for m in re.finditer(r"\benum\b[^{;]*\{([^{}]*)\}", d.code):
+                prev, off = None, m.start(1)                   # 앞 항목의 이름, 지금 항목의 시작 위치
+                for item in m.group(1).split(","):
+                    im = re.match(r"\s*([A-Za-z_]\w*)\s*(?:=\s*(\S.*?))?\s*$", item, re.S)
+                    if im:
+                        expr = " ".join(im.group(2).split()) if im.group(2) else ("0" if prev is None else "%s + 1" % prev)   # 값이 없으면 앞 항목 + 1
+                        p = off + im.start(1)
+                        idx.setdefault(im.group(1), []).append({"rel": r["path"], "line": d.line_of(p), "a": p, "b": off + len(item),
+                                                                "kind": "enum", "body": expr})
+                        prev = im.group(1)
+                    off += len(item) + 1                       # 쉼표 한 글자
+    ctx._c_index = idx
+    return idx
+
+
+def _const_eval(ctx, rel, expr, _depth=0, _stack=()):
+    """(0.20.0) 정수 상수식 expr 의 값을 파일 rel 에서 보이는 #define·열거형으로 계산한다. 계산은 const_value 로 한다(eval 을 쓰지 않는다).
+    돌려주는 값: {"value": 정수 또는 None, "steps": [(이름, 식, 파일, 줄, 값)], "why": 값을 정하지 못한 까닭}
+    같은 이름의 정의가 여럿이면 rel 에서 보이는 것을 고르고(_pick_by_file), 그래도 식이 서로 다르면 정하지 않는다(조건부 컴파일일 수 있다).
+    매크로 본문의 이름도 쓰는 곳(rel)에서 본다(전처리기는 쓰는 곳에서 펼친다)."""
+    src = _CE_CAST.sub(" ", expr or "")                         # 정수 형변환은 뺀다
+    src = re.sub(r"\b(0[xX][0-9a-fA-F]+|\d+)[uUlL]+\b", r"\1", src)   # 정수 접미사
+    steps, vals, why = [], {}, ""
+    names = list(OrderedDict.fromkeys(re.findall(r"(?<![\w.])[A-Za-z_]\w*", re.sub(r"\b0[xX][0-9a-fA-F]+\b", " ", src))))
+    for nm in names:
+        if nm in _SCRT_SIZES:                                  # 널리 쓰이는 SDK 상수(MAX_PATH 등)
+            vals[nm] = _SCRT_SIZES[nm]
+            steps.append((nm, str(_SCRT_SIZES[nm]), "(SDK 상수)", 0, vals[nm]))
+            continue
+        if nm in _stack:
+            why = "%s 의 정의가 자기 자신을 따라간다(순환)" % nm
+            break
+        if _depth >= _CE_DEPTH:
+            why = "매크로를 %d단계 넘게 따라가야 해 멈춤" % _CE_DEPTH
+            break
+        es_all = _const_index(ctx).get(nm) or []
+        es = [e for e in es_all if e["kind"] in ("define", "enum")]
+        if not es:
+            why = ("%s 는 함수 꼴 매크로라 값으로 계산하지 않음" % nm) if es_all else ("%s 의 정의를 패키지에서 찾지 못함(SDK·시스템 헤더의 이름일 수 있다)" % nm)
+            break
+        if len(es) > 1 and rel:
+            idx, _b = _pick_by_file(ctx, rel, [e["rel"] for e in es])   # 쓰는 파일에서 보이는 정의
+            es = [es[k] for k in idx]
+        if len({e["body"] for e in es}) > 1:
+            why = "%s 의 정의가 %d곳(%s)에서 서로 달라 하나로 정하지 못함(조건부 컴파일일 수 있다)" % (
+                nm, len(es), ", ".join("%s:%d" % (e["rel"], e["line"]) for e in es[:4]))
+            break
+        e = es[0]
+        sub = _const_eval(ctx, rel, e["body"], _depth + 1, _stack + (nm,))   # 본문을 따라간다
+        steps.append((nm, e["body"], e["rel"], e["line"], sub["value"]))
+        steps.extend(sub["steps"])
+        if sub["value"] is None:
+            why = sub["why"] or ("%s = %s 을 계산하지 못함" % (nm, e["body"]))
+            break
+        vals[nm] = sub["value"]
+    v = None if why else const_value(src, vals)               # 이름의 값을 넣어 식을 계산한다
+    if v is None and not why:
+        why = "식 %s 을 계산하지 못함(정수, 이름, + - * / 와 괄호만 계산한다)" % " ".join(str(expr).split())[:80]
+    return {"value": v, "steps": steps, "why": why}
+
+
+def _const_steps_text(steps):
+    """(0.20.0) 값 계산에 쓴 정의 목록의 글: 'BUFF_SIZE = (HDR_LEN + BODY_LEN) Inc/conf.h:5, HDR_LEN = 16 Inc/conf.h:3'"""
+    out, seen = [], set()
+    for nm, body, rel, line, _v in steps:
+        if nm in seen:
+            continue                                           # 같은 이름은 한 번만
+        seen.add(nm)
+        out.append("%s = %s %s" % (nm, body, ("%s:%d" % (rel, line)) if line else rel))
+    return ", ".join(out)
+
+
+def _const_ref(ctx, rel, expr, label):
+    """(0.20.0) 참고·근거에 넣는 상수 값 한 줄. 식에 이름이 없으면(숫자뿐) 빈 글.
+    예: '- szBuf 의 배열 크기 [BUFF_SIZE] = 256 (계산에 쓴 정의: BUFF_SIZE = (HDR_LEN + BODY_LEN) Inc/conf.h:5, HDR_LEN = 16 Inc/conf.h:3, ...)'"""
+    if not re.search(r"[A-Za-z_]", re.sub(r"\b0[xX][0-9a-fA-F]+\b|\b\d+[uUlL]*\b", " ", expr or "")):
+        return ""                                              # 숫자만 있는 식은 이미 보인다
+    try:
+        r = _const_eval(ctx, rel, expr)
+    except Exception as e:                                     # 계산 실패는 근거가 없다는 뜻으로 적는다
+        r = {"value": None, "steps": [], "why": "계산 중 오류(%s)" % type(e).__name__}
+    st_ = _const_steps_text(r["steps"])
+    if r["value"] is not None:
+        return "- %s [%s] = %d (계산에 쓴 정의: %s)" % (label, " ".join(expr.split()), r["value"], st_ or "-")
+    return "- %s [%s]: 값을 정하지 못함(%s)%s. 값을 추측하지 않는다" % (label, " ".join(expr.split()), r["why"], (" (찾은 정의: %s)" % st_) if st_ else "")
+
+
+def _decl_dims(decl_text):
+    """(0.20.0) 선언 글의 배열 차원 식 목록(초기값 앞까지). 'char sz[A][B + 1] = ...' -> ['A', 'B + 1']"""
+    head = re.split(r"=", decl_text or "", 1)[0]
+    return [x.strip() for x in re.findall(r"\[([^\[\]]*)\]", head) if x.strip()]
+
+
+def _def_span(ctx, rel, pos):
+    """(0.20.0) 파일 rel 에서 위치 pos(정의가 시작하는 줄 안)의 정의 하나를 정확한 범위로 돌려준다. 돌려주는 값: (갈래, 글, 시작 위치) 또는 ("", "", -1)
+    #define: 그 줄과 역슬래시로 이어진 줄만 / 본문 없는 typedef·앞선 선언: ';' 까지 / struct·class·union·enum: 짝 중괄호와 꼬리 이름의 ';' 까지.
+    앞에서부터 임의의 글자 수로 자르지 않는다(뒤따르는 다른 정의를 붙이지 않는다)."""
+    d = get_doc(ctx, rel)
+    a = d.text.rfind("\n", 0, pos) + 1                         # 정의가 있는 줄의 처음
+    m = re.match(r"[ \t]*#[ \t]*define\b(?:[^\n\\]|\\\r?\n|\\.)*", d.code[a:])
+    if m:
+        return "define", d.text[a:a + m.end()].rstrip(), a
+    s = d.struct
+    k_semi, k_open = s.find(";", pos), s.find("{", pos)
+    if k_open < 0 or (0 <= k_semi < k_open):                   # 본문이 없다: 문장 끝까지
+        if k_semi < 0:
+            return "", "", -1
+        return ("typedef" if re.match(r"\s*typedef\b", s[a:k_semi]) else "decl"), d.text[a:k_semi + 1].rstrip(), a
+    cl = _match_fwd(s, k_open, "{", "}", 2000000)              # 짝 중괄호
+    if cl < 0:
+        return "", "", -1
+    tm = re.match(r"[^;{}()]*;", s[cl + 1:cl + 300])           # 꼬리 이름과 ';'
+    b = cl + 1 + (tm.end() if tm else 0)
+    kw = re.search(r"\b(struct|class|union|enum)\b", s[a:k_open])
+    return (kw.group(1) if kw else "block"), d.text[a:b].rstrip(), a
+
+
+def _cap_lines(txt, cap=_DEF_MAX_CHARS, what="정의"):
+    """(0.20.0) 글이 cap 글자를 넘으면 줄 경계에서 자르고 몇 줄 가운데 몇 줄을 넣었는지 적는다(앞부분을 정의 전체처럼 주지 않는다)"""
+    if len(txt) <= cap:
+        return txt
+    lines = txt.split("\n")
+    keep, n = [], 0
+    for x in lines:
+        if n + len(x) + 1 > cap:
+            break
+        keep.append(x)
+        n += len(x) + 1
+    return "\n".join(keep) + "\n// (%s가 %d줄로 길어 앞 %d줄까지만 넣음. 나머지 %d줄은 뺌)" % (what, len(lines), len(keep), len(lines) - len(keep))
+
+
+def _sx_layout_note(ctx, e):
+    """(0.20.0) 구조체 정의 항목 e 의 묶음(#pragma pack)과 배치 한 줄. 크기·오프셋을 판단할 때의 근거다"""
+    pk = ("#pragma pack(%d) 안" % e["pack"]) if e.get("pack") else "#pragma pack 지정 없음(기본 정렬)"
+    try:
+        _sx_layout(e, ctx, _sx_structs(ctx), _sx_consts(ctx))  # 이미 계산했으면 그대로 쓴다
+    except Exception as ex:
+        return "// 배치: %s. 크기·오프셋을 계산하지 못함(%s)" % (pk, type(ex).__name__)
+    if e.get("ok"):
+        ns = e.get("nodes") or []
+        fl = ", ".join("%s@%d+%d" % (x["path"], x["off"], x["size"]) for x in ns[:24]) + (" 외 %d개" % (len(ns) - 24) if len(ns) > 24 else "")
+        return "// 배치: %s, 크기 %d바이트. 필드(이름@오프셋+크기): %s" % (pk, e["size"], fl)
+    out = "// 배치: %s. 도구가 크기·오프셋을 확정하지 못함(%s). 오프셋을 추측하지 않는다" % (pk, e.get("why") or "까닭 모름")
+    dl = []
+    for m in e.get("mem") or []:                               # 멤버 배열 크기에 쓴 매크로의 값(배치 계산과 따로, 근거로만 적는다)
+        for dim in m.get("dims") or []:
+            if len(dl) < 6:
+                ln = _const_ref(ctx, e["rel"], dim, "멤버 %s 의 배열 크기" % (m.get("name") or "?"))
+                if ln:
+                    dl.append("// " + ln[2:])
+    return "\n".join([out] + dl)
+
+
+def _sx_entry_at(ctx, rel, line):
+    """(0.20.0) 파일 rel 의 line 줄에서 시작하는 구조체 정의 항목(구조 분석의 것). 바깥 정의를 먼저 본다. 없으면 None"""
+    try:
+        hit = [e for e in _sx_structs(ctx).get("all", []) or [] if e["rel"] == rel and e["line"] == line]
+        if not hit:
+            hit = [e for es in _sx_structs(ctx)["defs"].values() for e in es if e["rel"] == rel and e["line"] == line]
+    except Exception:
+        return None
+    hit.sort(key=lambda e: e.get("outer") is not None)         # 바깥 정의 먼저
+    return hit[0] if hit else None
+
+
+def _macro_ref_lines(ctx, rel, name, label=""):
+    """(0.20.0) 매크로 이름 하나의 참고 줄: 객체 꼴이면 값(계산한 정의와 그 파일:줄), 값이 정수가 아니면 #define 원문(이어진 줄까지).
+    돌려주는 값: 줄 목록(못 찾으면 빈 목록)"""
+    es = _const_index(ctx).get(name) or []
+    if not es:
+        return []
+    if len(es) > 1:
+        idx, _b = _pick_by_file(ctx, rel, [e["rel"] for e in es])
+        es = [es[k] for k in idx]
+    if any(e["kind"] == "define" for e in es) or any(e["kind"] == "enum" for e in es):
+        r = _const_eval(ctx, rel, name)
+        if r["value"] is not None:
+            return ["- %s = %d (%s계산에 쓴 정의: %s)" % (name, r["value"], label, _const_steps_text(r["steps"]))]
+    out = []
+    for e in es[:2]:                                           # 정수가 아닌 매크로(문자열, 함수 꼴 등): 정의 원문 그대로
+        if e["kind"] == "enum":
+            continue
+        txt = get_doc(ctx, e["rel"]).text[e["a"]:e["b"]].rstrip()
+        out.append("- %s 의 정의(%s:%d): %s" % (name, e["rel"], e["line"], _cap_lines(txt, 1200, "매크로")))
+    if len(es) > 2:
+        out.append("- %s: 같은 이름의 정의가 %d곳이라 앞 2곳만 적음" % (name, len(es)))
+    return out
+
+
+def _room_tokens(ctx, used_tok, reserve_tok=0):
+    """(0.20.0) 한 요청에서 지금 물음(used_tok, count_tokens 값) 말고 더 넣을 수 있는 입력 토큰. fits_limit 과 같은 계산(여유 10%, 출력 상한, 서버 몫)"""
+    llm = ctx.cfg["llm"]
+    room = int(llm["max_total_tokens"]) - int(llm["max_output_tokens"]) - overhead_tokens(llm)
+    return max(0, int(room / 1.1) - int(used_tok) - int(reserve_tok))
+
+
+def _tok_chars(ctx, tok):
+    """(0.20.0) 토큰 수를 근거 글의 글자 수로 바꾼다. 코드와 한글 설명이 섞인 글을 보고 글자당 토큰을 넉넉히 잡는다(2.2자/토큰, 보정 비율 반영)"""
+    return int(max(0, tok) * 2.2 / max(0.1, float(ctx.cfg["llm"].get("_ratio", 1.0) or 1.0)))
+
+
+def ref_budget_auto(ctx):
+    """(0.20.0) 처음 물음의 [참고: 선언] 상한을 송신 토큰 여유로 정하는가(limits.ref_budget: auto 기본, fixed 면 ref_chars 그대로)"""
+    return str((ctx.cfg.get("limits") or {}).get("ref_budget", "auto") or "auto").strip().lower() != "fixed"
+
+
 def _snippet_cached(ctx, name, rel=None):
     """find_symbol_snippet 의 결과를 이름별로 기억해 둔다(같은 이름을 작업마다 다시 찾지 않게).
     정의가 여러 파일에 있는 이름은 묻는 파일(rel)마다 따로 기억한다(파일마다 보이는 정의가 다르다)."""
@@ -22089,20 +22456,23 @@ def lookup_decl(ctx, rel, struct, pos, name, big=()):
 
 def _decl_refs(ctx, rel, struct1, text1, ls1, big, members, a, b, limit):
     """대상 줄에 쓰인 이름의 선언 가운데 조각(a~b) 밖에 있는 것을 [참고: 선언]의 줄 목록으로 만든다.
-    변수는 선언 문장을, 함수는 머리글 한 줄을, 타입·매크로는 정의 앞부분을 붙인다. 합계 limit 글자까지만 넣는다."""
-    out, seen, used = [], set(), 0
+    변수는 선언 문장을, 함수는 머리글 한 줄을, 타입·매크로는 정의를 붙인다. 합계 limit 글자까지만 넣는다.
+    (0.20.0) '선언 중복' 과 '선언 의존 정보' 를 나눈다: 선언이 조각 안에 있으면 선언 줄만 다시 붙이지 않고, 그 선언이 기대는 것
+      (배열 차원·초기값에 쓴 매크로의 값, 타입의 정의)은 따로 붙인다. 매크로 값에는 계산에 쓴 정의의 파일:줄을 함께 적는다(_const_ref).
+      타입·매크로는 정의의 정확한 범위로 붙인다(앞부분을 잘라 붙이지 않는다. 길면 필드 목록으로 줄이고 그렇다고 적는다).
+      넣는 차례: 대상 줄의 직접 의존(선언, 배열 크기 값, 타입 정의, 호출 함수의 선언) -> 선언·구현 대조 -> 넓은 정의(클래스 전체).
+      limit 안에 넣지 못한 것은 마지막 줄에 이름을 적는다."""
+    items, seen = [], set()                                    # (0.20.0) 모아서 차례대로 넣는다: {"pri", "text", "alt", "name"}
     kind_ko = {"local": "지역 변수", "param": "함수 인자", "member": "멤버", "global": "전역", "candidates": "후보"}
 
-    def add(line):
-        nonlocal used
-        if used + len(line) > limit:
-            return False
-        out.append(line)
-        used += len(line)
+    def add(line, pri=0, name="", alt=""):
+        """참고 한 줄(여러 줄일 수 있다)을 모은다. pri 가 작을수록 먼저 넣는다. alt 는 자리가 모자랄 때 대신 넣는 짧은 글"""
+        if line and all(line != x["text"] for x in items):
+            items.append({"pri": pri, "text": line, "alt": alt, "name": name})
         return True
 
     def type_ref(decl_text, name):
-        """선언의 타입 이름이 구조체나 typedef 면 그 정의의 앞부분도 붙인다(멤버의 크기를 알 수 있게)."""
+        """선언의 타입 이름이 구조체나 typedef 면 그 정의를 붙인다(멤버의 크기를 알 수 있게). (0.20.0) 정확한 범위와 묶음·배치, 길면 필드 목록"""
         m = re.match(r"(?:(?:const|static|unsigned|signed|struct|volatile|extern)\s+)*([A-Za-z_]\w*)", decl_text)
         tname = m.group(1) if m else ""
         if tname and tname not in _REF_SKIP and tname != name and tname not in seen:
@@ -22117,20 +22487,51 @@ def _decl_refs(ctx, rel, struct1, text1, ls1, big, members, a, b, limit):
                 texts = {" ".join(get_doc(ctx, hits[i][0]).struct[hits[i][1]:hits[i][2]].split()) for i in idx}
                 if len(idx) > 1 and len(texts) > 1:            # 가리지 못했다: 다른 쪽 정의를 붙이면 틀린 필드로 고치게 된다. 붙이지 않는다
                     add("- %s 의 정의: 같은 이름의 정의가 %d곳(%s)에 있고 이 파일에서 보이는 것을 정하지 못해 붙이지 않는다. 필드의 이름과 크기를 추측하지 않는다"
-                        % (tname, len(hits), ", ".join(sorted({h[0] for h in hits}))[:160]))
+                        % (tname, len(hits), ", ".join(sorted({h[0] for h in hits}))[:160]), 0, tname)
                     return
-                hit, tag = hits[idx[0]], "(%s. 같은 이름의 정의 %d곳 가운데 %s)" % (hits[idx[0]][0], len(hits), basis or "글이 같은 것")
-            if hit:                                            # 구조체 본문을 그대로(남은 자리가 넉넉하면 480자, 아니면 300자까지)
+                hit, tag = hits[idx[0]], " (같은 이름의 정의 %d곳 가운데 %s)" % (len(hits), basis or "글이 같은 것")
+            if hit:                                            # (0.20.0) 구조체 본문을 정확한 범위로(480/300자에서 자르지 않는다)
+                kind, txt, ta = _def_span(ctx, hit[0], hit[3])
+                if not kind:
+                    return
                 dd = get_doc(ctx, hit[0])
-                sc = dd.struct.find(";", hit[2])
-                body = " ".join(dd.text[hit[3]:(sc + 1 if 0 <= sc - hit[2] < 200 else hit[2])].split())
-                n_cut = 480 if (limit - used) > 600 else 300
-                add("- %s 의 정의%s: %s" % (tname, tag, body[:n_cut] + (" ...(뒤 생략)" if len(body) > n_cut else "")))
+                e = _sx_entry_at(ctx, hit[0], dd.line_of(ta))
+                lay = ("\n" + _sx_layout_note(ctx, e)) if e is not None and kind in ("struct", "union") else ""
+                body_ = _cap_lines(txt) + lay
+                if e is not None and kind in ("struct", "union"):   # 멤버의 타입이 구조체면 그 정의도(중첩 타입, 두 단계까지)
+                    sn = _sx_type_snippet(ctx, tname, rel)
+                    if sn and sn.split("\n", 1)[-1].startswith(txt.split("\n", 1)[0]):
+                        body_ = sn.split("\n", 1)[-1]          # 첫 줄(// 파일)은 머리에 이미 적었다
+                full = "- %s 의 정의 (%s:%d)%s:\n%s" % (tname, hit[0], dd.line_of(ta), tag, body_)
+                fl = "; ".join(("%s %s%s%s" % (x.get("type") or "?", "*" * int(x.get("ptr") or 0), x.get("name") or "?",
+                                               "".join("[%s]" % y for y in x.get("dims") or []))) for x in (e or {}).get("mem") or [] if x.get("name"))
+                alt = ("- %s 의 필드 목록 (%s:%d. 정의 전문은 참고 상한으로 뺌): %s%s" % (tname, hit[0], dd.line_of(ta), fl, lay)) if fl else ""
+                add(full, 2 if kind == "class" else 0, tname, alt)   # 클래스 전체는 넓은 정의: 뒤로
             else:
                 snip = _snippet_cached(ctx, tname, rel)
-                body = " ".join(snip.split("\n", 1)[-1].split())[:300] if snip else ""
-                if re.search(r"\b(?:struct|class|union|typedef|enum)\b", body):
-                    add("- %s 의 정의: %s" % (tname, body))
+                if snip and re.search(r"\b(?:struct|class|union|typedef|enum)\b", snip):
+                    add("- %s 의 정의 %s" % (tname, snip[3:] if snip.startswith("// ") else snip), 0, tname)   # (0.20.0) 정확한 범위(파일:줄 머리 포함)
+
+    def deps(decl_text, var, dpos):
+        """(0.20.0) 선언이 기대는 정보: 배열 차원의 값(계산에 쓴 정의와 파일:줄), 타입의 정의, 초기값에 쓴 이름"""
+        for dim in _decl_dims(decl_text):
+            ln = _const_ref(ctx, rel, dim, "%s 의 배열 크기" % var)
+            if ln:
+                add(ln, 0, var)
+        type_ref(re.sub(r"^\s*(?:(?:static|extern|const|volatile)\s+)*", "", decl_text), var)
+        if "=" in decl_text:                                   # 초기값에 쓰인 이름을 한 단계 따라간다(char* p = user->name 에서 user)
+            init = decl_text.split("=", 1)[1]
+            for n2 in re.findall(r"[A-Za-z_]\w*", init)[:3]:
+                if n2 in _REF_SKIP or n2 in seen or re.search(r"(?<![\w])%s\s*\(" % re.escape(n2), init):
+                    continue                                   # (0.19.6) 호출 이름은 여기서 보지 않는다(뒤에서 함수 참고로 고른다)
+                seen.add(n2)
+                d2 = lookup_decl(ctx, rel, struct1, dpos, n2, big)
+                if d2 is None:
+                    for x in _macro_ref_lines(ctx, rel, n2, "초기값의 매크로. "):   # (0.20.0) 초기값의 매크로 값
+                        add(x, 0, n2)
+                elif not (d2["kind"] in ("local", "param") and a <= d2.get("pos", -1) < b):
+                    add("- %s: %s  (%s)" % (n2, d2["text"], kind_ko.get(d2["kind"], d2["kind"])), 0, n2)
+                    type_ref(d2["text"], n2)
 
     for line, _i in members:
         ps = ls1[line - 1]
@@ -22148,43 +22549,48 @@ def _decl_refs(ctx, rel, struct1, text1, ls1, big, members, a, b, limit):
                     LOG6.debug("%s: 호출 %s 의 참고를 고르지 못함(%s)" % (rel, name, e))
                     cr = None
                 if cr and cr["kind"] == "ok":
-                    add("- %s (함수 %s, %s:%d): %s" % (name, cr["name"], cr["path"], cr["line"], cr["sig"][:200]))
+                    add("- %s (함수 %s, %s:%d): %s" % (name, cr["name"], cr["path"], cr["line"], " ".join(cr["sig"].split())), 0, name)   # (0.20.0) 선언문 전체
                 elif cr and cr["kind"] in ("amb", "none") and cr.get("n_name"):
-                    add("- %s (함수): %s" % (name, cr["why"]))  # 모호하거나 맞는 것이 없다: 후보를 붙이지 않고 그렇다고만 적는다
+                    add("- %s (함수): %s" % (name, cr["why"]), 0, name)   # 모호하거나 맞는 것이 없다: 후보를 붙이지 않고 그렇다고만 적는다
                 continue
             dc = lookup_decl(ctx, rel, struct1, pos, name, big)
             if dc is None:
                 if name.isupper() or name.endswith(("_T", "_t")):                 # 매크로 상수나 타입 이름
-                    snip = _snippet_cached(ctx, name, rel)
-                    if snip:
-                        add("- %s: %s" % (name, " ".join(snip.split("\n", 1)[-1].split())[:200]))
+                    lines_ = _macro_ref_lines(ctx, rel, name)  # (0.20.0) 매크로: 값과 계산에 쓴 정의(파일:줄), 아니면 #define 원문
+                    if lines_:
+                        for x in lines_:
+                            add(x, 0, name)
+                    else:
+                        snip = _snippet_cached(ctx, name, rel)  # 타입: 정의의 정확한 범위
+                        if snip:
+                            add("- %s 의 정의 %s" % (name, snip[3:] if snip.startswith("// ") else snip), 0, name)
                 continue
             dpos = dc.get("pos", -1)
-            if dc["kind"] in ("local", "param") and a <= dpos < b:
-                continue                                       # 선언이 조각 안에 있다. 다시 붙이지 않는다
-            if not add("- %s: %s  (%s%s)" % (name, dc["text"], kind_ko.get(dc["kind"], dc["kind"]), "" if dc.get("certain") else ", 확정 아님")):
-                return out
-            type_ref(dc["text"], name)
-            if dc["kind"] == "local" and "=" in dc["text"]:    # 초기값에 쓰인 이름을 한 단계 따라간다(char* p = user->name 에서 user)
-                init = dc["text"].split("=", 1)[1]
-                for n2 in re.findall(r"[A-Za-z_]\w*", init)[:3]:
-                    if n2 in _REF_SKIP or n2 in seen or re.search(r"(?<![\w])%s\s*\(" % re.escape(n2), init):
-                        continue                               # (0.19.6) 호출 이름은 여기서 보지 않는다(뒤에서 함수 참고로 고른다)
-                    seen.add(n2)
-                    d2 = lookup_decl(ctx, rel, struct1, dpos, n2, big)
-                    if d2 and not (d2["kind"] in ("local", "param") and a <= d2.get("pos", -1) < b):
-                        add("- %s: %s  (%s)" % (n2, d2["text"], kind_ko.get(d2["kind"], d2["kind"])))
-                        type_ref(d2["text"], n2)
+            if not (dc["kind"] in ("local", "param") and a <= dpos < b):   # (0.20.0) 조각 안의 선언은 선언 줄만 다시 붙이지 않는다
+                add("- %s: %s  (%s%s)" % (name, dc["text"], kind_ko.get(dc["kind"], dc["kind"]), "" if dc.get("certain") else ", 확정 아님"), 0, name)
+            deps(dc["text"], name, dpos if dpos >= 0 else pos)  # 의존 정보는 선언이 조각 안이든 밖이든 따로 붙인다
     try:                                                       # (0.19.6) 대상 줄이 속한 함수마다 선언·구현 대조(근거 보강과 같은 것)를 처음 물음에도 넣는다
         d0 = get_doc(ctx, rel)
         for f_ in _task_fns(ctx, {"path": rel, "plan": {"d": d0, "fn": [], "members": list(members)}}):
             pair = _decl_impl_pair(ctx, d0, f_)
             if pair:
                 body = " / ".join(x.replace("// ", "", 1) for x in pair.split("\n")[1:])
-                if not add("- 선언·구현 대조(%s): %s" % (f_["name"], body[:420])):
-                    break
+                add("- 선언·구현 대조(%s): %s" % (f_["name"], body), 1, "선언·구현 대조(%s)" % f_["name"])
     except Exception as e:
         LOG6.debug("%s: 선언·구현 대조를 참고에 넣지 못함(%s)" % (rel, e))
+    out, used, left = [], 0, []
+    room = max(0, limit - 160)                                 # 넣지 못한 것을 적을 자리를 남긴다
+    for it in sorted(items, key=lambda x: x["pri"]):           # 차례가 같으면 찾은 차례(선언 -> 그 의존)
+        for txt in (it["text"], it["alt"]):
+            if txt and used + len(txt) <= room:
+                out.append(txt)
+                used += len(txt)
+                break
+        else:
+            if it["name"] and it["name"] not in left:
+                left.append(it["name"])
+    if left and limit > 0:
+        out.append(("- (참고 상한 %d자로 넣지 못한 것: %s. 필요하면 NEED_CONTEXT: 이름 으로 요청한다)" % (limit, ", ".join(left[:8]) + (" 외 %d개" % (len(left) - 8) if len(left) > 8 else "")))[:200])
     return out
 
 
@@ -22623,17 +23029,11 @@ def _make_task(rel, d, text1, ls1, big, members, la, lb, fn, guidance, env_txt, 
     if fn and fn[0]["start_line"] < la:
         context += "\n[참고: 이 조각이 속한 함수]\n%s\n" % d.text[fn[0]["sig_start"]:fn[0]["body_start"]].strip()[:600]
     refs_text = ""
+    enc_t = dec_t = scrt_t = ftxt = ""                         # (0.20.0) 참고의 부분들. 선언 참고는 나머지를 다 만든 뒤 남는 송신 토큰으로 채운다
     if aux and aux.get("limit", 0) > 0:
         enc = _enclosing_refs(text1, aux["blocks1"], ls1, ls1[members[0][0] - 1] + 1, la)
         if enc:
-            refs_text += "\n[참고: 감싼 구문] 조각보다 위에 있어 보이지 않는 머리 줄이다. 고칠 수 없다.\n%s\n" % "\n".join(enc)
-        try:
-            decls = _decl_refs(aux["ctx"], rel, aux["struct1"], text1, ls1, big, members, a, b, aux["limit"])
-        except Exception as e:                                # 참고는 보조 정보다. 찾다가 실패해도 작업은 계속한다
-            LOG6.debug("%s %d줄: 선언 찾기 실패(%s)" % (rel, members[0][0], e))
-            decls = []
-        if decls:
-            refs_text += "\n[참고: 선언] 대상 줄에 쓰인 이름의 선언이다. 조각 밖에 있으므로 고칠 수 없다.\n%s\n" % "\n".join(decls)
+            enc_t = "\n[참고: 감싼 구문] 조각보다 위에 있어 보이지 않는 머리 줄이다. 고칠 수 없다.\n%s\n" % "\n".join(enc)
         if any(i["rule_id"] == "R-T3-CRT-SECURE-REST" for _l, i in members):   # (0.14.4) 보안 함수로 바꿀 수 있는지의 근거와 판정
             try:
                 ev = _scrt_evidence(aux["ctx"], rel, dict(aux, text1=text1), big, text1, ls1, members, vline_of, scrt_hold)
@@ -22641,9 +23041,8 @@ def _make_task(rel, d, text1, ls1, big, members, la, lb, fn, guidance, env_txt, 
                 LOG6.warn("%s %d줄: 보안 함수의 근거를 만들지 못함(%s). 이 작업의 보안 함수 변환은 받는 쪽 검사가 판정합니다" % (rel, members[0][0], e))
                 ev = []
             if ev:
-                refs_text += ("\n[근거: 보안 함수로 바꿀 수 있는지] 도구가 목적지·원본·형식의 최대 길이로 판정한 것이다. 받는 쪽 검사도 같은 판정을 쓴다. "
-                              "'바꿀 수 있다'인 호출만 바꾸고, '바꾸지 않는다(HOLD)'인 호출은 바꾸지 말고 HOLD: 사유 를 쓴다.\n%s\n" % "\n".join(ev))
-        context += refs_text
+                scrt_t = ("\n[근거: 보안 함수로 바꿀 수 있는지] 도구가 목적지·원본·형식의 최대 길이로 판정한 것이다. 받는 쪽 검사도 같은 판정을 쓴다. "
+                          "'바꿀 수 있다'인 호출만 바꾸고, '바꾸지 않는다(HOLD)'인 호출은 바꾸지 말고 HOLD: 사유 를 쓴다.\n%s\n" % "\n".join(ev))
     is_ask = any(str(i["rule_id"] or "").startswith("ASK-") for _l, i in members)
     fail_ref = None
     if is_ask and aux and aux.get("ctx") and fn:                # (0.15.5) 요청 작업: 이 함수의 실패 처리(반환형, 쓰는 실패 값, 정리 경로, 열린 자원)
@@ -22656,17 +23055,44 @@ def _make_task(rel, d, text1, ls1, big, members, la, lb, fn, guidance, env_txt, 
         except Exception as e:
             LOG6.debug("%s %d줄: 함수의 실패 처리를 정리하지 못함(%s)" % (rel, members[0][0], e))
             ftxt, fail_ref = "", None
-        if ftxt:
-            refs_text += ftxt
-            context += ftxt
     api = _api_spec_block("\n".join(targets), view, (aux or {}).get("ctx").env if (aux or {}).get("ctx") else None)   # (0.15.3) 이 작업의 호출에 대한 명세만
+    fmt = {"env": env_txt, "guidance": "\n".join(guidance), "targets": "\n".join(targets),
+           "context": "", "path": rel, "start_line": la, "end_line": lb, "code": view}
+    ref_meta = {}
+    if aux and aux.get("limit", 0) > 0:
+        lim_c = int(aux["limit"])
+        actx = aux["ctx"]
+        if ref_budget_auto(actx):                              # (0.20.0) 송신 토큰 여유: 지금 물음(선언 참고 없이)과 재질문 대비 몫을 뺀 나머지
+            try:
+                base = context + enc_t + scrt_t + (ftxt or "") + (api or "")
+                used = count_tokens(actx.cfg["llm"], actx.system_prompt + actx.user_template.format(extra="", feedback="", **dict(fmt, context=base)))
+                rsv = int((actx.cfg.get("limits") or {}).get("ref_reserve_tokens", 2500) or 0)
+                room_c = _tok_chars(actx, _room_tokens(actx, used, rsv))
+                ref_meta = {"base_tok": used, "reserve_tok": rsv, "room_chars": room_c, "floor_chars": lim_c}
+                lim_c = max(lim_c, room_c)                     # ref_chars 는 바닥값(예전 상한)으로 둔다
+            except Exception as e:
+                LOG6.debug("%s %d줄: 참고 예산을 계산하지 못해 ref_chars 를 씁니다(%s)" % (rel, members[0][0], e))
+        ref_meta["limit_chars"] = lim_c
+        try:
+            decls = _decl_refs(actx, rel, aux["struct1"], text1, ls1, big, members, a, b, lim_c)
+        except Exception as e:                                # 참고는 보조 정보다. 찾다가 실패해도 작업은 계속한다
+            LOG6.debug("%s %d줄: 선언 찾기 실패(%s)" % (rel, members[0][0], e))
+            decls = []
+        if decls:
+            dec_t = "\n[참고: 선언] 대상 줄에 쓰인 이름의 선언과, 그 선언이 기대는 값·타입이다. 조각 밖에 있으므로 고칠 수 없다.\n%s\n" % "\n".join(decls)
+            ref_meta["used_chars"] = len(dec_t)
+    refs_text = enc_t + dec_t + scrt_t                         # 예전과 같은 차례: 감싼 구문 -> 선언 -> 보안 함수 근거
+    context += refs_text
+    if ftxt:
+        refs_text += ftxt
+        context += ftxt
     if api:
         refs_text += api
         context += api
+    fmt["context"] = context
     return {"path": rel, "refs_text": refs_text, "issue_ids": [i["id"] for _l, i in members], "text1": text1, "ls1": ls1, "segs": segs,
             "view": view, "codec": d.codec, "t_first": members[0][0], "t_last": members[-1][0], "la": la, "lb": lb,
-            "fmt": {"env": env_txt, "guidance": "\n".join(guidance), "targets": "\n".join(targets),
-                    "context": context, "path": rel, "start_line": la, "end_line": lb, "code": view},
+            "fmt": fmt, "ref_meta": ref_meta,                 # (0.20.0) 선언 참고의 예산(기본 토큰, 남은 글자, 쓴 글자)
             "plan": {"d": d, "big": big, "fn": fn, "guidance": guidance, "env": env_txt, "members": list(members), "aux": aux},
             "view_edits": list((aux or {}).get("view_edits") or []), "view_post": (aux or {}).get("view_post"),
             "extra": "", "feedback": "", "attempts": 0, "ctx_rounds": 0, "over": 0,
@@ -23028,7 +23454,8 @@ def _hold_ev_report(hs):
             "'근거 보강 후 수정' 으로 표시, 근거를 주었는데도 보류 %d개), 더 찾은 근거가 없어 보류 %d개. "
             "NO_CHANGE 의 까닭이 근거 부족이라 보류로 읽은 작업 %d개"
             % (hs.get("asked", 0), hs.get("fixed", 0), hs.get("still", 0), hs.get("none", 0), hs.get("nochg_hold", 0))
-            + ((". 완전한 정의를 준 뒤에도 헤더 수정이 필요해 다시 묻지 않은 작업 %d개" % hs["hdr"]) if hs.get("hdr") else ""))   # (0.19.4)
+            + ((". 완전한 정의를 준 뒤에도 헤더 수정이 필요해 다시 묻지 않은 작업 %d개" % hs["hdr"]) if hs.get("hdr") else "")   # (0.19.4)
+            + ((". 수정 블록을 기각해 다시 물을 때 기각 사유의 근거(정의·값)를 붙인 작업 %d개" % hs["rej"]) if hs.get("rej") else ""))   # (0.20.0)
 
 
 def _task_prompt(ctx, task):
@@ -25877,6 +26304,12 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
                     n_replan += over_limit(t, "응답이 출력 상한에서 잘림", split=True)
                     continue
                 verdict, note = _handle_response(ctx, t, ok, content, kind)
+                if verdict == "재요청" and ok and _REJ_EV_NOTE.match(note or "") and t["attempts"] <= llm["retries"]:
+                    try:                                  # (0.20.0) 기각 재질문에 사유의 근거를 붙인다(사유 글만 바꿔 같은 물음을 다시 보내지 않게)
+                        if _reject_evidence(ctx, t):
+                            note = (note or "") + " / 기각 사유의 근거를 붙여 다시 물음"
+                    except Exception as ex:
+                        LOG6.debug("작업 %d: 기각 근거를 붙이지 못함(%s)" % (t["id"], ex))
                 record(t, rfile, ms, ok, note, info, kind)
                 if ok and t["cached"] is None:
                     st.x("INSERT OR REPLACE INTO llm_cache(key,response) VALUES(?,?)", (t["key"], content))
@@ -25888,9 +26321,10 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
                 tag = (" [분할 %d/%d]" % (t["part"], t["parts"])) if t.get("group") else ""
                 LOG6.info("작업 %d%s (%s %d~%d줄) %d차: %s%s" % (t["id"], tag, t["path"], t["la"], t["lb"], t["attempts"],
                                                             verdict, (" - " + note) if note else ""))
-                LOG6.trace("C22", "작업=%d%s 시도=%d q=%s 받아둔답=%s ms=%s 성공=%s 끝=%s 판정=%s 사유=%s 물음파일=%s 답파일=%s 재처리=%s 수정뒤검사차례=%s" % (
+                LOG6.trace("C22", "작업=%d%s 시도=%d q=%s 받아둔답=%s ms=%s 성공=%s 끝=%s 판정=%s 사유=%s 물음파일=%s 답파일=%s 재처리=%s 수정뒤검사차례=%s 참고예산=%s 근거예산=%s" % (
                     t["id"], tag, t["attempts"], _qh(t["prompt"]), t["cached"] is not None, ms, ok, info.get("finish", ""), verdict,
-                    _tv(note or "", 500), rfile[:-len("response.txt")] + "prompt.txt", rfile, bool(t.get("retry_b")), t.get("post_round") or 0))
+                    _tv(note or "", 500), rfile[:-len("response.txt")] + "prompt.txt", rfile, bool(t.get("retry_b")), t.get("post_round") or 0,
+                    json.dumps(t.get("ref_meta") or {}, ensure_ascii=False), t.get("ev_budget") or "-"))   # (0.20.0) 참고·근거 예산 기록
                 _TRACE.add("verdict", (verdict.split("(")[0], note or ""))
                 if verdict == "수용":
                     st.x("UPDATE tasks SET status='done', attempts=?, note=? WHERE id=?", (t["attempts"], note, t["id"]))
@@ -26814,6 +27248,7 @@ def _handle_response(ctx, t, ok, content, kind=""):
                 return "재요청", "정의 없음: %s. 정의 없이 다시 물음(--fix-level 3)" % name
             t["ctx_rounds"] += 1
             t["attempts"] -= 1                        # 정의 보강은 실패 횟수로 세지 않는다
+            snippet = _fit_extra(ctx, t, snippet)     # (0.20.0) 송신 토큰 여유 안에서 줄 경계로
             t["extra"] = (t["extra"] + "\n" + snippet).strip()
             return "재요청", "정의 보강: %s" % m.group(1)
         if "NO_CHANGE" in content:
