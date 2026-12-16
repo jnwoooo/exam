@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.20.5"
+VERSION = "0.20.6"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -10450,19 +10450,25 @@ def _dup_body_check(ctx, rel, line, msg):
         a = labs[-1] if labs else a
         lead = body[a:mm.start()]
         k = e["pos"] + a + (len(lead) - len(lead.lstrip()))
-        head = " ".join(_arg_clean(dc.text[k:e["pos"] + cl + 1]).split())
+        head = " ".join(_arg_clean(dc.text[k:e["pos"] + cl + 1 + z.start()]).split())   # 여는 중괄호 앞까지(끝의 const·초기화 목록 포함)
         inl.append((dc.line_of(k), head, bool(re.match(r"\s*const\b", tail))))
-    if len(inl) != 1:
-        out["why"] = "헤더 %s 의 클래스 %s 에서 %s 의 인라인 정의가 %d곳" % (e["rel"], cls, m, len(inl))
+    if not inl:
+        out["why"] = "헤더 %s 의 클래스 %s 에서 %s 의 인라인 정의가 0곳" % (e["rel"], cls, m)
         return out
-    hl, head, hconst = inl[0]
-    ht, it = _param_types(head), _param_types(impl)
-    iconst = bool(re.search(r"\)\s*const\b[^)]*$", impl))
-    if ht is None or it is None or ht != it or hconst != iconst:
-        out["why"] = "헤더 인라인 정의와 .cpp 정의의 인자 형식·const 가 같음을 확인하지 못함(%s / %s)" % (head[:60], impl[:60])
+    si = _sig_parts(impl, m, cls)                              # (0.20.5) 반환형·인자·const·참조 한정자까지 견준다
+    same_p = [x for x in inl if si["ok"] and _sig_parts(x[1], m, cls)["params"] == si["params"]]   # 오버로드: 인자 형식이 같은 인라인 정의만
+    if len(same_p) != 1:
+        out["why"] = ("헤더 %s 의 클래스 %s 에서 %s 의 인라인 정의 %d곳 가운데 인자 형식이 같은 것이 %d곳(같은 함수로 정하지 못함)"
+                      % (e["rel"], cls, m, len(inl), len(same_p)))
+        return out
+    hl, head, _hconst = same_p[0]
+    diffs = _sig_diffs(_sig_parts(head, m, cls), si)
+    if diffs is None or diffs:
+        out["why"] = "헤더 인라인 정의와 .cpp 정의의 %s 가 같음을 확인하지 못함(%s / %s)" % (
+            "·".join(ko for _k, ko in diffs) if diffs else "시그니처", head[:60], impl[:60])
         return out
     out.update(same=True, hdr=(e["rel"], hl), cpp=(rel, d0.line_of(f["sig_start"])),
-               note=("같은 함수 중복 정의: 헤더 %s:%d 의 인라인 정의(%s)와 %s:%d 의 정의(%s)가 같은 함수 %s 다(인자 형식 같음). "
+               note=("같은 함수 중복 정의: 헤더 %s:%d 의 인라인 정의(%s)와 %s:%d 의 정의(%s)가 같은 함수 %s 다(반환형·인자·const 같음). "
                      "어느 본문을 남길지(헤더를 선언으로 바꾸거나 .cpp 정의를 지움) 사람이 정한다. 자동으로 고치지 않음"
                      % (e["rel"], hl, head[:80], rel, d0.line_of(f["sig_start"]), impl[:80], qn)))
     return out
@@ -19757,11 +19763,60 @@ def _trim_edit(e):
     return dict(e, start=e["start"] + pre, end=e["end"] - suf, before=nb, after=na)
 
 
-def _hold_followup(ctx, t, left, accepted):
+def _hold_by_target(t, holds):
+    """(0.20.5) HOLD 문장마다 그 문장이 가리키는 대상 이슈 번호 집합. 조각 안 줄 번호('N번째 줄', '줄 N')가 있으면 그 줄,
+    없으면 문장에 나온 이름 가운데 한 대상 줄에만 있는 이름으로 잇는다. 가리지 못하면 빈 집합"""
+    P = t.get("plan") or {}
+    mem = [(l, i) for l, i in P.get("members") or [] if _iid(i) is not None]
+    vl = t.get("vline_of") or {}
+    text1, ls1 = t.get("text1") or "", t.get("ls1") or [0]
+    words = {}
+    for l, i in mem:
+        a = ls1[l - 1] if 0 < l <= len(ls1) else 0
+        b = ls1[l] if l < len(ls1) else len(text1)
+        words[_iid(i)] = set(re.findall(r"[A-Za-z_]\w+", mask_code(text1[a:b])[0])) - set(_EV_SKIP)
+    own = {k: w - set().union(*[x for k2, x in words.items() if k2 != k]) for k, w in words.items()}   # 그 대상 줄에만 있는 이름
+    out = {}
+    for h in holds:
+        ids = set()
+        for m in re.finditer(r"(\d+)\s*번째\s*줄|줄\s*(\d+)\b|line\s*(\d+)", h, re.I):
+            n = int(next(g for g in m.groups() if g))
+            ids |= {_iid(i) for l, i in mem if vl.get(l) == n}
+        if not ids:
+            hw = set(re.findall(r"[A-Za-z_]\w+", h))
+            ids = {k for k, w in own.items() if w & hw}
+        out[h] = ids
+    return out
+
+
+def _followup_ok(ctx, t, left, accepted):
+    """(0.20.5) 이어 묻는 작업을 만들어도 되는가. 돌려주는 값: (True/False, 까닭).
+    반복 횟수: 이어 묻기 깊이가 근거 보강 횟수(--hold-evidence-rounds, 최소 1)를 넘지 않는다.
+    분할 묶음(group): 조각들이 같은 본문 좌표를 쓰므로 허용한다. 재처리(view_edits): 받아 둔 수정과 남은 대상 줄의 위치를
+    반영 전 본문으로 모두 되돌릴 수 있을 때만 허용한다"""
+    if not accepted:
+        return False, "받은 블록 없음"
+    depth = int(t.get("fu_depth") or 0) + 1
+    if depth > max(1, hold_evidence_rounds(ctx)):
+        return False, "이어 묻기 횟수 %d 를 넘음" % max(1, hold_evidence_rounds(ctx))
+    ve = t.get("view_edits")
+    if ve:
+        ls1, text1 = t["ls1"], t["text1"]
+        spans = [(e["start"], e["end"]) for e in accepted] + [(ls1[l - 1], ls1[l] - 1 if l < len(ls1) else len(text1))
+                                                             for l, i in t["plan"]["members"] if _iid(i) in left]
+        if any(_view_unshift(a, ve) is None or _view_unshift(b, ve) is None for a, b in spans):
+            return False, "재처리 작업의 위치를 반영 전 본문으로 되돌릴 수 없음"
+    return True, ""
+
+
+def _hold_followup(ctx, t, left, accepted, holds=None):
     """(0.20.5) 블록과 HOLD 가 함께 온 답: 받은 블록은 두고, 블록이 없는 대상(left)만 같은 조각으로 다시 묻는 작업을 만든다.
-    추가 정의와 탐색 이력을 이어받고(근거 보강 횟수도 함께 센다), 앞 답에서 받은 수정의 줄은 다시 바꾸지 못하게 한다(frozen).
-    분할 조각·재처리 작업·이미 이어서 묻는 작업은 만들지 않는다(예전처럼 보류). 돌려주는 값: (등록한 작업 또는 None, 판정에 쓴 작업 또는 None)"""
-    if t.get("group") or t.get("view_edits") or t.get("followup") or not accepted:
+    추가 정의와 탐색 이력을 이어받고(근거 보강 횟수도 함께 센다), 앞 답에서 받은 수정의 줄은 다시 바꾸지 못하게 한다(frozen. 앞선 이어 묻기의 것도).
+    holds: 남은 대상에 속한 HOLD 사유(_hold_by_target 으로 가림. 이미 고친 대상의 사유는 넘기지 않는다).
+    분할 묶음은 같은 조각 번호로 묶음에 넣고, 재처리는 위치를 되돌릴 수 있을 때만(_followup_ok). 돌려주는 값: (등록한 작업 또는 None, 판정에 쓴 작업 또는 None)"""
+    ok, why = _followup_ok(ctx, t, left, accepted)
+    if not ok:
+        LOG6.trace("C49", "이어묻기 안 함 작업=%d 까닭=%s" % (t.get("id") or 0, why))
         return None, None
     P = t["plan"]
     mem = [(l, i) for l, i in P["members"] if i["id"] in left]
@@ -19769,9 +19824,13 @@ def _hold_followup(ctx, t, left, accepted):
         return None, None
     nt = _make_task(t["path"], P["d"], t["text1"], t["ls1"], P["big"], mem, t["la"], t["lb"], P["fn"], P["guidance"], P["env"], aux=P.get("aux"))
     _inherit_task(ctx, t, nt, whole=True)
-    nt["followup"], nt["frozen"] = t["id"], [(e["start"], e["end"]) for e in accepted]
+    nt["followup"], nt["frozen"] = t["id"], list(t.get("frozen") or []) + [(e["start"], e["end"]) for e in accepted]
+    nt["fu_depth"] = int(t.get("fu_depth") or 0) + 1
     nt["id"] = t["id"]                                         # 등록 전 기록(로그)에 쓰는 임시 번호. 등록하면 새 번호를 받는다
-    nt["model_hold"], nt["hold_kind"] = list(t.get("model_hold") or []), t.get("hold_kind")
+    hl = list(holds if holds is not None else (t.get("model_hold") or []))
+    nt["model_hold"], nt["hold_kind"] = hl, _ev_hold_kind(hl)
+    if t.get("view_edits"):                                    # 재처리: 같은 반영 수정을 지닌다(위치는 _followup_ok 가 확인했다)
+        nt["view_edits"], nt["view_post"] = list(t["view_edits"]), t.get("view_post")
     lines = []
     for e in accepted[:6]:
         ln = bisect.bisect_right(t["ls1"], e["start"])
@@ -19782,6 +19841,9 @@ def _hold_followup(ctx, t, left, accepted):
         return None, nt                                        # 근거를 더 줄 수 없다: 부르는 쪽이 보류로 적는다(nt 의 확인 사실을 메모에)
     _register_tasks(ctx, [nt])
     nt["over"] = t.get("over", 0)
+    if t.get("group"):                                         # 분할 묶음: 같은 조각 번호(다음 조각보다 먼저 보낸다, 묶음 취소에 함께)
+        nt["group"], nt["part"], nt["parts"] = t["group"], t["part"], t["parts"]
+        ctx.store.x("UPDATE tasks SET grp=?, part=?, parts=? WHERE id=?", (t["group"], t["part"], t["parts"], nt["id"]))
     LOG6.info("%s: 작업 %d 의 답에서 받은 블록 %d개는 두고, 보류한 대상 %d곳만 근거를 붙여 이어서 묻습니다(작업 %d)"
               % (t["path"], t["id"], len(accepted), len(mem), nt["id"]))
     return nt, nt
@@ -20604,6 +20666,20 @@ def _task_fns(ctx, t):
     return out
 
 
+_SIG_ERR_CODES = {"C2511", "C2556", "C2371", "C2244", "C2555", "C2373"}   # (0.20.5) 선언·구현(또는 기반 클래스) 시그니처가 맞지 않는 컴파일 오류
+
+
+def _issue_err_code(row):
+    """(0.20.5) 원본 컴파일 오류 이슈(R-T3-BUILD-ERR)의 첫 오류 코드. 그 밖의 이슈면 ''"""
+    try:
+        if row is None or row["rule_id"] != "R-T3-BUILD-ERR":
+            return ""
+        m = re.match(r"\s*(C\d{4})\b", row["detail"] or "")
+    except (TypeError, KeyError, IndexError):
+        return ""
+    return m.group(1) if m else ""
+
+
 def _iid(i):
     """(0.20.5) 대상 항목의 이슈 번호(이슈 행·dict 가 아니거나 번호가 없으면 None)"""
     try:
@@ -20655,8 +20731,12 @@ def _ev_path_check(ctx, t, iid):
     본문 줄이거나, 인자 형식이 다르거나(구현을 선언에 맞출 수 있다), 선언을 줬는지 확인하지 못하면 길이 있음(또는 판정 못 함)으로 본다"""
     info = _target_pairs(ctx, t).get(iid)
     line = next((l for l, i in (t.get("plan") or {}).get("members") or [] if _iid(i) == iid), 0)
+    row = next((i for _l, i in (t.get("plan") or {}).get("members") or [] if _iid(i) == iid), None)
     if not info:
         return False, "대상 줄 %d: 클래스 메서드의 선언·구현 대조가 없음(현재 파일에서 고칠 길이 없다고 볼 근거 없음)" % line, False
+    if info["cmp"] == "ambig":                                 # (0.20.5) 오버로드 대응이 불분명: 단정하지 않는다
+        return False, "대상 줄 %d(%s): 오버로드 %d개 가운데 대응하는 선언을 하나로 정하지 못함(고칠 길이 없다고 단정하지 않음)" % (
+            line, info["fn"], info.get("n_cand", 0)), False
     if not info.get("decl_rel"):
         return False, "대상 줄 %d(%s): 대응 선언을 찾지 못함" % (line, info["fn"]), False
     where = "%s:%d" % (info["decl_rel"], info["decl_line"])
@@ -20670,8 +20750,12 @@ def _ev_path_check(ctx, t, iid):
             line, info["fn"], where, info["impl_rel"], info["impl_line"], "다름" if info["cmp"] == "diff" else "견주지 못함"), True
     if not head:
         return False, "대상 줄 %d(%s): 선언 %s(물음에 있음), 시그니처 같음, 대상 줄이 함수 본문(현재 파일에서 고칠 수 있다)" % (line, info["fn"], where), True
-    return True, "대상 줄 %d(%s): 선언 %s(물음에 있음)과 구현 머리 %s:%d 의 인자 형식이 같고 대상 줄이 구현 머리다" % (
-        line, info["fn"], where, info["impl_rel"], info["impl_line"]), True
+    code = _issue_err_code(row)
+    if code not in _SIG_ERR_CODES:                            # (0.20.5) 시그니처 컴파일 오류일 때만 조기 보류의 근거로 쓴다
+        return False, "대상 줄 %d(%s): 선언 %s(물음에 있음), 시그니처 같음, 구현 머리 줄이지만 이 대상이 시그니처 컴파일 오류가 아님(%s)" % (
+            line, info["fn"], where, code or (row["rule_id"] if hasattr(row, "keys") and "rule_id" in row.keys() else "규칙 이슈")), True
+    return True, "대상 줄 %d(%s, %s): 선언 %s(물음에 있음)과 구현 머리 %s:%d 의 시그니처(반환형·인자·const·참조 한정자)가 같고 대상 줄이 구현 머리다" % (
+        line, info["fn"], code, where, info["impl_rel"], info["impl_line"]), True
 
 
 def _pair_mark(pair, view, rel):
@@ -20697,6 +20781,49 @@ def _pair_mark(pair, view, rel):
     return "\n".join(out)
 
 
+_SIG_DROP = ("virtual", "static", "inline", "__inline", "__forceinline", "explicit", "friend", "afx_msg", "extern", "constexpr",
+             "__cdecl", "__stdcall", "__thiscall", "__fastcall", "__clrcall", "__vectorcall", "WINAPI", "CALLBACK", "APIENTRY", "PASCAL", "STDMETHODCALLTYPE")
+
+
+def _sig_parts(text, method, cls=""):
+    """(0.20.5) 함수 선언부 글(본문 앞까지)을 반환형·인자 형식·const/volatile·참조 한정자(&, &&)·noexcept 로 나눈다(선언·구현 비교 전용).
+    _param_types 는 그대로 두고 인자 부분에만 쓴다. 템플릿·읽지 못하는 꼴은 ok=False(비교하지 못함)"""
+    t = " ".join((text or "").split())
+    out = {"ok": False, "ret": None, "params": None, "cv": "", "ref": "", "noexcept": False}
+    if not t or re.match(r"template\b", t):
+        return out
+    ms = list(re.finditer(r"(?:(?<=::)|(?<![\w~:]))%s\s*\(" % re.escape(method), t))
+    if not ms:
+        return out
+    m = ms[-1]
+    op = m.end() - 1
+    cl = _paren_close(t, op)
+    if cl < 0:
+        return out
+    params = _param_types("f" + t[op:cl + 1])
+    head = re.sub(r"(?:[A-Za-z_]\w*\s*::\s*)+$", "", t[:m.start()]).strip()   # 구현의 '클래스::' 를 뺀다
+    toks = [x for x in re.findall(r"[A-Za-z_]\w*|::|\*|&&|&|<|>|,", head) if x not in _SIG_DROP]
+    ret = re.sub(r"\s*([*&<>,])\s*", r"\1", " ".join(toks)).replace(" :: ", "::").strip()
+    if cls:
+        ret = re.sub(r"(?<![\w:])%s::" % re.escape(cls), "", ret)   # 구현의 'CFoo::Type' 과 선언의 'Type' 은 같다
+    tail = t[cl + 1:]
+    tail = re.split(r"(?<!:):(?!:)|=", tail, 1)[0]            # 생성자 초기화 목록, = 0/default/delete 앞까지
+    tail = re.sub(r"\b(?:override|final)\b", "", tail)
+    out.update(ok=params is not None, ret=ret, params=params,
+               cv=" ".join(sorted(set(re.findall(r"\b(const|volatile)\b", tail)))),
+               ref="&&" if "&&" in tail else ("&" if re.search(r"(?<!&)&(?!&)", tail) else ""),
+               noexcept=bool(re.search(r"\bnoexcept\b(?!\s*\(\s*false\s*\))|\bthrow\s*\(\s*\)", tail)))
+    return out
+
+
+def _sig_diffs(a, b):
+    """(0.20.5) 두 선언부(_sig_parts)의 다른 부분 목록. 하나라도 읽지 못했으면 None(비교하지 못함)"""
+    if not (a.get("ok") and b.get("ok")):
+        return None
+    names = (("ret", "반환형"), ("params", "인자 형식"), ("cv", "const/volatile"), ("ref", "참조 한정자"), ("noexcept", "noexcept"))
+    return [(k, ko) for k, ko in names if a[k] != b[k]]
+
+
 def _decl_impl_info(ctx, d0, f):
     """(0.20.5) 메서드 f(Class::method)의 선언·구현 대조를 대상별 정보로 돌려준다(글은 _decl_impl_pair 가 이것으로 만든다).
     돌려주는 값: None(클래스 메서드가 아님) 또는 {"fn", "cls", "method", "impl_rel", "impl_line", "impl_head": (첫 줄, 끝 줄), "impl_text",
@@ -20719,7 +20846,7 @@ def _decl_impl_info(ctx, d0, f):
     dc = get_doc(ctx, e["rel"])
     body = dc.struct[e["pos"]:e["end"]]                        # 주석·문자열을 가린 클래스 본문
     it = info["it"]
-    best = None
+    cands = []                                                 # (0.20.5) 같은 이름의 선언 후보 모두(오버로드)
     for mm in re.finditer(r"(?<![\w~:])%s\s*\(" % re.escape(m), body):
         a = max(body.rfind(";", 0, mm.start()), body.rfind("{", 0, mm.start()), body.rfind("}", 0, mm.start())) + 1
         labs = [a + lab.end() for lab in re.finditer(r"\b(?:public|protected|private)\s*:(?!:)", body[a:mm.start()])]
@@ -20732,14 +20859,26 @@ def _decl_impl_info(ctx, d0, f):
         k = a + (len(lead) - len(lead.lstrip()))               # (0.20.4) 주석을 가린 본문에서 첫 글자: 앞 주석 줄이 아니라 실제 선언이 시작하는 줄
         pos = e["pos"] + k
         decl = " ".join(_arg_clean(dc.text[pos:e["pos"] + mm.start() + z.start()]).split())   # 선언 안의 주석도 뺀다
-        dt = _param_types(decl)
-        if best is None or (dt is not None and it is not None and len(dt) == len(it)):
-            best = (dc.line_of(pos), decl, dt)
-    if best is None:                                           # (0.19.5) 클래스는 있으나 그 메서드의 선언이 없다
+        cands.append((dc.line_of(pos), decl, _param_types(decl), _sig_parts(decl, m, cls)))
+    if not cands:                                              # (0.19.5) 클래스는 있으나 그 메서드의 선언이 없다
         return info
-    ln, decl, dt = best
-    info.update(decl_rel=e["rel"], decl_line=ln, decl_text=decl, dt=dt,
-                cmp="unknown" if (dt is None or it is None) else ("same" if dt == it else "diff"))
+    si = _sig_parts(impl, m, cls)
+    info["n_cand"] = len(cands)
+    exact = [c for c in cands if c[3]["ok"] and si["ok"] and c[3]["params"] == si["params"]]
+    if len(exact) > 1:                                         # 인자가 같은 후보가 여럿(const 오버로드 등): cv·참조 한정자로 하나를 고른다
+        exact = [c for c in exact if (c[3]["cv"], c[3]["ref"]) == (si["cv"], si["ref"])]
+    if len(exact) == 1:
+        pick = exact[0]
+    elif len(cands) == 1 and not exact:
+        pick = cands[0]                                        # 오버로드가 없다: 그 선언과 견준다(다름으로 나온다)
+    else:                                                      # (0.20.5) 인자 수만으로 고르지 않는다: 대응 선언이 불분명하면 비교하지 못함
+        info.update(cmp="ambig", cls_rel=e["rel"], cls_line=e["line"])
+        return info
+    ln, decl, dt, sd = pick
+    diffs = _sig_diffs(sd, si)
+    info.update(decl_rel=e["rel"], decl_line=ln, decl_text=decl, dt=dt, sig_decl=sd, sig_impl=si,
+                diffs=[k for k, _ko in diffs] if diffs is not None else None,
+                cmp="unknown" if (diffs is None or dt is None or it is None) else ("same" if not diffs else "diff"))
     return info
 
 
@@ -20755,8 +20894,15 @@ def _decl_impl_pair(ctx, d0, f, info=None):
     if i["cmp"] == "nodecl":                                   # (0.19.5) 클래스는 있으나 그 메서드의 선언이 없다고 적는다
         return ("// 선언과 구현 시그니처(%s)\n// 선언: 클래스 %s(%s:%d)에서 대응 선언 %s( 을 찾지 못함\n// 구현 %s:%d: %s\n// 비교: 대응 선언 없음"
                 % (i["fn"], i["cls"], i["cls_rel"], i["cls_line"], i["method"], i["impl_rel"], i["impl_line"], i["impl_text"][:200]))
+    if i["cmp"] == "ambig":                                    # (0.20.5) 오버로드 가운데 대응 선언을 하나로 정하지 못함
+        return ("// 선언과 구현 시그니처(%s)\n// 선언: 클래스 %s(%s:%d)에 %s 의 오버로드 %d개. 구현과 대응하는 선언을 하나로 정하지 못함\n// 구현 %s:%d: %s\n// 비교: 견주지 못함(대응 선언 불분명)"
+                % (i["fn"], i["cls"], i["cls_rel"], i["cls_line"], i["method"], i.get("n_cand", 0), i["impl_rel"], i["impl_line"], i["impl_text"][:200]))
     dt, it = i["dt"], i["it"]
-    cmpw = "견주지 못함" if i["cmp"] == "unknown" else ("인자 형식 같음" if i["cmp"] == "same" else "인자 형식 다름: 선언 (%s) / 구현 (%s)" % (", ".join(dt), ", ".join(it)))
+    cmpw = "견주지 못함" if i["cmp"] == "unknown" else ("인자 형식 같음" if (dt == it) else "인자 형식 다름: 선언 (%s) / 구현 (%s)" % (", ".join(dt), ", ".join(it)))
+    sd, si = i.get("sig_decl") or {}, i.get("sig_impl") or {}
+    for k in [k for k in (i.get("diffs") or []) if k != "params"]:   # (0.20.5) 반환형·const·참조 한정자·noexcept 의 차이도 적는다
+        ko = {"ret": "반환형", "cv": "const/volatile", "ref": "참조 한정자", "noexcept": "noexcept"}[k]
+        cmpw += "; %s 다름: 선언 %s / 구현 %s" % (ko, sd.get(k) or "없음", si.get(k) or "없음")
     return ("// 선언과 구현 시그니처(%s)\n// 선언 %s:%d: %s\n// 구현 %s:%d: %s\n// 비교: %s"
             % (i["fn"], i["decl_rel"], i["decl_line"], i["decl_text"][:200], i["impl_rel"], i["impl_line"], i["impl_text"][:200], cmpw))
 
@@ -23984,6 +24130,7 @@ def _make_task(rel, d, text1, ls1, big, members, la, lb, fn, guidance, env_txt, 
     fmt["context"] = context
     return {"path": rel, "refs_text": refs_text, "issue_ids": [i["id"] for _l, i in members], "text1": text1, "ls1": ls1, "segs": segs,
             "view": view, "codec": d.codec, "t_first": members[0][0], "t_last": members[-1][0], "la": la, "lb": lb,
+            "vline_of": dict(vline_of),                       # (0.20.5) 대상 줄 -> 조각 안 줄 번호(HOLD 사유를 대상에 잇는다)
             "fmt": fmt, "ref_meta": ref_meta,                 # (0.20.0) 선언 참고의 예산(기본 토큰, 남은 글자, 쓴 글자)
             "plan": {"d": d, "big": big, "fn": fn, "guidance": guidance, "env": env_txt, "members": list(members), "aux": aux},
             "view_edits": list((aux or {}).get("view_edits") or []), "view_post": (aux or {}).get("view_post"),
@@ -24436,6 +24583,8 @@ def _replan(ctx, t, groups, why, split=False):
     st, llm, lim = ctx.store, ctx.cfg["llm"], ctx.cfg["limits"]
     P = t["plan"]
     gid = t.get("group") or 0
+    if gid and t.get("followup"):
+        return None                                            # (0.20.5) 묶음 안의 이어 묻기는 다시 나누지 않는다(같은 조각 번호의 앞 작업과 섞이지 않게)
     if gid:
         rest = [x for x in groups[gid] if x["part"] >= t["part"]]
         members = [m for x in rest for m in x["plan"]["members"]]
@@ -27302,7 +27451,10 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
                     json.dumps(t.get("ref_meta") or {}, ensure_ascii=False), t.get("ev_budget") or "-"))   # (0.20.0) 참고·근거 예산 기록
                 _TRACE.add("verdict", (verdict.split("(")[0], note or ""))
                 if t.get("spawn"):
-                    spawned.extend(t.pop("spawn"))
+                    for x in t.pop("spawn"):                    # (0.20.5) 분할 묶음의 이어 묻기는 그 묶음에 넣는다(같은 조각 번호: 다음 조각보다 먼저, 묶음 취소에 함께)
+                        if x.get("group"):
+                            groups.setdefault(x["group"], []).append(x)
+                        spawned.append(x)
                 if verdict == "수용":
                     st.x("UPDATE tasks SET status='done', attempts=?, note=? WHERE id=?", (t["attempts"], note, t["id"]))
                 elif verdict == "재요청":
@@ -27311,7 +27463,7 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
                     st.x("UPDATE tasks SET status='skipped', attempts=?, note=? WHERE id=?", (t["attempts"], note, t["id"]))
                 elif verdict == "보류":                                  # (0.14.3) 이슈는 _handle_response 가 '보류'로 적었다(수동 검토)
                     st.x("UPDATE tasks SET status='manual', attempts=?, note=? WHERE id=?", (t["attempts"], note, t["id"]))
-                    if t.get("group"):
+                    if t.get("group") and not t.get("followup"):   # (0.20.5) 이어 묻는 작업의 보류·실패는 그 대상만(받아 둔 묶음은 그대로)
                         cancelled[t["group"]] = t["part"]
                 elif verdict == "변경없음" and t.get("group"):
                     # 분할 조각에서 "수정 불필요": 이 조각의 이슈만 사람이 확인하고, 묶음의 나머지 조각은 계속 간다
@@ -27329,13 +27481,13 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
                     _mark_unchanged(ctx, [x for x in t["issue_ids"] if x not in (t.get("hold_done") or ())], head_ + (note or verdict),
                                     failed=(verdict != "변경없음" or bool(t.get("forced")) or bool(t.get("post_round"))))
                     st.x("UPDATE tasks SET status='manual', attempts=?, note=? WHERE id=?", (t["attempts"], note or verdict, t["id"]))
-                    if t.get("group"):
+                    if t.get("group") and not t.get("followup"):   # (0.20.5) 이어 묻는 작업의 보류·실패는 그 대상만(받아 둔 묶음은 그대로)
                         cancelled[t["group"]] = t["part"]
             for t, why in failed:
                 _mark_manual(ctx, t["issue_ids"], "토큰 한도: " + why)
                 st.x("UPDATE tasks SET status='manual', attempts=?, note=? WHERE id=?", (t["attempts"], why, t["id"]))
                 LOG6.warn("작업 %d (%s %d~%d줄): %s. 수동 검토로 보냅니다" % (t["id"], t["path"], t["la"], t["lb"], why))
-                if t.get("group"):
+                if t.get("group") and not t.get("followup"):
                     cancelled[t["group"]] = t["part"]
             # 실패한 분할 묶음은 전부 취소한다. 한 함수 안에서 일부만 바뀌어 이름과 타입이 어긋나는 것을 막는다
             for g, bad_part in list(cancelled.items()):
@@ -28470,10 +28622,15 @@ def _handle_response(ctx, t, ok, content, kind=""):
             row = st.q("SELECT * FROM issues WHERE id=?", (iid,))
             st.x("UPDATE issues SET status='manual', note=? WHERE id=?", (_hold_note(ctx, row[0], [why]), iid))
         left = [x for x in left if x not in tool]
-        fu = None
-        if left and t.get("model_hold"):               # (0.20.5) 받은 블록은 두고, 고치지 않은 대상만 근거를 붙여 이어서 묻는다
+        fu, ft, holds_left = None, None, []
+        if left and t.get("model_hold"):               # (0.20.5) 고치지 않은 대상에 속한 HOLD 사유만(이미 고친 대상의 사유는 빼고)
+            hmap = _hold_by_target(t, t["model_hold"])
+            mine = [h for h in t["model_hold"] if hmap.get(h) and hmap[h] & set(left)]
+            holds_left = mine or [h for h in t["model_hold"] if not hmap.get(h)]   # 대상을 가리지 못한 사유는 가린 사유가 없을 때만
+            t["hold_map"] = {h: sorted(v) for h, v in hmap.items()}
+        if left and holds_left:                        # (0.20.5) 받은 블록은 두고, 고치지 않은 대상만 근거를 붙여 이어서 묻는다
             try:
-                fu, ft = _hold_followup(ctx, t, left, edits)
+                fu, ft = _hold_followup(ctx, t, left, edits, holds_left)
             except Exception as ex:
                 LOG6.debug("작업 %d: 남은 대상의 근거 보강을 만들지 못함(%s)" % (t["id"], ex))
                 fu, ft = None, None
@@ -28481,8 +28638,9 @@ def _handle_response(ctx, t, ok, content, kind=""):
                 t.setdefault("spawn", []).append(fu)
                 t["followup_ids"] = list(left)
                 left = []
-        if left and t.get("model_hold"):               # (0.14.4) 모델이 근거 부족으로 보류한 곳(블록이 없는 대상 줄)
-            msg = _hold_head(t) + _hold_body(t, t["model_hold"])[:400] + (_hold_ev_note(ft) if ft is not None else "")
+        if left and holds_left:                        # (0.14.4) 모델이 근거 부족으로 보류한 곳(블록이 없는 대상 줄). (0.20.5) 그 대상의 사유만
+            th = dict(t, model_hold=holds_left, hold_kind=_ev_hold_kind(holds_left))
+            msg = _hold_head(th) + _hold_body(th, holds_left)[:400] + (_hold_ev_note(ft) if ft is not None else "")
             for iid in left:
                 row = st.q("SELECT * FROM issues WHERE id=?", (iid,))
                 st.x("UPDATE issues SET status='manual', note=? WHERE id=?", (_hold_note(ctx, row[0], [msg]), iid))

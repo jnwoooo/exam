@@ -20,6 +20,7 @@ shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
 checks = []                                                     # (이름, 통과)
 NEW = tuple(int(x) for x in V.VERSION.split(".")) >= (0, 20, 5)
+NEW206 = tuple(int(x) for x in V.VERSION.split(".")) >= (0, 20, 6)   # (0.20.6) 조기 보류는 시그니처 컴파일 오류 대상에만
 
 
 def check(name, cond):
@@ -166,6 +167,8 @@ try:
           NEW and V._ev_other_given(t_wrong, ctx, 102) is False and V._ev_other_given(t_right, ctx, 102) is True
           and V._ev_other_given(t_wrong) is True)
     tb_head = mk([(6, 102)], ["CIpc::send"])                    # send 의 구현 머리 줄(시그니처 같음)
+    if NEW206:                                                   # (0.20.6) 시그니처 컴파일 오류(C2555) 대상이어야 조기 보류의 근거가 된다
+        tb_head["plan"]["members"] = [(6, {"id": 102, "rule_id": "R-T3-BUILD-ERR", "detail": "C2555: 반환 형식이 기반 클래스와 다름"})]
     r1 = V._hold_evidence_round(ctx, tb_head, HOLD)
     n1 = V._hold_ev_note(tb_head)
     check("B3. 대상 줄이 구현 머리이고 선언(물음에 있음)과 시그니처가 같으면 현재 파일에서 고칠 길이 없다고 판정해 멈춤",
@@ -230,7 +233,7 @@ check("C1. 생성자 C2084: 헤더 인라인 정의(초기화 목록 포함)와 
       rows.get(2, {}).get("status") == "manual" and "같은 함수 중복 정의: 헤더 Inc/foo.h:6" in (rows[2]["note"] or "")
       and "Src/foo.cpp:2" in rows[2]["note"])
 check("C2. 소멸자 C2084 도 같은 함수로 확인(생성자와 섞지 않음, 헤더 7줄)", "같은 함수 중복 정의: 헤더 Inc/foo.h:7" in (rows.get(6, {}).get("note") or ""))
-check("C3. 끝의 const 가 다르면(헤더 Get() const / .cpp Get()) 같은 함수로 보지 않음", 9 not in rows and "const 가 같음을 확인하지 못함" in be)
+check("C3. 끝의 const 가 다르면(헤더 Get() const / .cpp Get()) 같은 함수로 보지 않음", 9 not in rows and re.search(r"const\S* 가 같음을 확인하지 못함", be))
 check("C4. 헤더에 인라인 정의가 없는 중복(.cpp 안에서 두 번)은 같은 함수 근거가 없어 예전처럼 분류하지 않음(사유를 적음)",
       17 not in rows and "인라인 정의가 0곳" in be)
 check("C5. 자동으로 고치지 않음(sLLM 호출 없음)", not STATE["seen"])
