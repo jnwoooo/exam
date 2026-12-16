@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+NEW205 = tuple(int(x) for x in V.VERSION.split(".")) >= (0, 20, 5)   # (0.20.5) 범위 밖 보류는 대상별로 '현재 파일에서 고칠 길이 없음' 일 때만 멈춘다
 
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
@@ -151,7 +152,8 @@ check("B1. 사유 갈래: '정의가 더 필요' 는 need, '선언을 수정해�
 check("B2. '헤더의 다른 타입 정의가 더 필요' 는 헤더 수정 보류로 적지 않고, 보강 2회 설정이면 근거를 더 찾아 다시 물음(OTHER_T)",
       r_need is True and not tb1.get("ev_hdr") and "OTHER_T" in tb1["extra"] and "헤더를 고칠 수 없어" not in n_need)
 check("B3. 대상 정의를 실제로 준 뒤 선언 자체를 고쳐야 한다(범위 밖)고 하면 다시 묻지 않고 그 사유를 적음",
-      r_mod is False and tb2.get("ev_hdr") and "헤더를 고칠 수 없어" in n_mod)
+      (r_mod is False and tb2.get("ev_hdr") and "헤더를 고칠 수 없어" in n_mod) if not NEW205 else
+      (not tb2.get("ev_hdr") and "헤더를 고칠 수 없어" not in n_mod))   # (0.20.5) 정의를 다 줬다는 것만으로 멈추지 않는다(대상별 판정)
 check("B4. 같은 사유라도 대상 정의(CIpc 전체)를 아직 다 주지 않았으면 헤더 수정 보류로 확정하지 않음", not tb3.get("ev_hdr"))
 check("B5. 보강 1회 설정에서 '정의가 더 필요' 로 다시 보류하면 헤더 사유가 아니라 '여전히 보류' 로 적음",
       r_need1 is False and not tb4.get("ev_hdr") and "헤더를 고칠 수 없어" not in n_need1 and "여전히 보류" in n_need1)

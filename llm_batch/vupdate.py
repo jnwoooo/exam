@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.20.3"
+VERSION = "0.20.5"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -5154,11 +5154,12 @@ def _str_macro_bytes(ctx, name):
     return max(vals) + 1
 
 
-def _scrt_need(name, arg_texts, codec, size_of=None, ctx=None):
+def _scrt_need(name, arg_texts, codec, size_of=None, ctx=None, cur=None):
     """(0.14.3) 보안 CRT 호출이 목적지에 쓸 바이트 수(NUL 제외)의 (하한, 상한, 상한을 모르는 까닭).
     name 은 옛 이름이나 _s 이름. arg_texts 는 목적지 다음의 인자 글(크기 인자는 뺀 것). 상한을 모르면 상한은 None.
     (0.14.4) size_of(이름 -> char 배열의 바이트 또는 None)를 주면 원본이 크기를 아는 char 배열일 때 그 크기-1 을 상한으로 쓴다
-    (0.15.2) 인자의 주석과 줄 끝 역슬래시 이음을 지우고 읽는다. 원본이 문자열 상수나 #define 문자열 상수면 그 길이를 쓴다"""
+    (0.15.2) 인자의 주석과 줄 끝 역슬래시 이음을 지우고 읽는다. 원본이 문자열 상수나 #define 문자열 상수면 그 길이를 쓴다
+    (0.20.4) cur(목적지에 이미 든 글의 (최소, 최대) 길이. _scrt_cur_len)를 주면 strcat 은 '기존 + 붙일 글' 의 길이로 센다"""
     base = name[:-2] if name.endswith("_s") else name
     arg_texts = [_arg_clean(x) for x in (arg_texts or [])]
     size_of0, ctx = size_of, (ctx or _DET["ctx"])
@@ -5183,8 +5184,13 @@ def _scrt_need(name, arg_texts, codec, size_of=None, ctx=None):
         return k, k, ""
     if base == "strcat":
         lits = _c_literals(arg_texts[0]) if arg_texts else None
+        if cur is not None and cur[1] is not None:            # (0.20.4) 앞선 확정 쓰기에서 이어받은 기존 길이
+            amn, amx, awhy = _scrt_need("strcpy", arg_texts, codec, size_of0, ctx)   # 붙일 글의 길이(복사와 같다)
+            if amx is None:
+                return cur[0] + (amn or 0), None, "목적지의 기존 길이(최대 %d바이트)는 확인했으나 붙일 글의 길이를 모름: %s" % (cur[1], awhy)
+            return cur[0] + (amn or 0), cur[1] + amx, ""
         return (_lit_min_len(lits, codec, False) if lits else 0), None, ("목적지에 이미 든 글의 길이를 확인하지 못함(기존 길이 + 붙일 길이 + NUL 이 필요하다. "
-                                                                         "앞의 쓰기를 따라가 지금 길이를 세는 계산은 아직 없다)")
+                                                                         "앞의 쓰기를 따라가 지금 길이를 확정하지 못함%s)" % ((": " + cur[2]) if cur and len(cur) > 2 and cur[2] else ""))
     if base == "sprintf":
         lits = _c_literals(arg_texts[0]) if arg_texts else None
         if lits is None:
@@ -5211,6 +5217,110 @@ def _scrt_need(name, arg_texts, codec, size_of=None, ctx=None):
             digits = {"_itoa": 11, "_ltoa": 11, "_ultoa": 10, "_i64toa": 20, "_ui64toa": 20}[base]
         return 1, digits, ""
     return 0, None, "쓸 길이를 정할 수 없는 함수(%s)" % name
+
+
+_SCRT_STR_SET = {"strcpy": 1, "strcpy_s": 2, "sprintf": 1, "sprintf_s": 2}   # (0.20.4) 목적지 글을 새로 쓰는 호출 -> 목적지 다음 인자의 시작(크기 인자 건너뜀)
+_SCRT_STR_ADD = {"strcat": 1, "strcat_s": 2}                   # 목적지 글 뒤에 붙이는 호출
+
+
+def _scrt_cur_len(ctx, rel, s1, t1, blocks, big, pos, dest, codec, size_of=None):
+    """(0.20.4) pos 의 strcat 앞에서 지역 char 배열 dest 에 든 글의 길이. 돌려주는 값: (최소, 최대, 근거 글) 또는 (None, None, 까닭).
+    같은 블록 안에서 앞선 확정 쓰기(선언의 리터럴 초기화·{0}, strcpy·sprintf(_s 포함), 리터럴을 NUL 까지 쓴 memcpy, dest[0] = 0)를 찾고
+    그 뒤의 strcat 을 차례로 더한다. 확정하지 못하는 경우(보류): 쓰기가 다른 블록(분기·반복 안팎), 사이에 이름표·case,
+    그 밖의 곳에 dest 가 쓰임(함수에 넘김·주소를 잡음·읽기), 길이를 모르는 쓰기. 바꾸는 판정은 하지 않는다(길이만 센다)"""
+    if t1 is None or len(t1) != len(s1):
+        return None, None, "원문을 읽지 못해 앞선 쓰기를 확인하지 못함"
+    fi = block_at(blocks, pos, kinds=("func",))
+    if fi < 0:
+        return None, None, "함수 밖의 호출"
+    flo = blocks[fi]["open"]
+    try:
+        r = lookup_decl(ctx, rel, s1, pos, dest, big) if ctx is not None else find_decl(s1, pos, dest, big)
+    except Exception:
+        r = None
+    if not r or r.get("kind") != "local" or not r.get("is_array") or r.get("certain") is False:
+        return None, None, "%s 가 이 함수의 지역 배열이 아니다(다른 곳에서 바뀔 수 있어 지금 길이를 확정할 수 없음)" % dest
+
+    def inner(p):                                              # p 를 감싼 가장 안쪽 블록의 여는 괄호 자리
+        c = [b["open"] for b in blocks if b["open"] < p < b["close"]]
+        return max(c) if c else -1
+    lsx = _line_starts(s1)
+    lno = lambda p: bisect.bisect_right(lsx, p)
+    dpos = r.get("pos", -1)
+    dend = s1.find(";", dpos) if dpos >= 0 else -1
+    ev = []                                                    # (자리, 갈래, (최소, 최대) 또는 None, 글)
+    for m in re.finditer(r"(?<![\w.>])%s(?![\w])" % re.escape(dest), s1[flo:pos]):
+        p = flo + m.start()
+        if 0 <= dpos <= p <= dend:
+            init = re.search(r"%s\s*\[[^\]]*\]\s*=\s*(.+)$" % re.escape(dest), t1[dpos:dend], re.S)
+            if init is None:
+                ev.append((dpos, "decl", None, "선언(초기화 없음)"))
+                continue
+            iv = _arg_clean(init.group(1)).strip()
+            lits = _c_literals(iv)
+            if lits:
+                k0, k1 = _lit_min_len(lits, codec, False), _lit_max_len(lits, codec, False)
+                ev.append((dpos, "set", (k0, k1) if k1 is not None else None, "선언의 초기화 %s" % iv[:40]))
+            elif re.fullmatch(r"\{\s*(?:0|'\\0'|\"\")?\s*\}", iv):
+                ev.append((dpos, "set", (0, 0), "선언의 초기화 %s" % iv))
+            else:
+                ev.append((dpos, "set", None, "선언의 초기화 %s" % iv[:40]))
+            continue
+        if re.search(r"sizeof\s*\(?\s*$", s1[max(flo, p - 12):p]):
+            continue                                           # sizeof(dest): 값을 읽거나 바꾸지 않는다
+        cm = re.search(r"([A-Za-z_]\w*)\s*\(\s*$", s1[max(flo, p - 40):p])
+        fn = cm.group(1) if cm else ""
+        if fn in _SCRT_STR_SET or fn in _SCRT_STR_ADD or fn in _SCRT_NUL_COPY:
+            cs = max(flo, p - 40) + cm.start()
+            op = s1.find("(", cs)                              # 호출의 여는 괄호
+            cl = _paren_close(s1, op)
+            parts = _split_top(s1, op + 1, cl) if cl > 0 else []
+            j = cl + 1
+            while 0 < j < len(s1) and s1[j].isspace():
+                j += 1
+            plain = cl > 0 and j < len(s1) and s1[j] == ";" and not s1[stmt_start_of(s1, cs):cs].strip()   # 문장 하나 그대로(if 뒤 등이 아니다)
+            if not plain or not parts or " ".join(s1[parts[0][0]:parts[0][1]].split()) != dest:
+                return None, None, "%s 가 %d줄의 %s 에 쓰여 그 쓰기의 결과를 확정할 수 없음" % (dest, lno(p), fn)
+            args = [t1[a:b] for a, b in parts]
+            call = " ".join(t1[cs:cl + 1].split())[:70]
+            if fn in _SCRT_NUL_COPY:
+                ok = _scrt_lit_copy(s1, t1, re.compile(r"%s\s*\(" % re.escape(fn)).match(s1, cs), cl, {dest}, get_doc(ctx, rel) if ctx else None, ctx)
+                lits = _c_literals(_arg_clean(args[1])) if ok else None
+                k = _lit_max_len(lits, codec, False) if lits else None
+                ev.append((cs, "set", (k, k) if k is not None else None, call))   # 리터럴을 NUL 까지 쓴 것만 길이를 안다
+                continue
+            k = (_SCRT_STR_SET.get(fn) or _SCRT_STR_ADD.get(fn))
+            nf = "strcpy" if fn in _SCRT_STR_ADD else (fn[:-2] if fn.endswith("_s") else fn)   # 붙이는 글의 길이는 복사와 같이 센다
+            mn, mx, _w = _scrt_need(nf, args[k:], codec, size_of, ctx)
+            ev.append((cs, "set" if fn in _SCRT_STR_SET else "add", (mn or 0, mx) if mx is not None else None, call))
+            continue
+        z = re.match(r"%s\s*\[\s*0\s*\]\s*=\s*(?:0|'\\0')\s*;" % re.escape(dest), t1[p:p + 40])
+        if z and not s1[stmt_start_of(s1, p):p].strip():
+            ev.append((p, "set", (0, 0), " ".join(z.group(0).split())))
+            continue
+        return None, None, "%s 가 %d줄에서 다른 곳에 쓰인다(함수에 넘김·주소·읽기 등). 지금 길이를 확정할 수 없음" % (dest, lno(p))
+    base = max((i for i, x in enumerate(ev) if x[1] in ("set", "decl")), default=-1)
+    if base < 0:
+        return None, None, "%s 에 앞서 글을 넣은 곳이 없다" % dest
+    if ev[base][1] == "decl" or ev[base][2] is None:
+        return None, None, "%s 의 앞선 쓰기(%d줄 %s)의 길이를 모른다" % (dest, lno(ev[base][0]), ev[base][3])
+    ib = inner(pos)
+    seg = s1[ev[base][0]:pos]
+    for x in ev[base:]:
+        if x[1] != "decl" and inner(x[0]) != ib:
+            return None, None, "%s 의 앞선 쓰기(%d줄)가 이 호출과 다른 블록에 있다(분기·반복 때문에 길이를 확정할 수 없음)" % (dest, lno(x[0]))
+    if ev[base][3].startswith("선언") and inner(ev[base][0]) != ib:
+        if re.search(r"\b(?:for|while|do|goto)\b", s1[ev[base][0]:pos]):
+            return None, None, "%s 의 초기화 뒤 이 호출까지 반복·goto 가 있다(되풀이해 붙일 수 있다)" % dest
+    if re.search(r"(?:^|[;{}])\s*(?:case\b|default\s*:|[A-Za-z_]\w*\s*:(?!:))", seg) or re.search(r"\bgoto\b", seg):
+        return None, None, "%s 의 앞선 쓰기와 이 호출 사이에 이름표·case·goto 가 있다" % dest
+    mn, mx = ev[base][2]
+    for x in ev[base + 1:]:
+        if x[2] is None:
+            return None, None, "%s 에 붙인 글(%d줄 %s)의 길이를 모른다" % (dest, lno(x[0]), x[3])
+        mn, mx = mn + x[2][0], mx + x[2][1]
+    steps = [ev[base]] + list(ev[base + 1:])
+    return mn, mx, "기존 길이 최대 %d바이트(%s)" % (mx, " -> ".join("%d줄 %s" % (lno(x[0]), x[3]) for x in steps)[:200])
 
 
 def _scrt_args(d, m):
@@ -5349,15 +5459,13 @@ def _scrt_site(d, blocks, big, m):
     if size is None or size <= 0:
         return "size", {}
     fb = blocks[fi]
-    for rm in _scrt_raw_re().finditer(d.code, fb["open"], fb["close"]):
-        rc = _paren_close(d.struct, rm.end() - 1)
-        if rc > 0 and re.search(r"\b%s\b" % re.escape(dest), d.code[rm.end():rc]):
-            return "raw", {}
+    if _scrt_raw_hit(d.struct, fb["open"], fb["close"], [dest], "dest", d.text, d, _DET["ctx"]):
+        return "raw", {}                                       # (0.20.4) 받는 쪽 검사와 같은 분류(리터럴을 NUL 까지 쓴 memcpy 는 바이트 쓰기가 아니다)
     def local_size(nm):                                       # (0.14.4) 같은 함수의 지역 char 1차원 배열의 바이트
         ctx = _DET["ctx"]
         if ctx is not None and d.rel:                          # (0.14.6) 탐지 단계: 받는 쪽 검사와 같은 판정 함수(멤버·전역·2차원 원본도)
             try:
-                return _scrt_src_bytes(ctx, d.rel, d.struct, blocks, big, m.start(), nm, scrt_track(ctx))
+                return _scrt_src_bytes(ctx, d.rel, d.struct, blocks, big, m.start(), nm, scrt_track(ctx), d.text)
             except Exception:
                 return None
         if not re.fullmatch(r"[A-Za-z_]\w*", nm or ""):
@@ -5369,10 +5477,13 @@ def _scrt_site(d, blocks, big, m):
         if not mm or mm.group(1).count("[") != 1 or not re.match(r"^(?:(?:static|const)\s+)*(?:char|CHAR)\b", rr["text"]):
             return None
         fb0 = blocks[fi]
-        if _scrt_raw_hit(d.struct, fb0["open"], fb0["close"], [nm], "src"):   # (0.14.5) 끝에 0 없이 채울 수 있는 원본은 길이를 모른다
+        if _scrt_raw_hit(d.struct, fb0["open"], fb0["close"], [nm], "src", d.text, d, _DET["ctx"]):   # (0.14.5) 끝에 0 없이 채울 수 있는 원본은 길이를 모른다
             return None
         return _scrt_size(mm.group(1)[1:-1], d)
-    mn, mx, why = _scrt_need(name, [d.text[a:b] for a, b in parts[1:]], d.codec, local_size, _DET["ctx"])     # (0.14.3) 최소가 아니라 최대 길이로 판정한다
+    cur = None
+    if name == "strcat":                                       # (0.20.4) 받는 쪽 검사(_scrt_judge)와 같은 기존 길이 계산
+        cur = _scrt_cur_len(_DET["ctx"], d.rel, d.struct, d.text, blocks, big, m.start(), dest, d.codec, local_size)
+    mn, mx, why = _scrt_need(name, [d.text[a:b] for a, b in parts[1:]], d.codec, local_size, _DET["ctx"], cur)     # (0.14.3) 최소가 아니라 최대 길이로 판정한다
     if mn is None:
         return "format", {}
     if mn + 1 > size:
@@ -8022,6 +8133,11 @@ def _xml_attrs(text):
     return {k: _xml_unent(v) for k, v in _ATTR_RE.findall(text)}
 
 
+_ZP_VCPROJ = {"0": "", "1": "1", "2": "2", "3": "4", "4": "8", "5": "16"}   # (0.20.4) .vcproj 의 StructMemberAlignment 코드 -> /Zp 값('' 은 기본값)
+_ZP_VCX = {"default": "", "1byte": "1", "2bytes": "2", "4bytes": "4", "8bytes": "8", "16bytes": "16"}   # .vcxproj·.props 의 글 값 -> /Zp 값
+_ZP_OPT_RE = re.compile(r"(?<![\w/-])[/-]Zp(\d*)(?![\w])")   # 추가 옵션(AdditionalOptions)에 직접 적은 /Zp
+
+
 def parse_vcproj(text):
     """VS2008 .vcproj 에서 구성별 설정과 소스 목록을 뽑는다(정규식 기반)."""
     configs = []
@@ -8042,6 +8158,8 @@ def parse_vcproj(text):
                 cfg["cl"] = {k: ta[k] for k in ("WarnAsError", "TreatWChar_tAsBuiltInType", "ForceConformanceInForLoopScope",
                                                 "Detect64BitPortabilityProblems", "MinimalRebuild") if k in ta}
                 cfg["cl_opts"] = ta.get("AdditionalOptions", "")   # (0.16.3) 없어진 옵션 점검
+                if "StructMemberAlignment" in ta:                  # (0.20.4) 구조체 멤버 정렬(/Zp). 적혀 있을 때만(0 은 기본값을 직접 고른 것)
+                    cfg["zp"] = _ZP_VCPROJ.get(ta["StructMemberAlignment"].strip(), "")
                 if ta.get("EnableEnhancedInstructionSet", "0") not in ("", "0") or re.search(r"(?<![\w-])[/-]arch:", ta.get("AdditionalOptions", "")):
                     cfg["cl"]["Arch"] = "set"                # (0.16.0) 부동소수 명령 집합을 직접 정한 구성(SSE2 기본값 점검에서 뺀다)
                 if re.search(r"(?<![\w/-])[/-]sdl(?![\w-])", ta.get("AdditionalOptions", "")):
@@ -8094,7 +8212,10 @@ def parse_vcxproj(text):
               if not re.search(r"\$\((?:VCTargetsPath|UserRootDir|MSBuildExtensionsPath)", x)]   # (0.14.5) 사용자가 만든 속성 시트만
     if not cfgs:
         cfg_of("")
-    for kind, attrs, body in _VCX_GROUP_RE.findall(text):
+    sm = re.search(r"<Import\s+Project=\"[^\"]+\.props\"", text)   # (0.20.4) 시트를 가져오는 자리(값을 정하는 차례: 앞에 적힌 것이 먼저)
+    sheet_pos = sm.start() if sheets and sm else len(text) + 1
+    for gm in _VCX_GROUP_RE.finditer(text):                    # 그룹마다(자리도 함께 본다)
+        kind, attrs, body, gpos = gm.group(1), gm.group(2), gm.group(3), gm.start()
         cm = _VCX_COND_RE.search(attrs)
         if "Condition" in attrs and not cm:
             continue                              # 구성 이름이 아닌 조건식은 해석하지 않는다
@@ -8109,6 +8230,9 @@ def parse_vcxproj(text):
                     v = _vcx_tag(body, tag)
                     if v:
                         c[key] = v
+                v = _vcx_tag(body, "IncludePath")              # (0.20.4) VC++ 디렉터리의 포함 디렉터리(/I 다음에 찾는다)
+                if v is not None:
+                    c["ip_raw"], c["ip_first"] = v, gpos < sheet_pos   # 시트를 가져오기 전에 적혔는가(그러면 시트가 덮는다)
                 continue
             cl = re.search(r"<ClCompile>(.*?)</ClCompile>", body, re.S)
             if cl:
@@ -8136,6 +8260,9 @@ def parse_vcxproj(text):
                 if re.search(r"(?<![\w/-])[/-]sdl(?![\w-])", _vcx_tag(b, "AdditionalOptions") or ""):
                     c["cl"]["SDLCheck"] = "true"
                 c["cl_opts"] = _vcx_tag(b, "AdditionalOptions") or c.get("cl_opts", "")   # (0.16.3)
+                v = _vcx_tag(b, "StructMemberAlignment")      # (0.20.4) 구조체 멤버 정렬(/Zp). Default 도 직접 고른 값이다(시트 값을 덮는다)
+                if v is not None and v.strip().lower() in _ZP_VCX:
+                    c["zp"] = _ZP_VCX[v.strip().lower()]
                 c["std"] = _vcx_tag(b, "LanguageStandard") or c["std"]
                 c["conformance"] = _vcx_tag(b, "ConformanceMode") or c["conformance"]
             for tag in ("Link", "Lib"):
@@ -8258,6 +8385,85 @@ def _read_sheet(ctx, rel, slns, pdir, macros, seen, depth=0):
     return out
 
 
+def _sheet_props(ctx, rel, slns, pdir, macros, seen, depth=0):
+    """(0.20.4) 속성 시트 하나(가져오는 시트 포함)의 구조체 정렬(/Zp)과 포함 디렉터리(IncludePath).
+    돌려주는 값: {"zp": None 또는 (값, 시트), "notes": [..], "ip": [(IncludePath 글, 시트 폴더)] 값을 정하는 차례대로}.
+    우선순위: 시트 자신의 값이 가져오는 시트의 값보다 앞선다. 가져오는 시트끼리 값이 다르면 정하지 않는다(어느 것이 이기는지 확실하지 않음).
+    IncludePath 는 MSBuild 처럼 차례대로 평가한다(가져오는 시트 다음에 자신). 조건이 붙은 그룹의 값은 읽지 않는다"""
+    out = {"zp": None, "notes": [], "ip": []}                   # 이 시트의 결과
+    if depth > 3 or rel.lower() in seen:
+        return out
+    seen.add(rel.lower())
+    text = _read_any(ctx, rel)
+    if text is None:
+        return out                                             # 못 읽은 시트는 include 쪽(_read_sheet)이 이미 적는다
+    sdir, kids, own_zp = posixpath.dirname(rel), [], None
+    for m in re.finditer(r"<(?:VisualStudioPropertySheet|Tool)\b([^>]*)>", text):   # .vsprops
+        a = _xml_attrs(m.group(1))
+        if a.get("InheritedPropertySheets"):
+            kids += [x.strip() for x in re.split(r"[;,]", a["InheritedPropertySheets"]) if x.strip()]
+        if a.get("Name") == "VCCLCompilerTool" and "StructMemberAlignment" in a:
+            own_zp = _ZP_VCPROJ.get(a["StructMemberAlignment"].strip())
+    for g in re.finditer(r"<(PropertyGroup|ItemDefinitionGroup)\b([^>]*)>(.*?)</\1>", text, re.S):   # .props
+        if "Condition" in g.group(2):
+            if re.search(r"<(?:IncludePath|StructMemberAlignment)>", g.group(3)):
+                out["notes"].append("%s: 조건이 붙은 그룹의 정렬·포함 디렉터리 값은 읽지 않음" % rel)
+            continue
+        v = _vcx_tag(g.group(3), "StructMemberAlignment")
+        if v is not None and v.strip().lower() in _ZP_VCX:
+            own_zp = _ZP_VCX[v.strip().lower()]
+        v = _vcx_tag(g.group(3), "IncludePath") if g.group(1) == "PropertyGroup" else None
+        if v is not None:
+            out.setdefault("own_ip", []).append((v, sdir))
+    kids += [_xml_unent(x) for x in re.findall(r"<Import\s+Project=\"([^\"]+\.props)\"", text)]
+    kzp = []                                                   # 가져오는 시트들이 정한 값 [(값, 시트)]
+    for k in kids:
+        for c in _sheet_cands(ctx, k, sdir, pdir, slns, macros):
+            if _read_any(ctx, c) is None:
+                continue
+            sub = _sheet_props(ctx, c, slns, pdir, macros, seen, depth + 1)
+            out["notes"] += sub["notes"]
+            out["ip"] += sub["ip"]
+            if sub["zp"] is not None:
+                kzp.append(sub["zp"])
+            elif sub.get("zp_conflict"):
+                out["zp_conflict"] = True
+            break
+    out["ip"] += out.pop("own_ip", [])                         # 자신의 값은 가져온 시트 다음에 평가한다
+    if own_zp is not None:
+        out["zp"] = (own_zp, rel)                              # 자신의 값이 앞선다
+    elif len({v for v, _s in kzp}) == 1 and not out.get("zp_conflict"):
+        out["zp"] = kzp[-1]
+    elif kzp or out.get("zp_conflict"):
+        out["zp_conflict"] = True
+        out["notes"].append("%s: 가져오는 시트끼리 구조체 정렬 값이 다름(%s). 정하지 않음" % (rel, ", ".join("%s=%s" % (s_, v or "기본") for v, s_ in kzp)))
+    return out
+
+
+_IP_SYS_RE = re.compile(r"^\$\((?:\w*IncludePath|VCInstallDir\w*|WindowsSdkDir\w*|FrameworkSDKDir|NETFXKitsDir|UniversalCRT\w*)\)", re.I)   # 시스템 폴더(도구가 붙이지 않는다)
+
+
+def _include_path_eval(steps):
+    """(0.20.4) IncludePath 값을 차례대로 평가한다. steps: [(글, 그 글이 적힌 파일의 폴더 또는 None)].
+    $(IncludePath) 는 그때까지의 값으로 바꾸고, 적지 않은 값은 앞의 값을 덮는다. 시스템 폴더 매크로는 뺀다.
+    돌려주는 값: ([(폴더 글, 적힌 폴더)], [뺀 시스템 매크로])"""
+    cur, sysm = [], []
+    for raw, sdir in steps:
+        new = []
+        for tok in raw.split(";"):
+            t = tok.strip().strip('"').strip()
+            if not t:
+                continue
+            if re.fullmatch(r"\$\(IncludePath\)", t, re.I):
+                new += cur                                     # 앞의 값을 이 자리에 이어 붙인다
+            elif _IP_SYS_RE.match(t):
+                sysm.append(t)                                 # 컴파일러 설치 폴더 등: 빌드 환경(INCLUDE)이 맡는다
+            else:
+                new.append((t, sdir))
+        cur = new
+    return cur, sorted(set(sysm))
+
+
 def _sheet_cands(ctx, ref, first_dir, pdir, slns, macros):
     """속성 시트를 가리키는 글(ref)의 패키지 기준 경로 후보(first_dir 기준 먼저). 패키지 밖이면 .. 로 시작한다"""
     k = ref.strip().strip('"').replace("\\", "/")
@@ -8320,6 +8526,8 @@ def resolve_project_includes(ctx, projects):
                 ab += [x for x in aa if x not in ab]
             c["inc_rel"], c["inc_abs"], c["inc_skip"], c["sln_dirs"] = rel, ab, skip, slns
             c["inc_own"] = list(rel)                           # (0.15.4) 이 구성만의 폴더(헤더 자동 추가가 구성마다 실제 경로를 본다)
+            c["inc_own_abs"] = list(ab)                        # (0.20.4) 이 구성만의 밖 폴더(IncludePath 를 이 다음에 둔다)
+            _cfg_sheet_props(ctx, c, pdir, slns, macros)       # (0.20.4) 구조체 정렬과 IncludePath(프로젝트 값 > 시트 값)
         for c in cfgs:                                         # 다른 구성의 폴더를 뒤에 붙인다
             for o in cfgs:
                 if o is not c:
@@ -8328,6 +8536,50 @@ def resolve_project_includes(ctx, projects):
         for c in cfgs[:1]:
             LOG1.trace("C31", "include폴더 %s 솔루션=%s 시트=%s 풀린=%s 밖=%s 못풂=%s" % (pf, slns, c.get("sheets"), _tv(c["inc_rel"], 400),
                                                                               _tv(c["inc_abs"], 200), _tv(c["inc_skip"], 300)))
+            LOG1.trace("C31", "정렬·IncludePath %s /Zp=%s(%s) IncludePath=%s 밖=%s 메모=%s" % (pf, c.get("zp_eff") or "기본", c.get("zp_src") or "-",
+                                                                           _tv(c.get("ip_rel"), 300), _tv(c.get("ip_abs"), 200), _tv(c.get("zp_notes"), 300)))
+
+
+def _cfg_sheet_props(ctx, c, pdir, slns, macros):
+    """(0.20.4) 구성 c 의 구조체 정렬(zp_eff, zp_src)과 IncludePath 폴더(ip_rel, ip_abs)를 정한다.
+    정렬 우선순위: 추가 옵션(AdditionalOptions)에 직접 적은 /Zp > 프로젝트의 StructMemberAlignment > 속성 시트의 값.
+    시트끼리 값이 다르면 정하지 않고 메모만 남긴다(기본값으로 컴파일한다. 예전과 같다).
+    IncludePath 는 시트와 프로젝트를 적힌 차례대로 평가한다($(IncludePath) 로 앞의 값을 잇는다)"""
+    seen, zps, ip_steps, notes, conflict = set(), [], [], [], False
+    for sh in c.get("sheets") or []:                           # 프로젝트가 가져오는 시트(차례대로)
+        for cand in _sheet_cands(ctx, sh, pdir, pdir, slns, macros):
+            if _read_any(ctx, cand) is None:
+                continue
+            sp = _sheet_props(ctx, cand, slns, pdir, macros, seen)
+            notes += sp["notes"]
+            ip_steps += sp["ip"]
+            if sp["zp"] is not None:
+                zps.append(sp["zp"])
+            conflict = conflict or bool(sp.get("zp_conflict"))
+            break
+    opt = _ZP_OPT_RE.findall(c.get("cl_opts") or "")
+    if opt:
+        c["zp_eff"], c["zp_src"] = opt[-1] or "1", "추가 옵션(AdditionalOptions)"   # /Zp 만 적으면 /Zp1 과 같다
+    elif "zp" in c:
+        c["zp_eff"], c["zp_src"] = c["zp"], "프로젝트"
+    elif len({v for v, _s in zps}) == 1 and not conflict:
+        c["zp_eff"], c["zp_src"] = zps[-1][0], "속성 시트 " + zps[-1][1]
+    else:
+        c["zp_eff"], c["zp_src"] = "", ""
+        if zps or conflict:
+            notes.append("속성 시트끼리 구조체 정렬 값이 다름(%s). 정하지 않음(기본 정렬로 컴파일)"
+                         % ", ".join("%s=%s" % (s_, v or "기본") for v, s_ in zps))
+    if "ip_raw" in c:                                          # 프로젝트의 값: 시트를 가져온 다음(보통) 또는 그 앞에 적혔다
+        ip_steps = ([(c["ip_raw"], None)] + ip_steps) if c.get("ip_first") else (ip_steps + [(c["ip_raw"], None)])
+    dirs, sysm = _include_path_eval(ip_steps)
+    rel, ab = [], []
+    for raw, sdir in dirs:
+        rr, aa, why = _inc_expand(ctx, raw, pdir, slns, macros, sdir)
+        if why:
+            c.setdefault("inc_skip", []).append((raw, "IncludePath: " + why))
+        rel += [x for x in rr if x not in rel]
+        ab += [x for x in aa if x not in ab]
+    c["ip_rel"], c["ip_abs"], c["ip_sys"], c["zp_notes"] = rel, ab, sysm, notes
 
 
 _PLAT_CFG = {"x64": "x64", "x86": "Win32"}                      # (0.16.17) --platform -> 프로젝트 구성의 플랫폼 이름
@@ -8783,7 +9035,22 @@ def cl_flags_for(env, cfg, proj_dir, alt_dir=None, extra_dirs=(), roots=None, tu
     flags += [f for f in (env.get("settings_flags") or []) if f not in flags]   # (0.16.1) 이번 실행이 안내한 설정을 적용한 빌드로 검사한다
     use_rel = bool(cfg and roots and "inc_rel" in cfg)
     if use_rel:                                                # (0.14.5) 패키지 기준으로 푼 폴더
-        for rd in cfg["inc_rel"]:
+        ip_rel, ip_abs = cfg.get("ip_rel") or [], cfg.get("ip_abs") or []
+        if ip_rel or ip_abs:                                   # (0.20.4) IncludePath: 이 구성의 추가 포함 디렉터리(/I) 다음, 다른 구성의 폴더 앞
+            own, own_a = cfg.get("inc_own") or [], cfg.get("inc_own_abs") or []
+            ip_r = [x for x in ip_rel if x not in own]         # 이 구성의 폴더와 겹치지 않는 IncludePath 폴더
+            ip_a = [x for x in ip_abs if x not in own_a]
+            rest_r = [x for x in cfg["inc_rel"] if x not in own and x not in ip_r]   # 다른 구성의 폴더(넓게 보는 것)
+            rest_a = [x for x in cfg.get("inc_abs") or [] if x not in own_a and x not in ip_a]
+            seq = ([("r", x) for x in own] + [("a", x) for x in own_a] + [("r", x) for x in ip_r] + [("a", x) for x in ip_a]
+                   + [("r", x) for x in rest_r] + [("a", x) for x in rest_a])
+        else:
+            seq = [("r", x) for x in cfg["inc_rel"]] + [("a", x) for x in cfg.get("inc_abs") or []]   # 예전 차례 그대로
+        for kind_, rd in seq:
+            if kind_ == "a":
+                if ("/I" + rd) not in flags:
+                    flags.append("/I" + rd)
+                continue
             a = os.path.normpath(os.path.join(roots[0], *rd.split("/"))) if rd else roots[0]
             if ("/I" + a) not in flags:
                 flags.append("/I" + a)
@@ -8791,9 +9058,6 @@ def cl_flags_for(env, cfg, proj_dir, alt_dir=None, extra_dirs=(), roots=None, tu
                 b = os.path.normpath(os.path.join(roots[1], *rd.split("/"))) if rd else roots[1]
                 if os.path.isdir(b) and ("/I" + b) not in flags:
                     flags.append("/I" + b)
-        for ab in cfg.get("inc_abs") or []:
-            if ("/I" + ab) not in flags:
-                flags.append("/I" + ab)
     if cfg:
         for inc in ([] if use_rel else cfg["includes"]):
             inc = re.sub(r"\$\((?:ProjectDir|SolutionDir|InputDir)\)", "", inc).strip('"')
@@ -8815,6 +9079,12 @@ def cl_flags_for(env, cfg, proj_dir, alt_dir=None, extra_dirs=(), roots=None, tu
         flags.append({"0": "/MT", "1": "/MTd", "2": "/MD", "3": "/MDd"}.get(cfg["runtime"], "/MT"))
         if cfg["use_mfc"] == "2":
             flags.append("/D_AFXDLL")
+        zp = cfg.get("zp_eff")
+        if zp is None:                                         # (0.20.4) resolve_project_includes 를 거치지 않은 구성: 직접 정한다
+            opt = _ZP_OPT_RE.findall(cfg.get("cl_opts") or "")
+            zp = (opt[-1] or "1") if opt else cfg.get("zp", "")
+        if zp:
+            flags.append("/Zp" + zp)                           # 구조체 멤버 정렬(기본값이면 넣지 않는다)
     for d in extra_dirs:
         if d and os.path.isdir(d) and ("/I" + d) not in flags:
             flags.append("/I" + d)
@@ -10002,6 +10272,7 @@ def build_error_scan(ctx):
     tmo = ctx.cfg["limits"]["compile_timeout_sec"]
     rows, seen, n_send, failed = [], set(), 0, []
     n_hold = 0                                                 # (0.19.3) 선행 타입 오류로 묶어 보류한 진단 수
+    n_dup = 0                                                  # (0.20.5) 같은 함수 중복 정의(C2084)로 확인해 수동 검토로 남긴 진단 수
     ctx.build_err_counts = {}                                  # (0.16.5) (파일, 코드, 메시지) -> 원본의 건수(고친 뒤 다시 볼 때 견준다)
     ctx.build_err_tucounts = {}                                # (0.16.7) (파일, 코드, 메시지, 번역 단위) -> 그 번역 단위에서의 건수
     ctx.build_err_tulocs = {}                                  # (0.16.8) (파일, 코드, 메시지, 번역 단위) -> 원본의 줄 목록(고치지 않은 것 포함)
@@ -10063,6 +10334,14 @@ def build_error_scan(ctx):
                 why = "다루지 않는 경고"
             elif kind == "warning" and not warn_ok:
                 why = "경고(4단계): --scope warn 이상에서 보낸다"
+            elif kind != "warning" and code == "C2084":       # (0.20.5) 함수에 이미 본문이 있음: 헤더 인라인 정의와 같은 함수로 확인되면 근거를 붙여 수동 검토로
+                dup = _dup_body_check(ctx, frel, dg["line"], dg["msg"])
+                if dup.get("same"):
+                    cz = {"note": dup["note"], "cause": {"type": "같은 함수 중복 정의", "file": frel, "line": dg["line"], "code": code,
+                                                          "msg": dg["msg"][:200], "defs": []}, "role": "dup"}
+                    n_dup += 1
+                else:
+                    why = "한 곳에서 고칠 수 있는 오류로 분류하지 않은 코드(C2084: %s)" % dup.get("why", "헤더 인라인 정의와 같은 함수임을 확인하지 못함")
             elif kind != "warning" and code not in _BUILD_LLM_ERR:
                 why = "한 곳에서 고칠 수 있는 오류로 분류하지 않은 코드"
             if not why and code in _BUILD_NAME_CODES:
@@ -10085,13 +10364,14 @@ def build_error_scan(ctx):
                        "tu_keys": {rel: _diag_msg_key(dg["msg"])}, "tu_msgs": {rel: dg["msg"][:200]}}   # (0.16.8)
                 if cz is not None:
                     ent["hold"], ent["cause"] = cz["note"], cz["cause"]
-                    n_hold += 1
+                    n_hold += 1 if cz.get("role") != "dup" else 0
                 else:
                     n_send += 1
                 ctx.build_errors.setdefault(frel, []).append(ent)
                 entry_of[key] = ent
             if kind != "warning" or not why.startswith("다루지 않는"):
-                done_ = ("보류(%s): %s" % ("선행 타입 오류" if cz["role"] == "root" else "선행 타입 오류의 후속", cz["cause"]["type"])) if (cz is not None and frel) \
+                done_ = ("보류(같은 함수 중복 정의, 수동 검토): %s" % cz["note"][:160]) if (cz is not None and frel and cz.get("role") == "dup") else \
+                    ("보류(%s): %s" % ("선행 타입 오류" if cz["role"] == "root" else "선행 타입 오류의 후속", cz["cause"]["type"])) if (cz is not None and frel) \
                     else "sLLM 에 보냄(R-T3-BUILD-ERR)"
                 rows.append((frel or fab, dg["line"], code, dg["msg"][:120], why or done_))
     skipped = len(all_tus) - len(tus)
@@ -10117,9 +10397,75 @@ def build_error_scan(ctx):
                                                 "tulocs": [list(k) + [v] for k, v in ctx.build_err_tulocs.items()]})      # (0.16.8)
     if failed:
         LOG2.warn("원본 컴파일 오류 수집: 번역 단위 %d개를 컴파일하지 못함(%s)" % (len(failed), state))
-    LOG2.info("원본 컴파일 오류: 번역 단위 %d개, 진단 %d건, sLLM 에 보낼 것 %d건%s(out/build_errors.md)"
-              % (len(tus), len(rows), n_send, (", 선행 타입 오류로 묶어 보류 %d건" % n_hold) if n_hold else ""))
+    LOG2.info("원본 컴파일 오류: 번역 단위 %d개, 진단 %d건, sLLM 에 보낼 것 %d건%s%s(out/build_errors.md)"
+              % (len(tus), len(rows), n_send, (", 선행 타입 오류로 묶어 보류 %d건" % n_hold) if n_hold else "",
+                 (", 같은 함수 중복 정의(C2084)로 수동 검토 %d건" % n_dup) if n_dup else ""))
     return ctx.build_errors
+
+
+def _dup_body_check(ctx, rel, line, msg):
+    """(0.20.5) C2084(함수에 이미 본문이 있음)가 '헤더의 인라인 정의 + .cpp 의 정의' 로 같은 함수인지 확인한다. 고치지는 않는다.
+    같은 함수: 메시지의 한정 이름(Class::method, 생성자·소멸자 포함)이 그 줄의 .cpp 정의와 같고, 클래스 정의(헤더)에 같은 이름의
+    인라인 정의(선언 뒤에 본문)가 하나 있으며, 인자 형식과 끝의 const 가 같다. 하나라도 확인하지 못하면 같은 함수로 보지 않는다.
+    돌려주는 값: {"same": bool, "note": 수동 검토 메모, "why": 확인하지 못한 까닭, "hdr": (파일, 줄), "cpp": (파일, 줄)}"""
+    out = {"same": False, "why": ""}
+    if not rel or os.path.splitext(rel)[1].lower() not in (".cpp", ".cc", ".cxx", ".c"):
+        out["why"] = "오류가 난 파일이 소스(.cpp)가 아님"
+        return out
+    nm = re.search(r"'(?:[^'(]*?\s)?((?:[A-Za-z_]\w*::)+~?[A-Za-z_]\w*)\s*\(", msg or "")
+    if not nm:
+        out["why"] = "메시지에서 한정 함수 이름(클래스::함수)을 읽지 못함"
+        return out
+    qn = nm.group(1)
+    cls, m = qn.split("::")[-2], qn.split("::")[-1]
+    d0 = get_doc(ctx, rel)
+    fr = [dict(r) for r in ctx.store.q("SELECT name, sig_start, body_start, end FROM functions WHERE path=?", (rel,))]
+    here = [f for f in fr if f["name"].replace(" ", "").split("::")[-2:] == [cls, m]
+            and d0.line_of(f["sig_start"]) <= line <= d0.line_of(max(f["sig_start"], f["body_start"]))]
+    if len(here) != 1:
+        out["why"] = "오류 줄에서 %s 의 정의를 하나로 찾지 못함" % qn
+        return out
+    f = here[0]
+    impl = " ".join(d0.text[f["sig_start"]:f["body_start"]].split()).rstrip("{ ").strip()
+    es = [e for e in (_sx_structs(ctx)["defs"].get(cls) or []) if os.path.splitext(e["rel"])[1].lower() in _HDR_EXTS]
+    if len(es) != 1:
+        out["why"] = "클래스 %s 의 헤더 정의가 %d곳" % (cls, len(es))
+        return out
+    e = es[0]
+    dc = get_doc(ctx, e["rel"])
+    body = dc.struct[e["pos"]:e["end"]]
+    inl = []
+    for mm in re.finditer(r"(?<![\w:~])%s\s*\(" % re.escape(m), body):   # 생성자 이름이 소멸자(~이름)에 걸리지 않게
+        cl = _paren_close(body, mm.end() - 1)
+        if cl < 0:
+            continue
+        z = re.search(r"[;{]", body[cl + 1:])
+        if not z or z.group(0) != "{":
+            continue                                           # 선언만(본문 없음)
+        tail = body[cl + 1:cl + 1 + z.start()]
+        if tail.strip() and not re.fullmatch(r"\s*(?:const\s*)?(?::.*)?", tail, re.S):
+            continue                                           # const 와 생성자 초기화 목록 말고 다른 것이 있다
+        a = max(body.rfind(";", 0, mm.start()), body.rfind("{", 0, mm.start()), body.rfind("}", 0, mm.start())) + 1
+        labs = [a + lab.end() for lab in re.finditer(r"\b(?:public|protected|private)\s*:(?!:)", body[a:mm.start()])]
+        a = labs[-1] if labs else a
+        lead = body[a:mm.start()]
+        k = e["pos"] + a + (len(lead) - len(lead.lstrip()))
+        head = " ".join(_arg_clean(dc.text[k:e["pos"] + cl + 1]).split())
+        inl.append((dc.line_of(k), head, bool(re.match(r"\s*const\b", tail))))
+    if len(inl) != 1:
+        out["why"] = "헤더 %s 의 클래스 %s 에서 %s 의 인라인 정의가 %d곳" % (e["rel"], cls, m, len(inl))
+        return out
+    hl, head, hconst = inl[0]
+    ht, it = _param_types(head), _param_types(impl)
+    iconst = bool(re.search(r"\)\s*const\b[^)]*$", impl))
+    if ht is None or it is None or ht != it or hconst != iconst:
+        out["why"] = "헤더 인라인 정의와 .cpp 정의의 인자 형식·const 가 같음을 확인하지 못함(%s / %s)" % (head[:60], impl[:60])
+        return out
+    out.update(same=True, hdr=(e["rel"], hl), cpp=(rel, d0.line_of(f["sig_start"])),
+               note=("같은 함수 중복 정의: 헤더 %s:%d 의 인라인 정의(%s)와 %s:%d 의 정의(%s)가 같은 함수 %s 다(인자 형식 같음). "
+                     "어느 본문을 남길지(헤더를 선언으로 바꾸거나 .cpp 정의를 지움) 사람이 정한다. 자동으로 고치지 않음"
+                     % (e["rel"], hl, head[:80], rel, d0.line_of(f["sig_start"]), impl[:80], qn)))
+    return out
 
 
 def build_error_recheck(ctx):
@@ -11333,6 +11679,7 @@ def _proj_inc_dirs(ctx, pf):
         for cfg in proj.get("configs") or []:
             if "inc_rel" in cfg:                               # (0.14.5) 패키지 기준으로 푼 폴더
                 dirs += [x for x in cfg["inc_rel"] if x not in dirs]
+                dirs += [x for x in cfg.get("ip_rel") or [] if x not in dirs]   # (0.20.4) IncludePath 폴더(추가 포함 디렉터리 다음)
                 continue
             for raw in cfg.get("includes") or []:
                 inc = re.sub(r"\$\((?:ProjectDir|SolutionDir|InputDir)\)", "", norm_rel(raw)).strip('" ')
@@ -11355,7 +11702,7 @@ _TU_EXT = (".c", ".cpp", ".cxx", ".cc")
 def _cfg_own_dirs(cfg, pdir):
     """(0.15.4) 구성 하나의 include 폴더(패키지 기준). 다른 구성의 폴더는 섞지 않는다(inc_own). 옛 기록이면 inc_rel, 그것도 없으면 includes 를 푼다"""
     if "inc_own" in cfg:
-        return list(cfg["inc_own"])
+        return list(cfg["inc_own"]) + [x for x in cfg.get("ip_rel") or [] if x not in cfg["inc_own"]]   # (0.20.4) IncludePath 는 그 다음
     if "inc_rel" in cfg:
         return list(cfg["inc_rel"])
     dirs = []
@@ -19142,12 +19489,15 @@ def _req_cond_final(ctx):
         if why:
             bad.append((e, why))
             files.add(e["path"])
+    old_e0 = {f: [dict(x) for x in live_edits(ctx, f, "snapshot")] for f in files}   # (0.20.4) 스냅샷 기준 수정이 빠지면 뒤 수정의 위치를 옮긴다
+    reject_edits(ctx, [(e["id"], ("요청 조건 위반으로 뺌: " + why)[:600]) for e, why in bad])   # (0.20.4) 연결된 이슈도 수동 검토로(예전에는 '수정됨' 으로 남았다)
     for e, why in bad:
-        st.x("UPDATE edits SET status='rejected', note=? WHERE id=?", (("요청 조건 위반으로 뺌: " + why)[:600], e["id"]))
         st.x("INSERT INTO issues(path,start,end,line,source,rule_id,tier,llm,title,detail,review,status,note) "
              "VALUES(?,0,0,0,'request','REQ-COND','T3',0,?,?,0,'manual',?)",
              (e["path"], "요청사항: 최종 편집 검토에서 요청 조건을 어긴 수정을 뺌", (e["after"] or "")[:200], why))
-    for rel in sorted(files):                                  # 뺀 수정을 빼고 결과본을 다시 만든다
+    for rel in sorted(files):
+        _rebase_post_rule(ctx, rel, old_e0[rel])
+    for rel in sorted(files):                                  # 뺀 수정을 빼고 결과본을 다시 만든다(다시 검증은 _s8_final_conditions)
         d, text, _bad = build_merged(ctx, rel)
         if not write_merged(ctx, rel, d, text):
             st.x("UPDATE files SET status='변경없음' WHERE path=? AND status IN ('변경됨','부분수정')", (rel,))
@@ -19230,6 +19580,8 @@ def _requests_check(ctx):
 # ============================================================================
 LOG6 = Log("S6.sLLM수정")
 ELIDE_MARK = "/*@@ELIDED"
+_BLK_REJ = "수정 블록 %d개를 받았으나 기각함"                 # (0.20.4) 받은 블록을 검사에서 기각(예전 문구 '수정 블록을 받지 않음' 은 받지 못한 것과 헷갈렸다)
+_BLK_NONE = "수정 블록을 받지 못함"                            # (0.20.4) 응답에 블록이 처음부터 없음
 _SR_RE = re.compile(r"<{5,}[ \t]*SEARCH[ \t]*\r?\n(.*?)\r?\n={5,}[ \t]*\r?\n(.*?)(?:\r?\n)?>{5,}[ \t]*REPLACE", re.S)
 _NEED_RE = re.compile(r"NEED_CONTEXT\s*:\s*([A-Za-z_~][\w:~]*)")
 _HOLD_RE = re.compile(r"(?m)^[ \t]*HOLD[ \t]*:[ \t]*(.+?)[ \t]*$")     # (0.14.4) 근거가 없어 바꿔도 동작이 같은지 확인할 수 없음
@@ -19387,6 +19739,52 @@ def _blocks_to_edits(t, raw, quiet=False):
             reasons.append("블록 %d: %s" % (bi, why))
             bad.append(replace)
     return edits, reasons, bad
+
+
+def _trim_edit(e):
+    """(0.20.5) 수정의 앞뒤에서 바뀌지 않은 줄을 빼 실제로 바뀐 범위만 남긴다(뜻은 같다). 바뀐 것이 없으면 None"""
+    bl, al = (e["before"] or "").splitlines(True), (e["after"] or "").splitlines(True)
+    p = 0
+    while p < len(bl) and p < len(al) and bl[p] == al[p]:
+        p += 1
+    q = 0
+    while q < len(bl) - p and q < len(al) - p and bl[len(bl) - 1 - q] == al[len(al) - 1 - q]:
+        q += 1
+    nb, na = "".join(bl[p:len(bl) - q]), "".join(al[p:len(al) - q])
+    if nb == na:
+        return None
+    pre, suf = len("".join(bl[:p])), len("".join(bl[len(bl) - q:])) if q else 0
+    return dict(e, start=e["start"] + pre, end=e["end"] - suf, before=nb, after=na)
+
+
+def _hold_followup(ctx, t, left, accepted):
+    """(0.20.5) 블록과 HOLD 가 함께 온 답: 받은 블록은 두고, 블록이 없는 대상(left)만 같은 조각으로 다시 묻는 작업을 만든다.
+    추가 정의와 탐색 이력을 이어받고(근거 보강 횟수도 함께 센다), 앞 답에서 받은 수정의 줄은 다시 바꾸지 못하게 한다(frozen).
+    분할 조각·재처리 작업·이미 이어서 묻는 작업은 만들지 않는다(예전처럼 보류). 돌려주는 값: (등록한 작업 또는 None, 판정에 쓴 작업 또는 None)"""
+    if t.get("group") or t.get("view_edits") or t.get("followup") or not accepted:
+        return None, None
+    P = t["plan"]
+    mem = [(l, i) for l, i in P["members"] if i["id"] in left]
+    if not mem:
+        return None, None
+    nt = _make_task(t["path"], P["d"], t["text1"], t["ls1"], P["big"], mem, t["la"], t["lb"], P["fn"], P["guidance"], P["env"], aux=P.get("aux"))
+    _inherit_task(ctx, t, nt, whole=True)
+    nt["followup"], nt["frozen"] = t["id"], [(e["start"], e["end"]) for e in accepted]
+    nt["id"] = t["id"]                                         # 등록 전 기록(로그)에 쓰는 임시 번호. 등록하면 새 번호를 받는다
+    nt["model_hold"], nt["hold_kind"] = list(t.get("model_hold") or []), t.get("hold_kind")
+    lines = []
+    for e in accepted[:6]:
+        ln = bisect.bisect_right(t["ls1"], e["start"])
+        lines.append("// 줄 %d: %s  ->  %s" % (ln, " ".join((e["before"] or "").split())[:100], " ".join((e["after"] or "").split())[:100]))
+    _extra_add(nt, "// [앞 답에서 받은 수정] 같은 조각의 다른 대상 줄은 이미 고쳐 받았다. 아래 줄은 다시 바꾸지 않는다(SEARCH 에는 조각의 원래 글을 쓴다)\n"
+               + "\n".join(lines), [], "앞 답 수정")
+    if not _hold_evidence_round(ctx, nt, nt["model_hold"]):
+        return None, nt                                        # 근거를 더 줄 수 없다: 부르는 쪽이 보류로 적는다(nt 의 확인 사실을 메모에)
+    _register_tasks(ctx, [nt])
+    nt["over"] = t.get("over", 0)
+    LOG6.info("%s: 작업 %d 의 답에서 받은 블록 %d개는 두고, 보류한 대상 %d곳만 근거를 붙여 이어서 묻습니다(작업 %d)"
+              % (t["path"], t["id"], len(accepted), len(mem), nt["id"]))
+    return nt, nt
 
 
 def _span_hit(a, b):
@@ -19987,6 +20385,7 @@ def _hold_evidence(ctx, t, reasons, only_reasons=False):
         except Exception:
             pair = ""
         if pair and any(" ".join(x.replace("// ", "", 1).split()) not in have for x in pair.split("\n")[1:3]):   # (0.19.6) 처음 물음의 참고에 있으면 다시 넣지 않는다
+            pair = _pair_mark(pair, str(t.get("view") or ""), t.get("path"))   # (0.20.4) 읽기 전용·편집 가능 안내(중복 판정 뒤에 붙인다)
             mdp = re.search(r"^// 선언 ([^\s:]+):\d+", pair, re.M)
             add(pair, "pair", f_["name"], "선언·구현 " + f_["name"], ["%s: %s" % (f_["name"], pair.split("\n")[-1].replace("// ", "")[:100])],
                 other=bool(mdp and mdp.group(1) != t.get("path")))
@@ -20049,6 +20448,7 @@ def _hold_evidence(ctx, t, reasons, only_reasons=False):
     budget = total - tok("x" * _EV_WARN_RES) - tok(head)       # (0.19.9) 누락 알림 자리를 먼저 뗀 본문 예산
     body, used_n, dropped = [], 0, []
     found, brief = [], []
+    seg_names = t["ev_seg_names"] = []                         # (0.20.4) 넣은 근거 항목의 이름(부르는 쪽이 추가 정의 구획에 붙인다)
     t["ev_budget"] = total                                     # (0.20.0) 이 차례의 근거 예산(토큰)
     for it in items:                                           # 모은 차례대로(정정 -> 정의 -> 선언·구현 -> 부르는 곳) 예산 안에서 넣는다
         need = tok(it["text"])
@@ -20063,6 +20463,7 @@ def _hold_evidence(ctx, t, reasons, only_reasons=False):
                 cut = "\n".join(keep) + "\n// (이 정의는 %d줄 가운데 앞 %d줄만 넣음. 나머지 %d줄은 근거 예산으로 뺌)" % (len(lines_), len(keep), len(lines_) - len(keep))
                 body.append(cut)
                 used_n += tok(cut)
+                seg_names.extend(_ev_item_names(it))           # (0.20.4)
                 dropped.append("%s 의 정의(뒤 %d줄 뺌)" % (it["name"], len(lines_) - len(keep)))
                 found.append(it["key"])
                 brief.extend(it["brief"])
@@ -20076,6 +20477,7 @@ def _hold_evidence(ctx, t, reasons, only_reasons=False):
             continue
         body.append(it["text"])
         used_n += need
+        seg_names.extend(_ev_item_names(it))                   # (0.20.4) 이 근거 글이 다루는 이름(나눈 조각에 옮길지 가린다)
         if it["key"] not in found:
             found.append(it["key"])
         brief.extend(it["brief"])
@@ -20185,6 +20587,7 @@ def _task_fns(ctx, t):
         rows = []
     spans = [(d0.line_of(r["sig_start"]), d0.line_of(max(r["end"] - 1, r["sig_start"])), r) for r in rows]
     out, seen = [], set()
+    fmap = t.setdefault("fn_of", {}) if isinstance(t, dict) else {}   # (0.20.5) 대상 이슈 번호 -> 그 줄이 속한 가장 안쪽 함수(HOLD 대상과 대조를 잇는다)
     for f_ in list((t.get("plan") or {}).get("fn") or [])[:1]:   # 계획의 첫 함수를 앞에
         out.append(f_)
         seen.add((f_["name"], f_["sig_start"]))
@@ -20193,49 +20596,169 @@ def _task_fns(ctx, t):
         if not inner:
             continue
         a, b, r = min(inner, key=lambda x: x[1] - x[0])       # 가장 안쪽 함수
+        if _iid(_i) is not None:                          # 이슈 행(시험의 가짜 작업은 숫자·빈 dict 일 수 있다)
+            fmap[_iid(_i)] = r
         if (r["name"], r["sig_start"]) not in seen:
             seen.add((r["name"], r["sig_start"]))
             out.append(r)
     return out
 
 
-def _decl_impl_pair(ctx, d0, f):
-    """(0.19.4) 메서드 f(Class::method)의 클래스 안 선언 줄과 구현 머리를 나란히 적은 근거 글. 클래스 정의(구조 분석)에서 선언을 찾지 못하면 빈 글.
-    인자 형식을 견주어 같음·다름·견주지 못함을 적는다(오버로드가 여럿이면 인자 수가 맞는 것)."""
+def _iid(i):
+    """(0.20.5) 대상 항목의 이슈 번호(이슈 행·dict 가 아니거나 번호가 없으면 None)"""
+    try:
+        return i["id"]
+    except (TypeError, KeyError, IndexError):
+        return None
+
+
+def _target_pairs(ctx, t):
+    """(0.20.5) 대상 이슈 번호 -> 그 대상 줄이 속한 함수의 선언·구현 대조 정보(_decl_impl_info). 클래스 메서드가 아닌 대상은 없다.
+    한 작업 안에서 다시 계산하지 않게 작업에 둔다"""
+    if t.get("pairs") is not None:
+        return t["pairs"]
+    d0 = (t.get("plan") or {}).get("d")
+    out = {}
+    if d0 is None:
+        return out
+    try:
+        _task_fns(ctx, t)
+    except Exception:
+        return out
+    cache = {}
+    for iid, f_ in (t.get("fn_of") or {}).items():
+        key = (f_["name"], f_["sig_start"])
+        if key not in cache:
+            try:
+                cache[key] = _decl_impl_info(ctx, d0, f_)
+            except Exception:
+                cache[key] = None
+        if cache[key]:
+            out[iid] = cache[key]
+    t["pairs"] = out
+    return out
+
+
+def _decl_in_prompt(t, info):
+    """(0.20.5) 대조 정보의 선언 글이 이 작업의 물음(조각, 참고, 추가 정의, 물음 전문)에 실제로 들어갔는가"""
+    if not info or not info.get("decl_text"):
+        return False
+    have = " ".join(" ".join(str(x or "") for x in (t.get("view"), t.get("refs_text"), (t.get("fmt") or {}).get("context"),
+                                                    t.get("extra"), t.get("prompt"))).split())
+    return " ".join(info["decl_text"].split())[:200] in have
+
+
+def _ev_path_check(ctx, t, iid):
+    """(0.20.5) 대상 이슈 하나에 현재 파일(이 작업)에서 고칠 길이 없는지 도구가 판정한다. 돌려주는 값: (길이 없음 True/False, 확인한 사실 글, 물음의 선언과 이었는가).
+    길이 없음으로 보는 것은 모두 확인될 때만: 이 대상 줄이 속한 메서드의 선언이 다른 파일에 있고 그 선언 글이 물음에 들어갔으며,
+    선언과 구현의 인자 형식이 같고, 대상 줄이 구현 머리(시그니처) 줄이다(구현 머리만 고치면 선언과 어긋난다).
+    본문 줄이거나, 인자 형식이 다르거나(구현을 선언에 맞출 수 있다), 선언을 줬는지 확인하지 못하면 길이 있음(또는 판정 못 함)으로 본다"""
+    info = _target_pairs(ctx, t).get(iid)
+    line = next((l for l, i in (t.get("plan") or {}).get("members") or [] if _iid(i) == iid), 0)
+    if not info:
+        return False, "대상 줄 %d: 클래스 메서드의 선언·구현 대조가 없음(현재 파일에서 고칠 길이 없다고 볼 근거 없음)" % line, False
+    if not info.get("decl_rel"):
+        return False, "대상 줄 %d(%s): 대응 선언을 찾지 못함" % (line, info["fn"]), False
+    where = "%s:%d" % (info["decl_rel"], info["decl_line"])
+    if info["decl_rel"] == t.get("path"):
+        return False, "대상 줄 %d(%s): 선언 %s 이 같은 파일" % (line, info["fn"], where), False
+    if not _decl_in_prompt(t, info):
+        return False, "대상 줄 %d(%s): 선언 %s 이 물음에 들어갔는지 확인하지 못함" % (line, info["fn"], where), False
+    head = info["impl_head"][0] <= line <= info["impl_head"][1] and info["impl_rel"] == t.get("path")
+    if info["cmp"] != "same":
+        return False, "대상 줄 %d(%s): 선언 %s(물음에 있음)과 구현 %s:%d 의 인자 형식이 %s(구현을 선언에 맞추는 길이 있을 수 있다)" % (
+            line, info["fn"], where, info["impl_rel"], info["impl_line"], "다름" if info["cmp"] == "diff" else "견주지 못함"), True
+    if not head:
+        return False, "대상 줄 %d(%s): 선언 %s(물음에 있음), 시그니처 같음, 대상 줄이 함수 본문(현재 파일에서 고칠 수 있다)" % (line, info["fn"], where), True
+    return True, "대상 줄 %d(%s): 선언 %s(물음에 있음)과 구현 머리 %s:%d 의 인자 형식이 같고 대상 줄이 구현 머리다" % (
+        line, info["fn"], where, info["impl_rel"], info["impl_line"]), True
+
+
+def _pair_mark(pair, view, rel):
+    """(0.20.4) 선언·구현 대조 글(_decl_impl_pair)에 읽기 전용·편집 가능을 붙인다. 구현 머리의 첫 줄이 [코드 조각](view) 안에 있으면
+    '[코드 조각] 안 N번째 줄에도 있다(그 줄은 고칠 수 있다)', 선언이 다른 파일이거나 조각 밖이면 '(조각 밖, 읽기 전용)'.
+    같은 구현이 참고에 함께 보인다는 이유로 조각 안의 줄을 고칠 수 없다고 해석하지 않게 한다"""
+    if not pair:
+        return pair
+    vl = [" ".join(x.split()) for x in (view or "").split("\n")]
+    out = []
+    for ln in pair.split("\n"):
+        mi = re.match(r"^// 구현 ([^\s:]+):(\d+): (.*)$", ln)
+        md = re.match(r"^// 선언 ([^\s:]+):(\d+): (.*)$", ln)
+        if mi:
+            head = " ".join(mi.group(3).split())
+            k = next((i for i, x in enumerate(vl, 1) if x and (head.startswith(x) or x.startswith(head[:60])) and len(x) >= 8), 0)
+            ln += ("  <- 코드 조각 안 %d번째 줄에도 있다(그 줄은 고칠 수 있다. 여기 글은 읽기 전용 참고)" % k) if k else "  (조각 밖, 읽기 전용)"
+        elif md:
+            dl = " ".join(md.group(3).split())
+            inside = md.group(1) == rel and any(x and len(x) >= 8 and dl.startswith(x) for x in vl)
+            ln += "  <- 코드 조각 안에도 있다(그 줄은 고칠 수 있다)" if inside else "  (조각 밖, 읽기 전용)"
+        out.append(ln)
+    return "\n".join(out)
+
+
+def _decl_impl_info(ctx, d0, f):
+    """(0.20.5) 메서드 f(Class::method)의 선언·구현 대조를 대상별 정보로 돌려준다(글은 _decl_impl_pair 가 이것으로 만든다).
+    돌려주는 값: None(클래스 메서드가 아님) 또는 {"fn", "cls", "method", "impl_rel", "impl_line", "impl_head": (첫 줄, 끝 줄), "impl_text",
+      "decl_rel", "decl_line", "decl_text", "cls_rel", "cls_line", "cmp": nocls|nodecl|same|diff|unknown, "dt", "it"}.
+    HOLD 대상 줄과 이 대조를 이어 '이 대상의 선언을 줬는가', '현재 파일에서 고칠 길이 있는가' 를 판정하는 데 쓴다"""
+    f = dict(f)
     parts_ = f["name"].split("::")
     if len(parts_) < 2:
-        return ""
+        return None
     cls, m = parts_[-2], parts_[-1]
-    impl0 = " ".join(d0.text[f["sig_start"]:f["body_start"]].split()).rstrip("{ ").strip()
+    impl = " ".join(d0.text[f["sig_start"]:f["body_start"]].split()).rstrip("{ ").strip()   # 구현 머리(여는 중괄호 앞까지)
+    info = {"fn": f["name"], "cls": cls, "method": m, "impl_rel": d0.rel, "impl_line": d0.line_of(f["sig_start"]),
+            "impl_head": (d0.line_of(f["sig_start"]), d0.line_of(max(f["sig_start"], f["body_start"] - 1))), "impl_text": impl,
+            "decl_rel": "", "decl_line": 0, "decl_text": "", "cls_rel": "", "cls_line": 0, "cmp": "nocls", "dt": None, "it": _param_types(impl)}
     es = _sx_structs(ctx)["defs"].get(cls) or []
-    if not es:                                                 # (0.19.5) 클래스 정의가 없다고 적는다(빈 글로 넘기지 않는다)
-        return ("// 선언과 구현 시그니처(%s)\n// 선언: 패키지에서 클래스 %s 의 정의를 찾지 못함\n// 구현 %s:%d: %s\n// 비교: 대응 선언 없음(클래스 정의 없음)"
-                % (f["name"], cls, d0.rel, d0.line_of(f["sig_start"]), impl0[:200]))
+    if not es:                                                 # (0.19.5) 클래스 정의가 없다
+        return info
     e = es[_pick_by_file(ctx, d0.rel, [x["rel"] for x in es])[0][0]] if len(es) > 1 else es[0]
+    info.update(cls_rel=e["rel"], cls_line=e["line"], cmp="nodecl")
     dc = get_doc(ctx, e["rel"])
     body = dc.struct[e["pos"]:e["end"]]                        # 주석·문자열을 가린 클래스 본문
-    impl = " ".join(d0.text[f["sig_start"]:f["body_start"]].split()).rstrip("{ ").strip()
-    it = _param_types(impl)
+    it = info["it"]
     best = None
     for mm in re.finditer(r"(?<![\w~:])%s\s*\(" % re.escape(m), body):
-        a = body.rfind(";", 0, mm.start())
-        a = max(a, body.rfind("{", 0, mm.start()), body.rfind("}", 0, mm.start()), body.rfind(":", 0, mm.start()) if body[mm.start() - 1:mm.start()] != ":" else -1) + 1
+        a = max(body.rfind(";", 0, mm.start()), body.rfind("{", 0, mm.start()), body.rfind("}", 0, mm.start())) + 1
+        labs = [a + lab.end() for lab in re.finditer(r"\b(?:public|protected|private)\s*:(?!:)", body[a:mm.start()])]
+        if labs:
+            a = labs[-1]                                       # (0.20.4) 접근 지정자 뒤에서 시작(예전에는 std::string 의 '::' 에서 잘랐다)
         z = re.search(r"[;{]", body[mm.start():])
         if not z:
             continue
-        pos = e["pos"] + a
-        decl = " ".join(dc.text[pos:e["pos"] + mm.start() + z.start()].split())
+        lead = body[a:mm.start()]
+        k = a + (len(lead) - len(lead.lstrip()))               # (0.20.4) 주석을 가린 본문에서 첫 글자: 앞 주석 줄이 아니라 실제 선언이 시작하는 줄
+        pos = e["pos"] + k
+        decl = " ".join(_arg_clean(dc.text[pos:e["pos"] + mm.start() + z.start()]).split())   # 선언 안의 주석도 뺀다
         dt = _param_types(decl)
         if best is None or (dt is not None and it is not None and len(dt) == len(it)):
-            best = (dc.line_of(pos + (len(dc.text[pos:]) - len(dc.text[pos:].lstrip()))), decl, dt)
-    if best is None:                                           # (0.19.5) 클래스는 있으나 그 메서드의 선언이 없다고 적는다
-        return ("// 선언과 구현 시그니처(%s)\n// 선언: 클래스 %s(%s:%d)에서 대응 선언 %s( 을 찾지 못함\n// 구현 %s:%d: %s\n// 비교: 대응 선언 없음"
-                % (f["name"], cls, e["rel"], e["line"], m, d0.rel, d0.line_of(f["sig_start"]), impl[:200]))
+            best = (dc.line_of(pos), decl, dt)
+    if best is None:                                           # (0.19.5) 클래스는 있으나 그 메서드의 선언이 없다
+        return info
     ln, decl, dt = best
-    cmpw = "견주지 못함" if (dt is None or it is None) else ("인자 형식 같음" if dt == it else "인자 형식 다름: 선언 (%s) / 구현 (%s)" % (", ".join(dt), ", ".join(it)))
-    return ("// 선언과 구현 시그니처(%s)\n// 선언 %s:%d: %s\n// 구현 %s:%d: %s\n// 비교: %s"
-            % (f["name"], e["rel"], ln, decl[:200], d0.rel, d0.line_of(f["sig_start"]), impl[:200], cmpw))
+    info.update(decl_rel=e["rel"], decl_line=ln, decl_text=decl, dt=dt,
+                cmp="unknown" if (dt is None or it is None) else ("same" if dt == it else "diff"))
+    return info
 
+
+def _decl_impl_pair(ctx, d0, f, info=None):
+    """(0.19.4) 메서드 f(Class::method)의 클래스 안 선언 줄과 구현 머리를 나란히 적은 근거 글. 클래스 메서드가 아니면 빈 글.
+    인자 형식을 견주어 같음·다름·견주지 못함을 적는다(오버로드가 여럿이면 인자 수가 맞는 것). (0.20.5) 대상별 정보(_decl_impl_info)로 만든다"""
+    i = info if info is not None else _decl_impl_info(ctx, d0, f)
+    if not i:
+        return ""
+    if i["cmp"] == "nocls":                                    # (0.19.5) 클래스 정의가 없다고 적는다(빈 글로 넘기지 않는다)
+        return ("// 선언과 구현 시그니처(%s)\n// 선언: 패키지에서 클래스 %s 의 정의를 찾지 못함\n// 구현 %s:%d: %s\n// 비교: 대응 선언 없음(클래스 정의 없음)"
+                % (i["fn"], i["cls"], i["impl_rel"], i["impl_line"], i["impl_text"][:200]))
+    if i["cmp"] == "nodecl":                                   # (0.19.5) 클래스는 있으나 그 메서드의 선언이 없다고 적는다
+        return ("// 선언과 구현 시그니처(%s)\n// 선언: 클래스 %s(%s:%d)에서 대응 선언 %s( 을 찾지 못함\n// 구현 %s:%d: %s\n// 비교: 대응 선언 없음"
+                % (i["fn"], i["cls"], i["cls_rel"], i["cls_line"], i["method"], i["impl_rel"], i["impl_line"], i["impl_text"][:200]))
+    dt, it = i["dt"], i["it"]
+    cmpw = "견주지 못함" if i["cmp"] == "unknown" else ("인자 형식 같음" if i["cmp"] == "same" else "인자 형식 다름: 선언 (%s) / 구현 (%s)" % (", ".join(dt), ", ".join(it)))
+    return ("// 선언과 구현 시그니처(%s)\n// 선언 %s:%d: %s\n// 구현 %s:%d: %s\n// 비교: %s"
+            % (i["fn"], i["decl_rel"], i["decl_line"], i["decl_text"][:200], i["impl_rel"], i["impl_line"], i["impl_text"][:200], cmpw))
 
 def _ev_counter(ctx):
     """(0.19.1) 근거 찾기 통계(asked 다시 물음, none 찾은 근거 없음, fixed 그 뒤 고침, still 그 뒤에도 보류, nochg_hold NO_CHANGE 를 보류로 읽음)"""
@@ -20273,13 +20796,67 @@ def _reject_evidence(ctx, t):
             t[k] = v
     if not txt:
         return False
-    t["extra"] = (t["extra"] + "\n" + txt.replace("[근거 찾기: 도구가 코드에서 찾은 근거]", "[근거 찾기: 기각 사유에 나온 이름의 정의·값]", 1)).strip()
+    _extra_add(t, txt.replace("[근거 찾기: 도구가 코드에서 찾은 근거]", "[근거 찾기: 기각 사유에 나온 이름의 정의·값]", 1),
+               t.pop("ev_seg_names", None) or found, "기각 근거")   # (0.20.4) 구획으로도 남긴다
     t["feedback"] = (t.get("feedback") or "") + "\n- 기각 사유에 나온 이름의 정의·값을 [추가 정의]의 [근거 찾기]에 붙였다. 그 근거를 보고 다시 고친다."
     t["rej_ev_names"] = list(found)
     _ev_counter(ctx)["rej"] += 1
     LOG6.info("%s: 작업 %d 의 기각 재질문에 기각 사유의 근거(%s)를 붙입니다" % (t["path"], t["id"], ", ".join(found)[:160]))
     LOG6.trace("C49", "기각근거 작업=%d 찾은것=%s 예산=%s" % (t["id"], ",".join(found)[:200], budget))
     return True
+
+
+def _extra_add(t, text, names, src):
+    """(0.20.4) [추가 정의]에 글을 붙이고 구획(어떤 이름을 다루는가, 어디서 왔는가)으로도 남긴다.
+    분할 재계획(_replan)이 자식 조각마다 그 조각의 이름에 해당하는 구획만 옮기는 데 쓴다"""
+    t["extra"] = (t["extra"] + "\n" + text).strip()
+    t.setdefault("extra_segs", []).append({"text": text.strip(), "names": [n for n in OrderedDict.fromkeys(names or []) if n], "src": src})
+
+
+def _ev_item_names(it):
+    """(0.20.4) 근거 항목이 다루는 이름. 참고 정정은 정정한 함수 이름들, 그 밖은 항목 이름"""
+    if it.get("kind") == "fix":
+        return re.findall(r"`- ([A-Za-z_]\w*)", it.get("text") or "")
+    return [it["name"]] if it.get("name") else []
+
+
+_INHERIT_KEYS = ("ctx_rounds", "ev_rounds", "ev_names", "ev_brief", "ev_kinds", "ev_none", "ev_dup", "rej_ev", "rej_ev_names",
+                 "ev_full_other", "ev_hdr", "post_fb", "post_round", "post_err")   # (0.20.4) 다시 계획한 작업이 이어받는 탐색 이력
+
+
+def _inherit_task(ctx, t, nt, whole):
+    """(0.20.4) 다시 계획한 작업(nt)에 옛 작업(t)이 확보한 추가 정의·근거와 탐색 이력을 옮긴다. 돌려주는 값: 옮기지 않은 구획 수.
+    whole=True(주변 줄만 줄임, 대상 줄 같음): 그대로 옮긴다.
+    whole=False(분할): 구획마다 그 이름이 새 조각(코드 조각과 대상 줄)에 나올 때만 옮긴다. 이 함수 자체(부르는 곳 근거)는 늘 옮긴다.
+      새 조각의 참고·조각에 이미 다 든 구획은 다시 넣지 않는다. 이력(정의 요청·근거 찾기 횟수, 찾아본 이름)은 그대로 이어받아
+      이미 찾은 것을 다시 찾느라 호출을 쓰지 않게 한다. 구획 기록이 없는 옛 글(0.20.3 이전 상태)은 통째로 옮긴다."""
+    for k in _INHERIT_KEYS:
+        if t.get(k) is not None:
+            nt[k] = list(t[k]) if isinstance(t[k], list) else t[k]
+    nt["forced"] = list(t.get("forced") or [])
+    segs = t.get("extra_segs") or []
+    if whole or not segs or "\n".join(x["text"] for x in segs).strip() != (t.get("extra") or "").strip():
+        nt["extra"], nt["extra_segs"] = t.get("extra") or "", [dict(x) for x in segs]
+        return 0
+    code = mask_code(str(nt.get("view") or ""))[0]
+    fns = (nt.get("plan") or {}).get("fn") or []
+    fn = str(dict(fns[0]).get("name") or "").split("::")[-1] if fns and fns[0] else ""   # 이 조각의 함수(부르는 곳 근거는 늘 관계있다). 표의 행일 수 있다
+    have = " ".join(" ".join(str(nt.get(k) or "") for k in ("view", "refs_text")).split())
+    keep, drop = [], 0
+    for sg in segs:
+        names = sg.get("names") or []
+        rel_ = any(n == fn or re.search(r"(?<!\w)%s(?!\w)" % re.escape(n.split("::")[-1]), code) for n in names) if names else True   # 이름이 없는 구획은 옮긴다
+        lines_ = [" ".join(x.split()) for x in sg["text"].split("\n") if x.strip() and not x.strip().startswith("//")]
+        if not rel_ or (lines_ and all(x in have for x in lines_)):
+            drop += 1                                          # 이 조각과 관계없거나 새 조각의 참고에 이미 다 들었다
+            continue
+        keep.append(dict(sg))
+    nt["extra_segs"] = keep
+    nt["extra"] = "\n".join(x["text"] for x in keep).strip()
+    if nt["extra"]:
+        nt["extra"] = _fit_extra(ctx, nt, nt["extra"], "옮긴 근거")   # 새 조각의 송신 여유 안에서
+    nt["extra_inherit"] = {"kept": len(keep), "dropped": drop}
+    return drop
 
 
 def _fit_extra(ctx, t, txt, what="정의"):
@@ -20298,35 +20875,58 @@ def _fit_extra(ctx, t, txt, what="정의"):
 
 def _hold_evidence_round(ctx, t, holds):
     """(0.19.1) 근거 부족(HOLD) 답을 받았을 때: 근거를 찾아 다시 물으면 True. 찾은 근거가 없거나 횟수를 다 썼으면 False(부르는 쪽이 보류로 적는다).
-    다시 물어 받은 수정은 모두 검토 대상이며 '근거 보강 후 수정' 으로 적는다."""
+    다시 물어 받은 수정은 모두 검토 대상이며 '근거 보강 후 수정' 으로 적는다.
+    (0.20.5) 범위 밖(modify) 보류는 대상 이슈마다 판정한다(_ev_path_check): 모든 대상이 '현재 파일에서 고칠 길이 없음' 으로 확인될 때만
+    다시 묻지 않는다. 다른 파일 선언을 줬다는 것, 정의를 다 줬다는 것만으로는 멈추지 않는다. 새로 찾은 근거가 없어도, 대상과 이은 선언이
+    물음에 있고 현재 파일에서 고칠 길이 있는 대상이 있으면 그 확인 사실을 안내로 주고 한 번 더 묻는다(근거 보강 횟수에 센다)"""
     stat = _ev_counter(ctx)
     n = hold_evidence_rounds(ctx)                              # (0.19.5) 명령줄 --hold-evidence-rounds, 설정, 기본 1
     kind = _ev_hold_kind(holds)                                # (0.19.5) '정의가 더 필요' 와 '선언·헤더 자체를 고쳐야 함' 을 나눈다
     t.setdefault("ev_kinds", []).append(kind or "그 밖")
-    given = (t.get("ev_rounds", 0) >= 1 and t.get("ev_full_other")) or _ev_other_given(t)   # (0.19.6) 처음 물음에 다른 파일의 선언(선언·구현 대조)을 이미 줬어도 된다
-    if kind == "modify" and given and not _ev_unprovided(ctx, t, holds):
-        stat["hdr"] += 1                                       # (0.19.4) 완전한 정의를 실제로 준 뒤에도 작업 범위 밖(헤더·선언)을 고쳐야 한다는 보류: 다시 묻지 않는다
-        stat["still"] += 1
-        t["ev_hdr"] = True
-        return False
+    checks = {}
+    if kind == "modify":
+        tids = [x for x in (t.get("hold_targets") or t.get("issue_ids") or []) if x not in (t.get("scrt_hold") or {})]
+        checks = {x: _ev_path_check(ctx, t, x) for x in tids}
+        t["ev_path"] = {x: v[1] for x, v in checks.items()}   # 대상별로 확인한 사실(메모에 그대로 적는다)
+        if tids and all(v[0] for v in checks.values()) and not _ev_unprovided(ctx, t, holds):
+            stat["hdr"] += 1                                   # (0.19.4) 다시 묻지 않는 범위 밖 보류(모든 대상에 현재 파일 경로 없음)
+            stat["still"] += 1
+            t["ev_hdr"] = True
+            return False
     if t.get("ev_rounds", 0) >= n:
-        if t.get("ev_names"):
+        if t.get("ev_names") or t.get("ev_link"):
             stat["still"] += 1                                 # 근거를 주었는데도 보류
         return False
     t["ev_rounds"] = t.get("ev_rounds", 0) + 1
     txt, found, brief = _hold_evidence(ctx, t, holds)
     if not txt:
+        link = [v[1] for v in checks.values() if not v[0] and v[2]]   # 선언과 이었고 현재 파일에서 고칠 길이가 있는 대상
+        if link:                                               # (0.20.5) 새 근거는 없지만 이미 준 선언을 대상과 이어 알려 준다
+            stat["asked"] += 1
+            t["ev_link"], t["ev_none"] = link, list(brief)
+            t["attempts"] -= 1
+            t["feedback"] = ("- 앞 답은 작업 범위 밖 수정이 필요하다는 보류(HOLD)였다: %s. 도구가 대상마다 확인한 사실: %s. "
+                             "선언은 이미 [참고]에 있다(새로 붙인 근거 없음). 이 조각(현재 파일) 안에서 고칠 수 있으면 고친다(이 수정은 사람이 검토한다). "
+                             "그래도 조각 밖(헤더·선언·다른 파일)을 고쳐야만 풀리면 HOLD: [범위밖] 까닭 을 다시 쓴다."
+                             % ("; ".join(holds)[:200], "; ".join(link)[:500]))
+            LOG6.info("%s: 작업 %d 의 범위 밖 보류: 새 근거는 없지만 대상과 이은 선언·구현 확인 사실을 주고 다시 묻습니다" % (t["path"], t["id"]))
+            LOG6.trace("C49", "근거찾기 작업=%d 새근거=없음 대상확인=%s" % (t["id"], _tv(link, 500)))
+            return True
         stat["none"] += 1
         t["ev_none"] = list(brief)                             # 찾아본 이름
         LOG6.trace("C49", "근거찾기 작업=%d 찾은것=없음 찾아본이름=%s" % (t["id"], ",".join(brief)[:200]))
         return False
     stat["asked"] += 1
     t["ev_names"], t["ev_brief"] = found, brief
-    t["extra"] = (t["extra"] + "\n" + txt).strip()
+    _extra_add(t, txt, t.pop("ev_seg_names", None) or found, "근거 찾기")   # (0.20.4) 구획으로도 남긴다
     t["attempts"] -= 1                                         # 근거 보강은 실패 횟수로 세지 않는다
     t["feedback"] = ("- 앞 답은 " + _HOLD_KIND_LABEL.get(kind or "", "근거 부족") + "(HOLD)이었다: %s. 도구가 코드에서 찾은 근거를 [추가 정의]의 [근거 찾기]에 붙였다. "
                      "이 근거로 바꿔도 동작이 같다고 확인되면 고친다(이 수정은 사람이 검토한다). 고칠 필요가 없다고 확인되면 NO_CHANGE: 까닭 을, "
                      "그래도 근거가 부족하면 HOLD: [근거부족] 사유 를, 조각 밖(헤더·선언·다른 파일)을 고쳐야만 풀리면 HOLD: [범위밖] 사유 를 쓴다." % "; ".join(holds)[:200])
+    link = [v[1] for v in checks.values() if not v[0] and v[2]]
+    if link:                                                   # (0.20.5) 범위 밖 보류: 대상과 이은 선언·구현 확인 사실도 함께 준다
+        t["ev_link"] = link
+        t["feedback"] += " 도구가 대상마다 확인한 사실: %s." % "; ".join(link)[:500]
     LOG6.info("%s: 작업 %d 의 근거 부족(HOLD) 답에 코드에서 찾은 근거(%s)를 붙여 다시 묻습니다" % (t["path"], t["id"], ", ".join(found)[:160]))
     LOG6.trace("C49", "근거찾기 작업=%d 찾은것=%s" % (t["id"], _tv(txt, 600)))
     return True
@@ -20387,14 +20987,21 @@ def _ev_hold_kind(holds):
     return ""
 
 
-def _ev_other_given(t):
-    """(0.19.6) 처음 물음의 참고에 다른 파일(헤더)에 있는 선언을 선언·구현 대조로 이미 주었는가"""
-    refs = str(t.get("refs_text") or "") + "\n" + str((t.get("fmt") or {}).get("context") or "")
-    return any(m.group(1) != t.get("path") for m in re.finditer(r"선언·구현 대조\([^)]*\): 선언 ([^\s:]+):\d+", refs))
+def _ev_other_given(t, ctx=None, iid=None):
+    """(0.19.6) 처음 물음의 참고에 다른 파일(헤더)에 있는 선언을 선언·구현 대조로 이미 주었는가.
+    (0.20.5) ctx 를 주면 대상과 잇는다: 대상 이슈(iid, 없으면 대상 가운데 하나라도)가 속한 함수 -> 그 선언 파일·줄 -> 그 선언 글이 물음에 있는가.
+    아무 대조나 다른 파일이라는 것만으로는 참이 아니다. ctx 가 없으면 예전 판정(옛 호출)"""
+    if ctx is None:
+        refs = str(t.get("refs_text") or "") + "\n" + str((t.get("fmt") or {}).get("context") or "")
+        return any(m.group(1) != t.get("path") for m in re.finditer(r"선언·구현 대조\([^)]*\): 선언 ([^\s:]+):\d+", refs))
+    pairs = _target_pairs(ctx, t)
+    ids = [iid] if iid is not None else list(t.get("issue_ids") or [])
+    return any(pairs.get(x) and pairs[x].get("decl_rel") and pairs[x]["decl_rel"] != t.get("path") and _decl_in_prompt(t, pairs[x]) for x in ids)
 
 
 def _ev_unprovided(ctx, t, holds):
-    """(0.19.5) 보류 사유에 나온 이름 가운데 코드에 정의가 있는데 아직 다 주지 않은 것(정의 본문의 줄이 하나라도 빠짐). 질의를 멈추기 전에 '대상 정의를 실제로 줬는가' 를 본다"""
+    """(0.19.5) 보류 사유에 나온 이름 가운데 코드에 정의가 있는데 아직 다 주지 않은 것(정의 본문의 줄이 하나라도 빠짐). 질의를 멈추기 전에 '대상 정의를 실제로 줬는가' 를 본다.
+    (0.20.5) 빠졌는지만 판정한다. 빈 목록(다 줬음)은 '현재 파일에서 고칠 수 없음' 이 아니다(그 판정은 대상별 _ev_path_check)"""
     have = " ".join(" ".join(str(t.get(k) or "") for k in ("view", "refs_text", "extra", "prompt")).split())
     out = []
     for w in re.findall(r"[A-Za-z_]\w+", " ".join(holds)):
@@ -20438,16 +21045,20 @@ def _hold_head(t):
 
 def _hold_ev_note(t):
     """(0.19.1) 보류 메모에 덧붙일 근거 찾기 결과(사람이 볼 근거 요약)"""
-    if t.get("ev_hdr"):                                        # (0.19.4)
-        return (" / 근거 찾기: 완전한 정의를 주었으나 헤더(선언)를 고쳐야 한다는 보류. 이 작업 범위에서 헤더를 고칠 수 없어 보류(다시 묻지 않음)(%s)"
-                % "; ".join(t.get("ev_brief") or t.get("ev_names") or [])[:200])
+    facts = "; ".join((t.get("ev_path") or {}).values())[:400]   # (0.20.5) 대상별로 도구가 실제로 확인한 사실만
+    if t.get("ev_hdr"):                                        # (0.19.4) (0.20.5) '헤더를 고쳐야 한다' 고 단정하지 않는다
+        return (" / 근거 찾기(도구 확인): %s. 구현 머리만 고치면 선언과 어긋나 이 작업(현재 파일)에서 고칠 길이 없다고 판정해 다시 묻지 않음"
+                % (facts or "대상별 확인 사실 없음"))
+    if t.get("ev_link") and not t.get("ev_names"):           # (0.20.5) 새 근거 없이 대상별 확인 사실로 다시 물은 경우
+        return " / 근거 찾기: 새로 찾은 근거는 없어 대상별 확인 사실을 주고 다시 물었으나 여전히 보류(도구 확인: %s)" % facts
     if t.get("ev_names"):
-        return " / 근거 찾기: 찾은 근거를 주고 다시 물었으나 여전히 보류(%s)" % "; ".join(t.get("ev_brief") or t["ev_names"])[:240]
+        return " / 근거 찾기: 찾은 근거를 주고 다시 물었으나 여전히 보류(%s)%s" % (
+            "; ".join(t.get("ev_brief") or t["ev_names"])[:240], (" / 도구 확인: " + facts) if facts else "")
     if t.get("ev_none") is not None:
         if t.get("ev_dup"):                                    # (0.20.1) 찾았으나 이미 준 것: 중복이라 다시 묻지 않음을 따로 적는다
-            return (" / 근거 찾기: 코드에서 더 찾은 근거 없음 — 찾은 근거가 이미 물음에 있어 다시 묻지 않음(이미 준 것: %s; 찾아본 이름: %s)"
-                    % (", ".join(t["ev_dup"][:6]), ", ".join(t["ev_none"][:8])))
-        return " / 근거 찾기: 코드에서 더 찾은 근거 없음(찾아본 이름: %s)" % ", ".join(t["ev_none"][:8])
+            return (" / 근거 찾기: 코드에서 더 찾은 근거 없음 — 찾은 근거가 이미 물음에 있어 다시 묻지 않음(이미 준 것: %s; 찾아본 이름: %s)%s"
+                    % (", ".join(t["ev_dup"][:6]), ", ".join(t["ev_none"][:8]), (" / 도구 확인: " + facts) if facts else ""))
+        return " / 근거 찾기: 코드에서 더 찾은 근거 없음(찾아본 이름: %s)%s" % (", ".join(t["ev_none"][:8]), (" / 도구 확인: " + facts) if facts else "")
     return ""
 
 
@@ -21114,14 +21725,49 @@ def _scrt_rawrx(mode):
     return rx
 
 
-def _scrt_raw_hit(s, lo, hi, names, mode):
-    """s[lo:hi] 의 바이트 단위 호출 가운데 인자에 names 의 이름이 든 것의 함수 이름(없으면 "")"""
+_SCRT_NUL_COPY = ("memcpy", "memmove", "CopyMemory", "MoveMemory", "strncpy")   # (0.20.4) (목적지, 원본, 길이) 꼴. 문자열 리터럴의 NUL 까지 복사하면 글 쓰기다
+
+
+def _scrt_lit_copy(s, text, rm, rc, names, doc=None, ctx=None):
+    """(0.20.4) 바이트 단위 호출 rm(괄호 닫힘 rc)이 names 의 버퍼(목적지 인자가 이름 그대로)에 문자열 리터럴을 NUL 까지 복사하는가.
+    복사 방향(버퍼가 목적지), 원본(문자열 리터럴), 길이(리터럴 바이트 + 1. strncpy 는 그 이상이면 0 으로 채운다)를 모두 확인한다.
+    돌려주는 값: 근거 글(예: memcpy(buf, "abc", 4): 리터럴 3바이트 + NUL) 또는 "" (확인하지 못함: 바이트 쓰기로 본다)"""
+    fn = s[rm.start():rm.end()].rstrip("( \t")
+    if text is None or len(text) != len(s) or fn not in _SCRT_NUL_COPY:
+        return ""
+    parts = _split_top(s, rm.end(), rc)
+    if len(parts) != 3 or " ".join(s[parts[0][0]:parts[0][1]].split()) not in names:
+        return ""                                              # 버퍼가 목적지 인자 그대로가 아니다(원본이거나 중간 위치)
+    lits = _c_literals(_arg_clean(text[parts[1][0]:parts[1][1]]))
+    codec = getattr(doc, "codec", "") or "cp949"
+    if not lits:
+        return ""
+    k0, k1 = _lit_min_len(lits, codec, False), _lit_max_len(lits, codec, False)
+    if k0 is None or k0 != k1:
+        return ""
+    nt = _arg_clean(text[parts[2][0]:parts[2][1]]).strip()
+    sm = re.fullmatch(r"sizeof\s*\(?\s*(\"(?:[^\"\\]|\\.)*\")\s*\)?", nt)
+    n = (k1 + 1) if (sm and _c_literals(sm.group(1)) == lits) else (_scrt_size(nt, doc, ctx) if doc is not None else None)
+    if n is None or (n != k1 + 1 if fn != "strncpy" else n < k1 + 1):
+        return ""                                              # NUL 을 빼고 복사하거나 리터럴보다 더 읽는다: 바이트 쓰기
+    return "%s(%s, 리터럴 %d바이트 + NUL%s)" % (fn, " ".join(s[parts[0][0]:parts[0][1]].split()), k1, ", 남은 칸 0" if n > k1 + 1 else "")
+
+
+def _scrt_raw_hit(s, lo, hi, names, mode, text=None, doc=None, ctx=None, ok_out=None):
+    """s[lo:hi] 의 바이트 단위 호출 가운데 인자에 names 의 이름이 든 것의 함수 이름(없으면 "")
+    (0.20.4) text(s 와 같은 자리의 원문)를 주면 문자열 리터럴을 NUL 까지 버퍼에 복사하는 호출(memcpy(buf, "ab", 3))은 글 쓰기로 보고
+    세지 않는다(ok_out 에 근거를 넣는다). 버퍼를 원본으로 읽거나(외부에서 버퍼를 바이트로 관찰) 임의 바이트를 쓰는 호출은 그대로 센다"""
     if not names:
         return ""
     nrx = re.compile(r"(?<![\w])(?:%s)\b" % "|".join(re.escape(n) for n in names))
     for rm in _scrt_rawrx(mode).finditer(s, lo, hi):
         rc = _paren_close(s, rm.end() - 1)
         if rc > 0 and nrx.search(s, rm.end(), rc):
+            ev = _scrt_lit_copy(s, text, rm, rc, names, doc, ctx)
+            if ev:
+                if ok_out is not None and ev not in ok_out:
+                    ok_out.append(ev)
+                continue                                       # 리터럴을 NUL 까지 쓴 것: 끝에 0 이 있는 글이다
             return s[rm.start():rm.end()].rstrip("( \t")
     if mode == "src":                                          # (0.14.6) 0 이 아닌 값으로 채움: 끝에 0 이 없는 고정 길이 자료일 수 있다
         for fm in re.finditer(r"(?<![\w.>:])(memset|FillMemory)\s*\(", s[lo:hi]):
@@ -21176,7 +21822,7 @@ def _scrt_raw_pkg(ctx, names, mode):
         d = get_doc(ctx, rel)
         if not d.ok or not any(n in d.struct for n in names):
             continue
-        h = _scrt_raw_hit(d.struct, 0, len(d.struct), names, mode)
+        h = _scrt_raw_hit(d.struct, 0, len(d.struct), names, mode, d.text, d, ctx)   # (0.20.4) 리터럴을 NUL 까지 쓴 것은 세지 않는다
         if h:
             hit = (rel, h)
             break
@@ -21213,6 +21859,9 @@ def _scrt_type_raw(ctx, tname, fld, mode):
             if rc < 0:
                 continue
             args = st[rm.end():rc]
+            cands = {"%s%s%s" % (o, op, fld) for o, op in re.findall(r"([A-Za-z_]\w*)\s*(\.|->)\s*%s\b" % re.escape(fld), args)} if fld else set()
+            if cands and _scrt_lit_copy(st, d.text, rm, rc, cands, d, ctx):
+                continue                                       # (0.20.4) 필드에 문자열 리터럴을 NUL 까지 쓴 것: 바이트 쓰기로 세지 않는다
             if re.search(r"\b%s\b" % re.escape(tname), args) or re.search(r"(?:\.|->)\s*%s\b" % re.escape(fld), args):
                 hit = (rel, st[rm.start():rm.end()].rstrip("( "), " ".join(args.split())[:60])
                 break
@@ -21240,14 +21889,19 @@ def _scrt_moves(s1, lo, hi, p):
     return " ".join(m.group(0).split()) if m else ""
 
 
-def _scrt_buf(ctx, rel, s1, blocks, big, pos, expr, track, mode, depth=0):
+def _scrt_buf(ctx, rel, s1, blocks, big, pos, expr, track, mode, depth=0, text=None):
     """(0.14.5) 보안 함수의 목적지(mode dest) 또는 원본(mode src) 식 하나가 크기를 아는 char 버퍼인가.
     돌려주는 값: {"bytes": 바이트 또는 None, "why": 모르는 까닭, "hint": 켜면 따라가 볼 수 있는 추적 종류, "kind", "decl",
                   "size_expr": 크기 인자로 써야 할 글, "cat": 따라간 추적 종류, "base": 뒤의 쓰임을 찾을 이름}
-    기본(추적 없음)은 0.14.4 와 같다: 지역 배열과 이 파일의 static 배열만. track 에 든 종류만 따라간다."""
-    R = {"bytes": None, "why": "", "hint": "", "kind": "", "decl": "", "size_expr": "", "cat": "", "base": ""}
+    기본(추적 없음)은 0.14.4 와 같다: 지역 배열과 이 파일의 static 배열만. track 에 든 종류만 따라간다.
+    (0.20.4) 사실을 나눠 둔다: cap(확정된 버퍼 용량. 바이트 관찰로 보류해도 남는다), obs(버퍼를 바이트로 다루는 곳 = 보류 까닭),
+      nul_ev(문자열 리터럴을 NUL 까지 쓴 곳 = 끝의 0 근거), off·cap_base(buf+n, &buf[n] 의 오프셋과 기준 배열 용량).
+      text: s1 과 같은 자리의 원문(리터럴 길이를 읽는다). 주지 않으면 s1 이 그 파일의 분석 본문일 때만 그 원문을 쓴다"""
+    R = {"bytes": None, "why": "", "hint": "", "kind": "", "decl": "", "size_expr": "", "cat": "", "base": "",
+         "cap": None, "obs": "", "nul_ev": []}
     e = " ".join((expr or "").split())
     d = get_doc(ctx, rel)
+    t1 = text if (text is not None and len(text) == len(s1)) else (d.text if (s1 is d.struct or len(s1) == len(d.text) and s1 == d.struct) else None)
     fi = block_at(blocks, pos, kinds=("func",))
     flo, fhi = (blocks[fi]["open"], blocks[fi]["close"]) if fi >= 0 else (0, len(s1))
 
@@ -21262,12 +21916,13 @@ def _scrt_buf(ctx, rel, s1, blocks, big, pos, expr, track, mode, depth=0):
         return re.findall(r"\[([^\]]*)\]", dm.group(1))
 
     def raw_check(names, local_only):
-        h = _scrt_raw_hit(s1, flo, fhi, names, mode) if local_only else ""
+        h = _scrt_raw_hit(s1, flo, fhi, names, mode, t1, d, ctx, R["nul_ev"]) if local_only else ""
         if not h and not local_only:
-            h = _scrt_raw_hit(s1, 0, len(s1), names, mode)
+            h = _scrt_raw_hit(s1, 0, len(s1), names, mode, t1, d, ctx, R["nul_ev"])
         return h
 
     def raw_why(h):
+        R["obs"] = h                                           # (0.20.4) 바이트 관찰은 용량과 따로 적는다
         return ("%s 가 바이트 단위 함수에도 쓰인다(%s. 끝에 0 이 없는 고정 길이 자료일 수 있다)" if mode == "dest" else
                 "%s 를 끝에 0 없이 채울 수 있는 함수가 있다(%s. 원본의 길이를 모른다)") % (e, h)
 
@@ -21298,6 +21953,7 @@ def _scrt_buf(ctx, rel, s1, blocks, big, pos, expr, track, mode, depth=0):
         size = _scrt_size(dims[0], d, ctx)
         if not size or size <= 0:
             return fail("%s 의 배열 크기(%s)를 숫자로 확인하지 못했다" % (e, dims[0].strip()[:30]))
+        R["cap"] = size                                        # (0.20.4) 확정된 용량(뒤에서 보류해도 남긴다)
         if kind == "global" and not re.match(r"^\s*(?:(?:const|volatile)\s+)*static\b", text):
             if "global" not in track:
                 return fail("%s 가 다른 파일에서도 쓸 수 있는 전역 배열이다(다른 파일의 쓰임을 확인하지 못함)" % e, "global")
@@ -21341,6 +21997,7 @@ def _scrt_buf(ctx, rel, s1, blocks, big, pos, expr, track, mode, depth=0):
         size = _scrt_size(dims[1], d, ctx)
         if not size or size <= 0:
             return fail("%s 의 안쪽 크기(%s)를 숫자로 확인하지 못했다" % (nm, dims[1].strip()[:30]))
+        R["cap"] = size
         h = raw_check([nm], kind == "local") or ((_scrt_raw_pkg(ctx, [nm], mode) or ("", ""))[1] if kind == "global" else "")
         if h:
             return fail(raw_why(h))
@@ -21395,6 +22052,7 @@ def _scrt_buf(ctx, rel, s1, blocks, big, pos, expr, track, mode, depth=0):
         size = _scrt_size(dims[0], cd, ctx)
         if not size or size <= 0:
             return fail("필드 %s.%s 의 크기(%s)를 숫자로 확인하지 못했다" % (tname, fld, dims[0].strip()[:30]))
+        R["cap"] = size
         h = raw_check([obj] if obj != "this" else [fld], True)
         if h:
             return fail(raw_why(h))
@@ -21404,10 +22062,40 @@ def _scrt_buf(ctx, rel, s1, blocks, big, pos, expr, track, mode, depth=0):
         R.update(bytes=size, size_expr="sizeof(%s)" % e, cat="member")
         return R
     hint = "member" if re.search(r"\.|->", e) else ""
-    om = re.fullmatch(r"&?\s*([A-Za-z_]\w*)\s*(?:\+\s*[^+].*|\[[^\[\]]+\])", e)
-    if om and "." not in e and "->" not in e:                 # (0.15.1) 이어 쓰기(buf + len, &buf[n])
-        return fail("%s 가 버퍼 %s 의 중간 위치다(이어 쓰기. 남은 크기를 따라가는 계산은 아직 없다)" % (e[:40], om.group(1)))
+    om = re.fullmatch(r"(?:([A-Za-z_]\w*)\s*\+\s*([^+].*)|&\s*([A-Za-z_]\w*)\s*\[\s*([^\[\]]+?)\s*\])", e)
+    if om and "." not in e and "->" not in e:                 # (0.15.1) 이어 쓰기(buf + len, &buf[n]). (0.20.4) 기준 배열과 오프셋으로 남은 용량을 센다
+        return _scrt_offset(ctx, rel, s1, blocks, big, pos, e, om.group(1) or om.group(3), (om.group(2) or om.group(4)).strip(),
+                            track, mode, depth, t1, R, fail)
     return fail("목적지 %s 가 이름 하나가 아니다(버퍼의 중간 위치나 식)" % e[:40], hint)
+
+
+def _scrt_offset(ctx, rel, s1, blocks, big, pos, e, nm, off_t, track, mode, depth, t1, R, fail):
+    """(0.20.4) buf + n, &buf[n]: 기준 배열 buf(이름 하나로 판정. 같은 추적 규칙)의 용량에서 오프셋 n 을 뺀 남은 용량.
+    오프셋은 값을 바꾸지 않는 정수 상수(숫자, #define·enum)여야 하고 단위는 1바이트(char 배열. TCHAR·wchar_t 는 단위를 확정하지 못해 보류),
+    0 <= n < 용량이어야 한다. 크기 인자는 '기준 크기 인자 - n'. 음수·범위 밖·기준 배열 불명·변수 오프셋은 보류"""
+    R["base"] = nm
+    if not _idx_safe(off_t):
+        return fail("%s 의 오프셋(%s)이 값을 바꾼다" % (e[:40], off_t[:30]))
+    sub = _scrt_buf(ctx, rel, s1, blocks, big, pos, nm, track, mode, depth, t1)
+    for k in ("kind", "decl", "cat", "hint", "nul_ev"):
+        R[k] = sub.get(k) if k != "nul_ev" else list(sub.get(k) or [])
+    R["cap_base"], R["obs"] = sub.get("cap"), sub.get("obs") or ""
+    if not sub["bytes"]:
+        return fail("%s 의 기준 배열 %s: %s" % (e[:40], nm, sub["why"] or "크기를 모른다"), sub.get("hint") or "")
+    if re.search(r"\b(?:TCHAR|WCHAR|wchar_t|_TCHAR)\b", sub.get("decl") or "") or not re.search(r"\b(?:char|CHAR)\b", sub.get("decl") or ""):
+        return fail("%s 의 기준 배열 %s 의 원소 크기가 1바이트(char)임을 확인하지 못했다(오프셋 단위 불명)" % (e[:40], nm))
+    se = sub.get("size_expr") or ""
+    if not (se.startswith("sizeof(") or re.fullmatch(r"\d+", se)):
+        return fail("%s 의 기준 배열 %s 의 크기 인자(%s)로 남은 크기를 쓸 수 없다" % (e[:40], nm, se[:30]))
+    off = _scrt_size(off_t, get_doc(ctx, rel), ctx)
+    if off is None:
+        return fail("%s 의 오프셋(%s)을 숫자로 확인하지 못했다(변수 오프셋은 남은 크기를 정할 수 없다)" % (e[:40], off_t[:30]))
+    if off < 0 or off >= sub["bytes"]:
+        return fail("%s 의 오프셋 %d 이 기준 배열 %s(%d바이트)의 범위 밖이다" % (e[:40], off, nm, sub["bytes"]))
+    ot = off_t if re.fullmatch(r"[\w]+", off_t) else "(%s)" % off_t
+    R.update(bytes=sub["bytes"] - off, cap=sub["bytes"] - off, off=off, size_expr="%s - %s" % (se, ot),
+             decl="%s (오프셋 %d, 남은 %d바이트)" % ((sub.get("decl") or nm)[:110], off, sub["bytes"] - off))
+    return R
 
 
 def _scrt_nodecl(ctx, rel, name):
@@ -21568,12 +22256,12 @@ def _scrt_param(ctx, rel, s1, blocks, big, pos, p, track, mode, R, fail, flo, fh
     return R
 
 
-def _scrt_src_bytes(ctx, rel, s1, blocks, big, pos, expr, track):
+def _scrt_src_bytes(ctx, rel, s1, blocks, big, pos, expr, track, text=None):
     """원본 식의 바이트(그 안의 문자열은 바이트-1 자까지). 모르면 None.
     (0.14.6) 원본은 읽기만 하므로 전역·멤버·2차원 배열은 기본으로 따라간다(끝에 0 없이 채우는 쓰임은 패키지 전체에서 본다).
     포인터와 함수 인자는 --scrt-track 으로 켠 때만"""
     try:
-        sub = _scrt_buf(ctx, rel, s1, blocks, big, pos, expr, frozenset(track) | {"global", "member", "elem2d"}, "src")
+        sub = _scrt_buf(ctx, rel, s1, blocks, big, pos, expr, frozenset(track) | {"global", "member", "elem2d"}, "src", 0, text)
     except Exception:
         return None
     return sub["bytes"]
@@ -21606,12 +22294,21 @@ def _scrt_judge(ctx, rel, aux, big, pos, fname, dest, rest, r=None):
     s1, blocks = aux["struct1"], aux.get("blocks1") or []
     track = scrt_track(ctx)
     f = {"dest": dest, "fname": fname}
+    t1 = aux.get("text1") if aux.get("text1") is not None and len(aux.get("text1")) == len(s1) else None   # (0.20.4) 리터럴 길이를 읽을 원문
     try:
-        R = _scrt_buf(ctx, rel, s1, blocks, big, pos, dest, track, "dest")
+        R = _scrt_buf(ctx, rel, s1, blocks, big, pos, dest, track, "dest", 0, t1)
     except Exception as ex:
         return "보류(검사를 하지 못함): %s 를 따라가다 실패(%s: %s)" % (dest, type(ex).__name__, ex), f
-    f.update(kind=R["kind"], decl=R["decl"], size=R["bytes"], size_expr=R["size_expr"], cat=R["cat"], hint=R["hint"])
+    f.update(kind=R["kind"], decl=R["decl"], size=R["bytes"], size_expr=R["size_expr"], cat=R["cat"], hint=R["hint"],
+             cap=R.get("cap"), obs=R.get("obs") or "", nul_ev=list(R.get("nul_ev") or []), off=R.get("off"),
+             cap_base=R.get("cap_base"), base=R.get("base") or "")   # (0.20.4) 용량·바이트 관찰·NUL 근거·오프셋을 따로
     if not R["bytes"]:
+        try:                                                   # (0.20.4) 용량을 쓰지 못해도 입력 길이는 따로 세어 근거에 남긴다(판정은 보류 그대로)
+            mn0, mx0, why0 = _scrt_need(fname, rest, get_doc(ctx, rel).codec,
+                                        lambda ex: _scrt_src_bytes(ctx, rel, s1, blocks, big, pos, ex, track, t1), ctx)
+            f.update(mn=mn0, mx=mx0, why=why0)
+        except Exception:
+            pass
         return H + "%s: 대상 %s" % (fname, R["why"]) + _scrt_track_hint(R["hint"]), f
     size, d = R["bytes"], get_doc(ctx, rel)
     fi = block_at(blocks, pos, kinds=("func",))
@@ -21630,16 +22327,24 @@ def _scrt_judge(ctx, rel, aux, big, pos, fname, dest, rest, r=None):
     src_info = {}
 
     def size_of(ex):
-        v = _scrt_src_bytes(ctx, rel, s1, blocks, big, pos, ex, track)
+        v = _scrt_src_bytes(ctx, rel, s1, blocks, big, pos, ex, track, t1)
         if v is None and ex.strip() not in src_info:
             try:
-                src_info[ex.strip()] = _scrt_buf(ctx, rel, s1, blocks, big, pos, ex, track, "src")
+                src_info[ex.strip()] = _scrt_buf(ctx, rel, s1, blocks, big, pos, ex, track, "src", 0, t1)
             except Exception:
                 pass
         return v
-    mn, mx, why = _scrt_need(fname, rest, d.codec, size_of, ctx)
-    f.update(mn=mn, mx=mx, why=why)
     base_fn = fname[:-2] if fname.endswith("_s") else fname
+    cur = None
+    if base_fn == "strcat":                                    # (0.20.4) 앞선 확정 쓰기의 길이를 이어받는다(지역 배열 이름 하나일 때만)
+        if R.get("kind") == "local" and re.fullmatch(r"[A-Za-z_]\w*", dest.strip()):
+            cur = _scrt_cur_len(ctx, rel, s1, t1, blocks, big, pos, dest.strip(), d.codec, size_of)
+        else:
+            cur = (None, None, "목적지가 이 함수의 지역 배열 이름 하나가 아니다(다른 곳에서 바뀔 수 있어 지금 길이를 확정할 수 없음)")
+        f["cur"] = cur[2] if cur[1] is not None else ""
+        f["cur_why"] = "" if cur[1] is not None else cur[2]
+    mn, mx, why = _scrt_need(fname, rest, d.codec, size_of, ctx, cur)
+    f.update(mn=mn, mx=mx, why=why)
     if base_fn in ("strcpy",) and rest and not _c_literals(rest[0]):
         a0 = rest[0].strip()
         sz0 = size_of(a0)
@@ -21722,9 +22427,22 @@ def _scrt_evidence(ctx, rel, aux, big, text1, ls1, members, vline_of, holds=None
             kind_ko = {"local": "지역", "global": "전역", "param": "함수 인자", "member": "멤버", "field": "필드"}.get(f.get("kind"), f.get("kind") or "?")
             if f.get("size"):                                    # (0.20.1) 확보한 용량과 입력 최대 길이를 따로 적는다(확인됨/미확인)
                 facts.append("목적지 용량: %d바이트 확인(%s = %s, %s)" % (f["size"], dest, (f.get("decl") or "?")[:110], kind_ko))
+            elif f.get("cap") and f.get("obs"):                  # (0.20.4) 용량은 확정했으나 바이트 관찰 때문에 쓰지 않음
+                facts.append("목적지 용량: %d바이트 확정(%s = %s, %s). 다만 버퍼를 바이트로 다루는 곳이 있어 안전 판정에 쓰지 않음"
+                             % (f["cap"], dest, (f.get("decl") or "?")[:110], kind_ko))
             else:
                 facts.append("목적지 용량: 미확인(%s%s)" % (("%s = %s, %s. " % (dest, f["decl"][:110], kind_ko)) if f.get("decl") else "",
                                                          (why.split(": ", 2)[-1] if why else "크기를 숫자로 정하지 못함")[:160]))
+            if f.get("obs"):                                     # (0.20.4) 용량은 확정했지만 버퍼를 바이트로 다루는 곳(보류 까닭)
+                facts.append("바이트 관찰: %s(끝에 0 이 없는 자료로 다룰 수 있어 보수적으로 봄)" % f["obs"])
+            if f.get("nul_ev"):
+                facts.append("NUL 종료 근거: " + "; ".join(f["nul_ev"][:2]) + "(리터럴을 NUL 까지 복사해 글 쓰기로 봄)")
+            if f.get("off") is not None:
+                facts.append("오프셋: %s 의 %d바이트 뒤(기준 %s바이트, 남은 %s바이트)" % (f.get("base") or "?", f["off"], f.get("cap_base") or "?", f.get("size") or "?"))
+            if f.get("cur"):
+                facts.append("목적지 " + f["cur"])
+            elif f.get("cur_why"):
+                facts.append("목적지 기존 길이: 미확인(%s)" % f["cur_why"][:160])
             if f.get("cat"):
                 facts.append(("따라가 확인함(추적 %s, 위험도 %s)" if not why else "따라가 봤으나 증명하지 못함(추적 %s, 위험도 %s)")
                              % (f["cat"], SCRT_TRACK[f["cat"]][0]) + (". 필요한 단계 --fix-level %d" % _fix_level_need(f["cat"]) if not why else ""))
@@ -21742,12 +22460,14 @@ def _scrt_evidence(ctx, rel, aux, big, text1, ls1, members, vline_of, holds=None
                 verdict = "바꿀 수 있다(크기 인자는 %s)%s" % (f.get("size_expr") or "sizeof(%s)" % dest,
                                                          (". 바꿀 함수는 %s(%s 는 %s 로 보고 판정)" % (pol["safe"], pol["name"], pol["norm"])) if pol["name"] != pol["norm"] else "")
             else:                                                # (0.20.1) 무엇이 확인되고 무엇이 미확인인지 판정에 함께 적는다
-                miss = "목적지 용량과 입력 최대 길이를 모두 확인하지 못해" if not f.get("size") and f.get("mx") is None else (
-                    "목적지 용량을 확인하지 못해" if not f.get("size") else ("입력 최대 길이를 확인하지 못해" if f.get("mx") is None else "용량과 길이는 확인했으나"))
+                miss = ("목적지 용량(%d바이트)은 확정했으나 버퍼를 바이트로 다루는 곳이 있어" % f["cap"]) if (not f.get("size") and f.get("cap") and f.get("obs")) else (
+                    "목적지 용량과 입력 최대 길이를 모두 확인하지 못해" if not f.get("size") and f.get("mx") is None else (
+                        "목적지 용량을 확인하지 못해" if not f.get("size") else ("입력 최대 길이를 확인하지 못해" if f.get("mx") is None else "용량과 길이는 확인했으나")))
                 verdict = "바꾸지 않는다(HOLD). %s 도구가 증명하지 못함: %s" % (miss, why.split(": ", 1)[-1])
             out.append("%s: %s. 근거: %s" % (head, verdict, "; ".join(facts) or "-"))
             if why:
-                cap = ("목적지 용량 %d바이트 확인" % f["size"]) if f.get("size") else "목적지 용량 미확인"
+                cap = ("목적지 용량 %d바이트 확인" % f["size"]) if f.get("size") else (
+                    ("목적지 용량 %d바이트 확정(바이트 관찰로 쓰지 않음)" % f["cap"]) if f.get("cap") and f.get("obs") else "목적지 용량 미확인")
                 ln_ = ("입력 길이 최대 %d바이트 + NUL 확인" % f["mx"]) if f.get("mx") is not None else "입력 최대 길이 미확인"
                 why = "%s [%s, %s]" % (why, cap, ln_)               # (0.20.1) 보류 메모에도 확인된 것과 미확인인 것을 따로
                 why_line.append(why if why.startswith("보류(") else "보류(안전성 미입증): " + why)
@@ -21778,6 +22498,9 @@ def _scrt_llm_proof(ctx, t, aux, e, m, new, k, args, raw_args, dest, r):
         ok = nz(got) == nz(want) or (want.startswith("sizeof(") and nz(got) == nz("_countof(" + want[7:]))
         if not ok and not want.startswith("sizeof("):
             ok = _scrt_size(got, get_doc(ctx, t["path"]), ctx) == f.get("size")
+        if not ok and f.get("off") is not None and f.get("base") and f.get("cap_base"):   # (0.20.4) buf + n: sizeof(buf)·_countof(buf) 를 기준 용량으로 놓고 값으로 견준다
+            gv = re.sub(r"(?:sizeof|_countof)\s*\(\s*%s\s*\)" % re.escape(f["base"]), str(f["cap_base"]), got)
+            ok = _scrt_size(gv, get_doc(ctx, t["path"]), ctx) == f.get("size")
         if not ok:
             why = "%s: 크기 인자는 %s 여야 한다(%s 를 썼다)" % (new, want, got[:30])
         elif f.get("cat"):
@@ -22738,7 +23461,7 @@ def _decl_refs(ctx, rel, struct1, text1, ls1, big, members, a, b, limit):
     try:                                                       # (0.19.6) 대상 줄이 속한 함수마다 선언·구현 대조(근거 보강과 같은 것)를 처음 물음에도 넣는다
         d0 = get_doc(ctx, rel)
         for f_ in _task_fns(ctx, {"path": rel, "plan": {"d": d0, "fn": [], "members": list(members)}}):
-            pair = _decl_impl_pair(ctx, d0, f_)
+            pair = _pair_mark(_decl_impl_pair(ctx, d0, f_), text1[a:b], rel)   # (0.20.4) 구현 머리가 조각 안이면 고칠 수 있다고 적는다
             if pair:
                 body = " / ".join(x.replace("// ", "", 1) for x in pair.split("\n")[1:])
                 add("- 선언·구현 대조(%s): %s" % (f_["name"], body), 1, "선언·구현 대조(%s)" % f_["name"])
@@ -23246,7 +23969,9 @@ def _make_task(rel, d, text1, ls1, big, members, la, lb, fn, guidance, env_txt, 
             LOG6.debug("%s %d줄: 선언 찾기 실패(%s)" % (rel, members[0][0], e))
             decls = []
         if decls:
-            dec_t = "\n[참고: 선언] 대상 줄에 쓰인 이름의 선언과, 그 선언이 기대는 값·타입이다. 조각 밖에 있으므로 고칠 수 없다.\n%s\n" % "\n".join(decls)
+            dec_t = ("\n[참고: 선언] 대상 줄에 쓰인 이름의 선언과, 그 선언이 기대는 값·타입이다. 여기 [참고]의 글은 읽기 전용이다(SEARCH 로 고칠 수 없다). "
+                     "같은 글이 코드 조각 안에도 있으면(예: 이 함수의 구현 머리) 그 조각 안의 줄은 고칠 수 있다. 참고에 함께 보인다는 이유로 조각 안의 줄을 고칠 수 없다고 보지 않는다.\n%s\n"
+                     % "\n".join(decls))                       # (0.20.4) 읽기 전용 범위와 편집 가능 범위를 나눠 안내
             ref_meta["used_chars"] = len(dec_t)
     refs_text = enc_t + dec_t + scrt_t                         # 예전과 같은 차례: 감싼 구문 -> 선언 -> 보안 함수 근거
     context += refs_text
@@ -23527,7 +24252,7 @@ def plan_tasks(ctx, only_ids=None):
                 clusters.append([(line, i)])
         # 참고 영역의 재료(규칙 수정을 반영한 본문 기준). 선언 찾기와 블록 판단에 쓴다
         struct1 = mask_preprocessor(mask_code(text1)[0])
-        aux = {"ctx": ctx, "struct1": struct1, "blocks1": block_tree(_apply_brace_macros(struct1))[0],
+        aux = {"ctx": ctx, "struct1": struct1, "blocks1": block_tree(_apply_brace_macros(struct1))[0], "text1": text1,   # (0.20.4) 원문: 리터럴 길이(C1·C2)와 근거의 원문 줄
                "limit": int(lim.get("ref_chars", 1500) or 0) if lim.get("ref_decl", True) else 0,
                "view_edits": vE, "view_post": text_post if vE else None}   # (0.14.1) 조각에 반영한 기준 실행의 수정과 반영 전 본문
         ctx._aux[rel] = aux
@@ -23725,16 +24450,13 @@ def _replan(ctx, t, groups, why, split=False):
                 continue                           # 지금보다 작아지지 않는 범위는 건너뛴다
             nt = _make_task(t["path"], P["d"], t["text1"], t["ls1"], P["big"], members, la, lb, P["fn"],
                             P["guidance"], P["env"], aux=P.get("aux"))
-            nt["extra"], nt["ctx_rounds"] = t["extra"], t["ctx_rounds"]      # 보강해 둔 정의는 가져간다
-            nt["forced"] = list(t.get("forced") or [])
-            for k in ("post_fb", "post_round", "post_err"):    # 수정 뒤 검사의 재시도 중에 다시 나눈 작업도 재시도로 본다
-                if t.get(k):
-                    nt[k] = t[k]
+            _inherit_task(ctx, t, nt, whole=True)             # 보강해 둔 정의와 탐색 이력은 가져간다(0.20.4 근거 이력까지). 수정 뒤 검사의 재시도도 재시도로 본다
             need = count_tokens(llm, ctx.system_prompt + _task_prompt(ctx, nt))
             if fits_limit(llm, need) and _est_out(nt) <= llm["max_output_tokens"] * 0.8:
                 nt["est_in"] = need
                 new = [nt]
                 break
+    via_split = new is None                                # (0.20.4) 분할로 만든 작업인가(근거를 조각마다 가려 옮긴다)
     if new is None:
         if not lim.get("chunk_enabled", True):
             return None
@@ -23749,9 +24471,16 @@ def _replan(ctx, t, groups, why, split=False):
             return None
         if new[0]["la"] <= t["la"] and new[0]["lb"] >= t["lb"] and len(new[0]["issue_ids"]) >= len(t["issue_ids"]):
             return None                            # 나눠도 방금 보낸 것보다 작아지지 않는다
+    moved = []
     for nt in new:                                         # (0.14.1) 재처리: 같은 본문(t["text1"])에서 나눴으므로 같은 반영 수정을 지닌다
         nt["view_edits"] = list(t.get("view_edits") or [])
         nt["view_post"] = t.get("view_post")
+        if via_split:
+            _inherit_task(ctx, t, nt, whole=False)        # (0.20.4) 분할: 확보한 근거·이력을 조각마다 그 조각의 이름에 맞춰 옮긴다
+            moved.append("%d/%d" % (nt["extra_inherit"]["kept"], nt["extra_inherit"]["kept"] + nt["extra_inherit"]["dropped"]) if nt.get("extra_inherit") else "전부")
+    if moved and (t.get("extra") or t.get("ctx_rounds") or t.get("ev_rounds")):
+        LOG6.trace("C47", "다시계획 근거승계 작업=%d 자식=%d 옮긴구획=%s 정의요청=%s 근거찾기=%s" % (t.get("id") or 0, len(new), ",".join(moved),
+                                                                          t.get("ctx_rounds"), t.get("ev_rounds", 0)))
     for x in rest:
         st.x("UPDATE tasks SET status='replanned', note=? WHERE id=?", ("다시 계획함: " + why, x["id"]))
     _register_tasks(ctx, new, groups, gid, done_n)
@@ -26431,6 +27160,7 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
                 LOG6.info("첫 요청 1건으로 실제 토큰 수를 확인한 뒤 나머지를 보냅니다(작업 %d)" % ready[0]["id"])
             ready_ids = {t["id"] for t in ready}
             swap, drop, failed = {}, set(), []        # 다시 계획한 결과 / 사라지는 옛 작업 / 더 줄일 수 없는 작업
+            spawned = []                              # (0.20.5) 받은 답에서 이어서 묻는 작업(보류한 대상의 근거 보강)
 
             def over_limit(t, why, split=False):
                 """작업 t 를 더 작게 다시 계획한다. 다시 계획했으면 1, 못 했으면 0(수동 검토로 보낸다)."""
@@ -26571,6 +27301,8 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
                     _tv(note or "", 500), rfile[:-len("response.txt")] + "prompt.txt", rfile, bool(t.get("retry_b")), t.get("post_round") or 0,
                     json.dumps(t.get("ref_meta") or {}, ensure_ascii=False), t.get("ev_budget") or "-"))   # (0.20.0) 참고·근거 예산 기록
                 _TRACE.add("verdict", (verdict.split("(")[0], note or ""))
+                if t.get("spawn"):
+                    spawned.extend(t.pop("spawn"))
                 if verdict == "수용":
                     st.x("UPDATE tasks SET status='done', attempts=?, note=? WHERE id=?", (t["attempts"], note, t["id"]))
                 elif verdict == "재요청":
@@ -26631,6 +27363,7 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
                     continue
                 elif t["id"] in retry_ids or t["id"] not in ready_ids or t in held:
                     rest.append(t)
+            rest.extend(spawned)                      # (0.20.5) 이어서 묻는 작업은 다음 차례에 보낸다
             if busy_streak >= 3 and not stop_why:
                 stop_why = "서버가 계속 바쁘다고 답함(과부하 또는 사용 한도)"
             if stop_why:
@@ -27466,7 +28199,8 @@ def _handle_response(ctx, t, ok, content, kind=""):
         t["hold_kind"] = _ev_hold_kind(holds)                  # (0.19.7) 원래 사유로 나눈 갈래를 따로 둔다
     if not blocks and holds:
         if _hold_evidence_round(ctx, t, holds):                # (0.19.1) 코드에서 근거를 찾아 한 번 더 묻는다
-            return "재요청", "근거 찾기: %s" % ", ".join(t.get("ev_names") or [])[:160]
+            return "재요청", ("근거 찾기: %s" % ", ".join(t.get("ev_names") or [])[:160]) if t.get("ev_names") else \
+                "근거 찾기: 새 근거 없음. 대상과 이은 선언·구현 확인 사실로 다시 물음"   # (0.20.5)
         msg = _hold_head(t) + _hold_body(t, holds)[:400] + _hold_ev_note(t)   # (0.19.6) 갈래(범위 밖·근거 부족)를 머리에. (0.19.7) NO_CHANGE 출처는 본문 앞에
         for _l, i in t["plan"]["members"]:
             ws = ([t["scrt_hold"][i["id"]], msg] if t.get("nochg_hold") and i["id"] in (t.get("scrt_hold") or {}) else [msg])   # 도구가 보류로 본 줄은 도구 사유도
@@ -27490,13 +28224,13 @@ def _handle_response(ctx, t, ok, content, kind=""):
                 forced.append(name)                    # (0.11.0) 정의 없이 다시 묻는다. 받은 수정은 이 이름에 기대지 않는지 본다(_forced_check)
                 t["ctx_rounds"] += 1
                 t["attempts"] -= 1
-                t["extra"] = (t["extra"] + "\n" + _FORCED_NOTE % (name, name)).strip()
+                _extra_add(t, _FORCED_NOTE % (name, name), [name], "정의 없음")   # (0.20.4)
                 LOG6.info("%s: 요청한 정의 %s 를 찾지 못해 정의 없이 다시 묻습니다(--fix-level 3)" % (t["path"], name))
                 return "재요청", "정의 없음: %s. 정의 없이 다시 물음(--fix-level 3)" % name
             t["ctx_rounds"] += 1
             t["attempts"] -= 1                        # 정의 보강은 실패 횟수로 세지 않는다
             snippet = _fit_extra(ctx, t, snippet)     # (0.20.0) 송신 토큰 여유 안에서 줄 경계로
-            t["extra"] = (t["extra"] + "\n" + snippet).strip()
+            _extra_add(t, snippet, [m.group(1).split("::")[-1].strip()], "정의 요청")   # (0.20.4) 구획으로도 남긴다
             return "재요청", "정의 보강: %s" % m.group(1)
         if "NO_CHANGE" in content:
             hold = {k: v for k, v in (t.get("scrt_hold") or {}).items() if k in t["issue_ids"]}
@@ -27526,11 +28260,23 @@ def _handle_response(ctx, t, ok, content, kind=""):
                     return "수동", "요청 미충족(사유 없는 NO_CHANGE 두 번)"
             return "변경없음", "sLLM 이 수정 불필요로 판단함%s. 사람이 확인해야 함" % ((" (까닭: %s)" % nochg_why[:200]) if nochg_why else "")   # (0.19.1) 까닭
         t["feedback"] = "- 출력 형식이 맞지 않는다. 수정 블록, NO_CHANGE, NEED_CONTEXT, HOLD 중 하나만 쓴다."
-        return "재요청", "형식 오류"
+        return "재요청", _BLK_NONE + "(형식 오류: 응답에 수정 블록·NO_CHANGE·NEED_CONTEXT·HOLD 가 없음)"   # (0.20.4) 블록을 처음부터 받지 못한 경우
     # (0.15.5) 블록 정리: 같은 블록은 하나로, 겹친 블록은 줄 단위로 합치고, 걸린 블록이 있어도 나머지는 받아 둔다(걸린 것만 다시 묻는다)
     last = t["attempts"] > int(llm.get("retries", 2) or 0)
     raw = [(s_.replace("\r\n", "\n"), r_.replace("\r\n", "\n")) for s_, r_ in blocks]
     edits, reasons, bad_raw = _blocks_to_edits(t, raw)
+    if t.get("frozen"):                                       # (0.20.5) 이어서 묻는 작업: 앞 답에서 받은 수정의 줄은 다시 바꾸지 않는다
+        kept_f = []
+        for e in edits:
+            te = _trim_edit(e)                                 # 바뀌지 않은 앞뒤 줄을 뺀 실제 변경 범위
+            if te is None:
+                continue
+            if any(_span_hit(te, {"start": a_, "end": b_}) for a_, b_ in t["frozen"]):
+                t.setdefault("frozen_drop", []).append(e.get("bi", "?"))   # 버리기만 한다(다시 묻지 않는다: 그 줄은 앞 답에서 이미 받았다)
+                LOG6.info("%s: 작업 %d 의 블록 %s 는 앞 답에서 이미 받은 수정의 줄을 다시 바꿔 버립니다" % (t["path"], t["id"], e.get("bi", "?")))
+                continue
+            kept_f.append(te)
+        edits = kept_f
     held = t.pop("held_raw", None) or []
     if held:                                                  # 앞 차례에 받아 둔 블록. 이번 답과 겹치면 이번 답을 쓴다
         h_e, _hr, _hb = _blocks_to_edits(t, held, quiet=True)
@@ -27598,7 +28344,7 @@ def _handle_response(ctx, t, ok, content, kind=""):
             kept.append(e)
     if dropped and not kept and len(ovl) == len(dropped):
         _mark_unchanged(ctx, list(t["issue_ids"]), ("sLLM 의 수정을 받지 않음: " + "; ".join(OrderedDict.fromkeys(w for _e, w in dropped)))[:500], failed=True)
-        return "수동", "겹지정: 고친 호출이 다른 선언에 묶여 받지 않음"
+        return "수동", "겹지정: " + _BLK_REJ % len(dropped) + "(고친 호출이 다른 선언에 묶임)"
     if dropped and not kept and not int(ctx.cfg["limits"].get("soft_retry", 0) or 0) and not t.get("soft_reask"):
         sh = set(t.get("scrt_hold") or {})
         fix = [w for iid, ws in _drop_why_by_issue(t, dropped).items() if iid not in sh for w in ws if _fixable_why(w)]
@@ -27642,8 +28388,8 @@ def _handle_response(ctx, t, ok, content, kind=""):
                     st.x("UPDATE issues SET status='skipped', note=? WHERE id=?",
                          (("설정으로 해결: sLLM 의 제안을 받지 않았다(%s). 이 줄의 경고는 project_settings.md 의 설정(%s)으로 끈다"
                            % (msg, SOFT_SETTING.get(i["rule_id"], "프로젝트 설정")))[:600], i["id"]))
-                return "설정해결", "수정 블록을 받지 않음. 설정으로 해결되는 줄이어서 수동 검토에서 뺌: " + msg
-            return "수동", "수정 블록을 받지 않음(설정으로도 해결되는 줄이어서 다시 묻지 않음): " + msg
+                return "설정해결", _BLK_REJ % len(dropped) + ". 설정으로 해결되는 줄이어서 수동 검토에서 뺌: " + msg   # (0.20.4) 받은 뒤 기각
+            return "수동", _BLK_REJ % len(dropped) + "(설정으로도 해결되는 줄이어서 다시 묻지 않음): " + msg
         t["feedback"] = "\n".join("- " + w for _e, w in dropped[:4])
         return "재요청", "수정 블록 기각: " + "; ".join(list(OrderedDict.fromkeys(w for _e, w in dropped))[:2])
     if dropped:                                   # (0.15.3) 일부 블록만 뺀 것도 남긴다(명세·크기 검사에 걸린 호출)
@@ -27724,8 +28470,19 @@ def _handle_response(ctx, t, ok, content, kind=""):
             row = st.q("SELECT * FROM issues WHERE id=?", (iid,))
             st.x("UPDATE issues SET status='manual', note=? WHERE id=?", (_hold_note(ctx, row[0], [why]), iid))
         left = [x for x in left if x not in tool]
+        fu = None
+        if left and t.get("model_hold"):               # (0.20.5) 받은 블록은 두고, 고치지 않은 대상만 근거를 붙여 이어서 묻는다
+            try:
+                fu, ft = _hold_followup(ctx, t, left, edits)
+            except Exception as ex:
+                LOG6.debug("작업 %d: 남은 대상의 근거 보강을 만들지 못함(%s)" % (t["id"], ex))
+                fu, ft = None, None
+            if fu is not None:
+                t.setdefault("spawn", []).append(fu)
+                t["followup_ids"] = list(left)
+                left = []
         if left and t.get("model_hold"):               # (0.14.4) 모델이 근거 부족으로 보류한 곳(블록이 없는 대상 줄)
-            msg = _hold_head(t) + _hold_body(t, t["model_hold"])[:400]
+            msg = _hold_head(t) + _hold_body(t, t["model_hold"])[:400] + (_hold_ev_note(ft) if ft is not None else "")
             for iid in left:
                 row = st.q("SELECT * FROM issues WHERE id=?", (iid,))
                 st.x("UPDATE issues SET status='manual', note=? WHERE id=?", (_hold_note(ctx, row[0], [msg]), iid))
@@ -27783,8 +28540,13 @@ def _handle_response(ctx, t, ok, content, kind=""):
     if t.get("ev_names") and not t.get("ev_counted"):          # (0.19.1) 근거 보강 뒤 고친 작업
         t["ev_counted"] = True
         _ev_counter(ctx)["fixed"] += 1
-    return "수용", "수정 블록 %d개%s%s" % (len(edits), (", 고치지 않은 지점 %d곳은 수동 검토로" % len(missed)) if missed else "",
-                                     (", 겹친 수정 후보 %d개" % len(alts)) if alts else "")
+    fids = t.get("followup_ids") or []
+    rest_m = [x for x in missed if x not in fids]
+    fz = t.get("frozen_drop") or []
+    return "수용", "수정 블록 %d개%s%s%s%s" % (len(edits), (", 고치지 않은 지점 %d곳은 수동 검토로" % len(rest_m)) if rest_m else "",
+                                         (", 앞 답에서 받은 줄을 다시 바꾼 블록 %d개는 버림" % len(fz)) if fz else "",
+                                       (", 보류한 대상 %d곳은 근거를 붙여 이어서 물음(작업 %d)" % (len(fids), t["spawn"][-1]["id"])) if fids and t.get("spawn") else "",
+                                       (", 겹친 수정 후보 %d개" % len(alts)) if alts else "")
 
 
 # ============================================================================
@@ -28588,7 +29350,7 @@ def _s8_file(ctx, rel, s8):
     is_hdr = os.path.splitext(rel)[1].lower() in _HDR_EXTS
     d, text, _bad = build_merged(ctx, rel)
     write_merged(ctx, rel, d, text)                            # 다른 파일의 검증이 이 파일의 수정을 뺐을 수 있다
-    stage = "전체" if not s8["round"] else "다시 검사(%d차)" % (s8["round"] + 1)
+    stage = s8.get("stage") or ("전체" if not s8["round"] else "다시 검사(%d차)" % (s8["round"] + 1))   # (0.20.4) 최종 조건 검사 뒤 다시 검사는 따로 적는다
     n_off = st.one("SELECT COUNT(*) FROM edits WHERE path=? AND origin IN ('request','llm') AND status IN (?,?,?,?) AND note LIKE 'offsetof 치환%'",
                    (rel,) + _LIVE) if layout.get(rel) else 0
     if n_off:                                                  # (0.11.0) offsetof 치환: 컴파일러가 본 위치·크기가 분석 값과 같은지
@@ -28716,10 +29478,11 @@ def s8_verify(ctx):
     else:
         if todo:
             LOG8.warn("검증: 다시 검사가 %d차례에 닿아 멈춥니다. 남은 파일: %s" % (S8_RECHECK_ROUNDS, ", ".join(todo[:4])))
+    result.update(_s8_final_conditions(ctx, s8))               # (0.20.4) 최종 조건 검사(요청 조건, 계약)와 그 뒤 바뀐 파일만 다시 검증
     n_pass = sum(1 for v in result.values() if v == "pass")
     n_partial = sum(1 for v in result.values() if v == "partial")
     n_revert = sum(1 for v in result.values() if v == "revert")
-    st.set_meta("s8_recheck", {"related": s8["related"]})
+    st.set_meta("s8_recheck", {"related": s8["related"], "final": s8.get("final") or {}})
     st.x("UPDATE files SET status='수동검토' WHERE status IN ('대상','읽기전용') AND path IN "
          "(SELECT DISTINCT path FROM issues WHERE status='manual')")
     st.x("UPDATE files SET status='변경없음' WHERE status='대상'")
@@ -28734,8 +29497,96 @@ def s8_verify(ctx):
     if blocked:
         LOG8.warn("컴파일 검사를 하지 못한 변경 파일 %d개: 원본이 치명적 오류(열 수 없는 헤더 등)로 중단됩니다. 이 파일들의 검증 수준은 L2 입니다. "
                   "include 경로를 맞춘 뒤 다시 돌려야 컴파일 검사가 됩니다. 예: %s" % (len(blocked), ", ".join(blocked[:3])))
-    _req_cond_final(ctx)                                    # (0.18.2) 최종 편집 검토: 요청 조건을 어긴 수정은 빼고 다시 만든다
-    _requests_check(ctx)                                    # 계약 요청의 잔여 재탐지(E4)
+
+
+def _live_edit_map(ctx):
+    """(0.20.4) 반영 중인 수정 번호 -> 파일"""
+    return {r["id"]: r["path"] for r in ctx.store.q("SELECT id, path FROM edits WHERE status IN (?,?,?,?)", _LIVE)}
+
+
+def _s8_final_conditions(ctx, s8):
+    """(0.20.4) 최종 조건 검사와 다시 검증. 요청 조건(_req_cond_final)과 계약 요청(_requests_check)이 수정을 빼 본문이 바뀌면,
+    바뀐 파일(그 헤더를 include 하는 소스 포함)만 다시 검증해 통과 여부와 파일 상태를 갱신한다(예전에는 빼기 전의 검증 결과가 남았다).
+    다시 검증이 또 수정을 빼면 계약 검사를 한 번 더 한다(앞 결과를 지우고. 차례는 S8_RECHECK_ROUNDS 까지).
+    돌려주는 값: {파일: "pass"/"partial"/"revert"/"none"} 다시 검증한 파일의 결과"""
+    st, out = ctx.store, {}
+    info = s8.setdefault("final", {"files": [], "rounds": 0, "dropped": 0})
+    for rnd in range(S8_RECHECK_ROUNDS):
+        live0 = _live_edit_map(ctx)
+        if rnd == 0:
+            _req_cond_final(ctx)                               # (0.18.2) 최종 편집 검토: 요청 조건을 어긴 수정은 빼고 다시 만든다
+        else:
+            _requests_check_reset(ctx)                        # 다시 검증이 수정을 뺐다: 계약 검사의 앞 결과를 지우고 다시 본다
+        _requests_check(ctx)                                   # 계약 요청의 잔여 재탐지(E4)
+        live1 = _live_edit_map(ctx)
+        changed = sorted({p for i, p in live0.items() if i not in live1})
+        if not changed:
+            break
+        info["rounds"] = rnd + 1
+        info["dropped"] += len(set(live0) - set(live1))
+        out.update(_s8_reverify(ctx, changed, s8))
+        info["files"] = sorted(set(info["files"]) | set(out))
+        live2 = _live_edit_map(ctx)
+        if set(live2) == set(live1) or not any(st.one("SELECT origin FROM edits WHERE id=?", (i,)) == "request" for i in set(live1) - set(live2)):
+            break                                              # 다시 검증이 요청 수정을 빼지 않았다: 계약 검사를 다시 할 까닭이 없다
+    if info["files"]:
+        LOG8.info("최종 조건 검사: 수정 %d건을 빼 본문이 바뀐 파일 %d개를 다시 검증했습니다(%s)"
+                  % (info["dropped"], len(info["files"]), ", ".join("%s=%s" % (k, {"pass": "변경됨", "partial": "부분수정", "revert": "수정 취소",
+                                                                                    "none": "수정 없음"}.get(v, v)) for k, v in sorted(out.items())[:6])))
+    st.commit()
+    return out
+
+
+def _requests_check_reset(ctx):
+    """(0.20.4) 계약 검사(_requests_check)를 다시 하기 전에 앞 결과(E4 검증 기록, 그 검사가 남긴 수동 검토, 계약의 어긋남 표시)를 지운다"""
+    st = ctx.store
+    cons = st.get_meta("contracts", []) or []
+    ids = [c.get("id") for c in cons if c.get("id")]
+    st.x("DELETE FROM verifications WHERE level='E4'")
+    for cid in ids:
+        st.x("DELETE FROM issues WHERE path='' AND source='request' AND rule_id=? AND (title=? OR title LIKE ?)",
+             (cid, "요청사항: 병렬 배열 묶음의 최종 계약 검사가 어긋남", "요청사항: 배열 % 의 변환 결과가 어긋남"))   # 계약 검사가 남긴 것만
+    for c in cons:
+        c.pop("broken", None)
+    st.set_meta("contracts", cons)
+
+
+def _s8_reverify(ctx, files, s8):
+    """(0.20.4) 최종 조건 검사가 바꾼 파일만 다시 검증한다(헤더면 그 헤더를 include 하는 소스도). 앞 검증 기록은 지우고 다시 적는다.
+    수정이 모두 빠진 파일은 컴파일하지 않고 '변경없음'(수동 검토가 남으면 '수동검토')으로 둔다. 돌려주는 값: {파일: 결과}"""
+    st, out = ctx.store, {}
+    todo = set(files)
+    for f in files:
+        if f.lower().endswith(_HEADER_EXT):
+            todo.update(_includers(ctx).get(f, ()))
+    merged = {r["path"] for r in st.q("SELECT path FROM files WHERE status IN ('변경됨','부분수정','수동검토','병합됨')")}
+    for x in list(s8.get("pre") or {}):                       # 미리 한 컴파일 가운데 바뀐 파일을 보는 것은 버린다
+        if any(f == x or f in _inc_reach(ctx, x) for f in files):
+            s8["pre"].pop(x, None)
+    for rnd in range(S8_RECHECK_ROUNDS):
+        s8["round"], s8["dirty"] = rnd + 1, set()
+        s8["stage"] = "최종 조건 검사 뒤 다시 검사" + ("(%d차)" % (rnd + 1) if rnd else "")
+        for rel in sorted(todo):
+            st.x("DELETE FROM verifications WHERE path=? AND level IN ('L0','L1','L2','L3','배치')", (rel,))
+            d, text, _bad = build_merged(ctx, rel)
+            if text == d.text:                                 # 이 파일의 수정이 모두 빠졌다: 원본 그대로
+                write_merged(ctx, rel, d, text)
+                n_manual = st.one("SELECT COUNT(*) FROM issues WHERE path=? AND status='manual'", (rel,)) or 0
+                st.x("UPDATE files SET status=?, verify_level='', note=? WHERE path=?",
+                     ("수동검토" if n_manual else "변경없음", "최종 조건 검사에서 이 파일의 수정을 모두 뺌(원본 그대로)", rel))
+                st.x("INSERT INTO verifications(path,level,result,detail) VALUES(?,?,?,?)",
+                     (rel, "L0", "미수행", "최종 조건 검사에서 수정을 모두 빼 원본 그대로(검사할 변경 없음)"))
+                out[rel] = "none"
+                continue
+            if rel not in merged and not st.one("SELECT COUNT(*) FROM edits WHERE path=? AND status IN (?,?,?,?)", (rel,) + _LIVE):
+                continue
+            out[rel] = _s8_file(ctx, rel, s8)
+        todo = set(s8["dirty"])                              # 이 차례에 수정을 빼 영향받은 파일
+        if not todo:
+            break
+    s8["dirty"] = set()
+    s8.pop("stage", None)
+    return out
 
 
 
@@ -28989,9 +29840,12 @@ _SCRT_CAUSES = (
     ("패키지 밖에서 부를 수 있다", "밖에서 부르는 함수의 인자", "dllexport, WINAPI, CALLBACK, .def 의 함수다", "그대로 둔다(증명할 근거 없음)"),
     ("인 함수가 패키지에", "같은 이름 함수가 여럿", "부르는 곳이 어느 함수를 부르는지 가리지 못했다", "개선 검토(프로젝트로 가리기)"),
     ("앞의 수정", "이 실행에서 만든 이름", "병렬 배열 묶음·배열 -> 구조체가 만든 이름이라 원본에 선언이 없다", "개선 검토(만든 정의 쓰기)"),
-    ("목적지에 이미 든 글의 길이", "strcat 의 기존 길이", "버퍼에 이미 든 글의 길이를 세지 않는다", "개선 검토(앞의 쓰기 따라가기)"),
+    ("목적지에 이미 든 글의 길이", "strcat 의 기존 길이", "앞선 확정 쓰기를 따라가 지금 길이를 확정하지 못했다(분기·반복 안팎, 다른 곳에 넘김, 지역 배열이 아님 등)", "그대로 둔다(길이를 확정할 수 없음)"),   # (0.20.4) 따라간다
+    ("붙일 글의 길이를 모름", "strcat 의 붙일 글 길이 모름", "기존 길이는 확인했으나 붙일 글이 포인터·함수 인자·식이다", "그대로 둔다(따라가도 모름)"),   # (0.20.4)
     ("va_list", "vsprintf 의 형식", "형식과 인자가 va_list 로 들어온다", "개선 검토(부르는 곳의 형식 따라가기)"),
-    ("중간 위치", "이어 쓰기(buf + len)", "버퍼의 중간 위치에 쓴다. 남은 크기를 세지 않는다", "개선 검토"),
+    ("중간 위치", "이어 쓰기(buf + len)", "버퍼의 중간 위치에 쓰는 식이다(이름 + 상수 오프셋 꼴이 아님)", "그대로 둔다"),
+    ("오프셋", "이어 쓰기의 오프셋", "오프셋이 변수이거나 범위 밖, 원소 단위가 1바이트가 아니다(0.20.4 는 상수 오프셋만 남은 크기를 센다)", "그대로 둔다"),   # (0.20.4)
+    ("의 기준 배열", "이어 쓰기의 기준 배열", "buf + n 의 기준 배열 크기를 증명하지 못했다", "그대로 둔다"),   # (0.20.4)
     ("값의 크기에 따라 길이가 정해지지 않는다", "%f 의 길이", "%f 는 값에 따라 길이가 달라진다(double 최대 약 317자)", "개선 검토(큰 버퍼의 상한)"),
     ("문자열 상수", "%s 에 읽지 못한 문자열 상수", "넓은 글자열이거나 매크로와 이어 쓴 상수다", "그대로 둔다"),
     ("의 인자", "%s 인자의 길이 모름", "포인터, 함수 인자, 식 등 길이를 증명하지 못한 원본이다", "그대로 둔다(따라가도 모름)"),
@@ -29012,7 +29866,7 @@ _SCRT_CAUSES = (
 
 
 _MODEL_GUIDE_RE = re.compile(r"\.\s*대상이 선언이 보이는 지역·전역 배열이고.*?HOLD: 사유 를 쓴다\(근거 부족\)", re.S)   # (0.20.1) 기각 사유 끝의 모델 안내
-_TOOL_REJ_RE = re.compile(r"sLLM 의 (?:제안을 받지 않았다|수정을 받지 않음)|수정 블록 기각|보안 함수로 바꾼 꼴을 받을 수 없다|수정 블록을 받지 않음")   # (0.20.1) 도구가 sLLM 의 블록을 받지 않은 메모
+_TOOL_REJ_RE = re.compile(r"sLLM 의 (?:제안을 받지 않았다|수정을 받지 않음)|수정 블록 기각|보안 함수로 바꾼 꼴을 받을 수 없다|수정 블록을 받지 않음|수정 블록 \d+개를 받았으나 기각")   # (0.20.1) 도구가 sLLM 의 블록을 받지 않은 메모
 
 
 def _scrt_cause_lines(ctx):
@@ -29065,6 +29919,7 @@ def _issue_final_recheck(ctx):
     나) 수정됨으로 센 요청 줄(ASK-)인데 그 근처가 바뀌지 않았으면 수동 검토로(블록 범위 안에 있었을 뿐 바뀌지 않은 줄)"""
     st = ctx.store
     n_a = n_b = 0
+    redet = _manual_rule_recheck(ctx)                          # (0.20.4) 일반 수동 검토도 원래 규칙으로 다시 탐지(사유 소멸·잔류·변경)
     for f in st.q("SELECT path FROM files WHERE status IN ('변경됨','부분수정') ORDER BY path"):
         rel = f["path"]
         d, text, _bad = build_merged(ctx, rel)
@@ -29097,6 +29952,8 @@ def _issue_final_recheck(ctx):
             l2 = max(l1, d.line_of(max(r["start"], (r["end"] or r["start"]) - 1)))
             note = r["note"] or ""
             ask = r["source"] == "request" and str(r["rule_id"] or "").startswith("ASK-")
+            if r["id"] in redet:
+                continue                                       # (0.20.4) 원래 규칙으로 다시 탐지해 판정했다(줄이 바뀌었다는 것만으로 처리됨으로 보지 않는다)
             if r["status"] == "manual" and not note.startswith(_OTHER_FIX) and (
                     ask and not note.startswith(("보류(", "찾은 곳(고치지 않음)", "한 요청이 다루는 줄의 상한"))
                     or r["source"] == "rule" and r["llm"] and note.startswith(_FAIL_NOTES)):
@@ -29119,6 +29976,121 @@ def _issue_final_recheck(ctx):
     if n_a or n_b:
         LOG9.info("최종 결과 기준으로 다시 봄: 다른 수정으로 처리된 것으로 보이는 수동 검토 %d건(확인만), 블록 범위 안이었지만 바뀌지 않은 요청 줄 %d건(수동 검토로)" % (n_a, n_b))
     return []
+
+
+_REDET_TAG = " / 최종 결과 재탐지: "                           # (0.20.4) 수동 검토 메모 끝에 붙이는 재탐지 결과(앞 사유는 그대로 둔다)
+
+
+def _line_map(al, bl, lines):
+    """(0.20.4) 줄 목록 al -> bl 의 차이에서 al 의 줄(1부터) 집합 lines 가 bl 의 어느 줄로 가는가. 돌려주는 값: (bl 의 줄 집합, 바뀌었는가).
+    같은 줄 수로 바뀐 구간은 줄끼리 짝짓고, 줄 수가 달라진 구간은 그 구간 전체로 본다. 이슈 줄 사이에 끼워 넣은 줄도 바뀐 것으로 본다"""
+    out, touched = set(), False
+    lo, hi = min(lines), max(lines)
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, al, bl, autojunk=False).get_opcodes():
+        inside = (lo - 1 < i1 < hi) if i1 == i2 else (i1 < hi and i2 > lo - 1)
+        if not inside:
+            continue
+        if tag == "equal":
+            out.update(j1 + (x - i1) + 1 for x in range(max(i1, lo - 1), min(i2, hi)))
+        elif tag == "replace" and i2 - i1 == j2 - j1:
+            rng = range(max(i1, lo - 1), min(i2, hi))
+            touched = touched or any(al[x] != bl[j1 + (x - i1)] for x in rng)
+            out.update(j1 + (x - i1) + 1 for x in rng)
+        else:
+            touched = True
+            out.update(range(j1 + 1, j2 + 1))
+    return out, touched
+
+
+def _manual_rule_recheck(ctx):
+    """(0.20.4) 규칙이 만든 일반 수동 검토 이슈를 최종 반영 본문에서 원래 규칙으로 다시 탐지한다. 돌려주는 값: {이슈 번호: 판정}.
+    기준 본문은 '원본 + 규칙 수정' 이다(규칙의 기계적 수정이 같은 줄을 바꾼 것, 예: itoa -> _itoa 는 판정 대상이 아니다).
+    대상: 그 기준 본문에서 이슈 줄을 다른 수정(sLLM·요청사항)이 바꾼 것만(바뀌지 않았으면 결과가 같다).
+    먼저 같은 규칙이 기준 본문에서 그 이슈를 다시 찾는지 본다. 못 찾으면(검출이 전체 문맥에 기댄 경우 등) 판정하지 않는다('재탐지 불가').
+    판정: 사유 소멸 = 바뀐 자리에서 원래 규칙이 더 이상 걸리지 않음 -> 수정됨(메모에 근거)
+          잔류 = 같은 꼴로 그대로 걸림, 변경 = 바뀐 꼴로 다시 걸림 -> 수동 검토 그대로(메모 끝에 결과)
+    줄이 바뀌었다는 것만으로는 처리됨으로 보지 않는다(재탐지가 결정한다)."""
+    st, out = ctx.store, {}
+    cnt = {"checked": 0, "gone": 0, "stay": 0, "changed": 0, "skip": 0}
+    rows = st.q("SELECT id, path, start, end, line, rule_id, note FROM issues WHERE source='rule' AND status='manual' AND tier!='T0' "
+                "AND line>0 ORDER BY path, line")
+    by_file = OrderedDict()
+    for r in rows:
+        rule = ctx.rule_by_id.get(r["rule_id"])
+        if rule and not rule.get("collapse") and not (r["note"] or "").startswith(_OTHER_FIX) and _REDET_TAG not in (r["note"] or ""):
+            by_file.setdefault(r["path"], []).append(r)
+    for rel, iss in by_file.items():
+        if (st.one("SELECT status FROM files WHERE path=?", (rel,)) or "") not in ("변경됨", "부분수정", "수동검토"):
+            continue
+        try:
+            d, text, _bad = build_merged(ctx, rel)
+            text_r, _b = apply_edits(d.text, [e for e in live_edits(ctx, rel, "snapshot") if e["origin"] == "rule"])   # 원본 + 규칙 수정
+        except Exception:
+            continue
+        if text == text_r or not d.ok:
+            continue                                           # 규칙 수정 뒤로 바뀐 것이 없다: 다시 볼 것이 없다
+        al, rl, bl = d.text.splitlines(True), text_r.splitlines(True), text.splitlines(True)
+        dr = d if text_r == d.text else None
+        dfin, hits_cache, base_cache = None, {}, {}
+        for r in iss:
+            l1 = r["line"]
+            l2 = max(l1, d.line_of(max(r["start"], (r["end"] or r["start"]) - 1)))
+            r_lines, _t0 = _line_map(al, rl, set(range(l1, l2 + 1)))   # 원본 -> 원본 + 규칙 수정
+            if not r_lines:
+                continue                                       # 규칙 수정이 그 줄을 지웠다(규칙이 맡은 일)
+            f_lines, touched = _line_map(rl, bl, r_lines)      # 원본 + 규칙 수정 -> 최종(sLLM·요청사항 수정)
+            if not touched:
+                continue                                       # 이 이슈의 줄은 다른 수정이 바꾸지 않았다
+            rule = ctx.rule_by_id[r["rule_id"]]
+            if dr is None:
+                dr = make_doc(rel, encode_work(d, text_r))
+            if r["rule_id"] not in base_cache:
+                try:
+                    base_cache[r["rule_id"]] = rule_hits(rule, dr, ctx.env) if dr.ok else None
+                except Exception:
+                    base_cache[r["rule_id"]] = None
+            base = [h for h in (base_cache[r["rule_id"]] or []) if dr.line_of(h["start"]) in r_lines]
+            if not base:
+                cnt["skip"] += 1                               # 기준 본문에서도 이 규칙이 이 이슈를 다시 찾지 못한다: 재탐지로 판정할 수 없다
+                continue
+            if dfin is None:
+                dfin = make_doc(rel, encode_work(d, text))
+            if r["rule_id"] not in hits_cache:
+                try:
+                    hits_cache[r["rule_id"]] = rule_hits(rule, dfin, ctx.env) if dfin.ok else None
+                except Exception:
+                    hits_cache[r["rule_id"]] = None
+            fh = hits_cache[r["rule_id"]]
+            if fh is None:
+                cnt["skip"] += 1
+                continue
+            cnt["checked"] += 1
+            near = [h for h in fh if dfin.line_of(h["start"]) in f_lines]
+            note = r["note"] or ""
+            old_det = " ".join(str(base[0].get("detail") or "").split())
+            if not near:
+                out[r["id"]] = "gone"
+                cnt["gone"] += 1
+                st.x("UPDATE issues SET status='fixed', note=? WHERE id=?",
+                     (("최종 결과 재탐지: 원래 규칙(%s)이 바뀐 자리(최종 %s줄)에서 더 이상 걸리지 않음(사유 소멸). 원래 사유: %s"
+                       % (r["rule_id"], _short_lines(sorted(f_lines)) if f_lines else "지운 줄", note))[:600], r["id"]))
+                continue
+            new_det = " ".join(str(near[0].get("detail") or "").split())
+            if new_det == old_det:
+                out[r["id"]] = "stay"
+                cnt["stay"] += 1
+                st.x("UPDATE issues SET note=? WHERE id=?", ((note + _REDET_TAG + "잔류(이 줄 근처가 바뀌었지만 원래 규칙이 같은 꼴로 걸림)")[:600], r["id"]))
+            else:
+                out[r["id"]] = "changed"
+                cnt["changed"] += 1
+                st.x("UPDATE issues SET note=? WHERE id=?", ((note + _REDET_TAG + "변경(원래 규칙이 바뀐 꼴로 다시 걸림, 최종 %d줄: `%s`)"
+                                                             % (dfin.line_of(near[0]["start"]), new_det[:80]))[:600], r["id"]))
+    st.set_meta("final_rule_recheck", cnt)
+    if cnt["checked"] or cnt["skip"]:
+        LOG9.info("최종 결과 재탐지(원래 규칙): 바뀐 자리의 수동 검토 %d건 -> 사유 소멸 %d, 잔류 %d, 변경 %d. 기준 본문에서도 다시 찾지 못해 판정하지 않음 %d"
+                  % (cnt["checked"], cnt["gone"], cnt["stay"], cnt["changed"], cnt["skip"]))
+    st.commit()
+    return out
 
 
 def _lossy_report_lines(ctx):
@@ -29146,7 +30118,8 @@ _HOLD_GROUPS = (                                               # (갈래, 뜻, �
     ("도구 판정 보류(안전성 미입증)", "바꿔도 동작이 같다는 것을 도구가 증명하지 못함(버퍼·입력 길이 미확인 등)", "그대로 둔다. 바꾸려면 메모의 근거를 보고 사람이 판단"),
     ("모델 보류: 근거 부족", "sLLM 이 크기·정의 등 근거가 모자라 고치지 않음(근거 찾기 결과는 메모에)", "메모를 보고 사람이 판단"),
     ("모델 보류: 작업 범위 밖 수정 필요", "sLLM 이 헤더·선언 등 조각 밖을 고쳐야 풀린다고 봄", "해당 선언을 사람이 고침"),
-    ("sLLM 수정을 받지 않음(검사 기각·실패)", "sLLM 이 수정을 냈으나 받는 쪽 검사가 받지 않았거나 재시도 한도를 넘음", "retry_list.md 로 다시 처리하거나 직접 고침"),
+    ("sLLM 응답에 수정 블록 없음(형식 오류)", "sLLM 이 수정 블록·NO_CHANGE·HOLD 없이 답해 재시도 한도를 넘음(블록을 받지 못함)", "retry_list.md 로 다시 처리하거나 직접 고침"),   # (0.20.4)
+    ("sLLM 수정을 받았으나 기각(검사 기각·실패)", "sLLM 이 수정을 냈으나 받는 쪽 검사가 기각했거나 재시도 한도를 넘음", "retry_list.md 로 다시 처리하거나 직접 고침"),
     ("sLLM 이 고치지 않음(NO_CHANGE)", "sLLM 이 고칠 필요가 없다고 답함", "맞는지 확인"),
     ("요청 대상 문제", "요청의 대상을 찾지 못했거나 고치지 않는 파일에만 있음", "요청문의 이름·범위를 확인"),
     ("자동 수정 대상이 아닌 규칙 항목", "규칙이 탐지만 하고 고치지 않는 유형", "manual_review.md 의 안내대로 사람이 판단"),
@@ -29167,10 +30140,11 @@ def _hold_group(row):
         n.startswith(("보류(안전성 미입증)", "보류(검사를 하지 못함)", "sLLM 수정 실패: 보류(")) and "모델 판단" not in n,
         "보류(근거 부족, 모델 판단)" in n,
         "작업 범위 밖 수정 필요" in n,
+        _BLK_NONE in n or ("형식 오류" in n and "sLLM 수정 실패" in n),   # (0.20.4) 블록을 처음부터 받지 못함
         any(x in n for x in ("sLLM 수정 실패", "sLLM 의 수정을 받지 않음", "수정 블록", "제안을 받지 않았다", "재요청 한도")),
         "sLLM 이 고치지 않음" in n or "NO_CHANGE" in n or "요청 미충족" in n,
         "요청의 대상" in n or "찾은 곳(고치지 않음)" in n or "고치지 않는 파일" in n,
-        "자동 수정 대상이 아닌 유형" in n,
+        "자동 수정 대상이 아닌 유형" in n or "같은 함수 중복 정의" in n,   # (0.20.5) C2084 같은 함수 중복 정의(사람이 정함)
         n.startswith("토큰 한도"),
     )
     return next((k for k, hit in enumerate(tests) if hit), len(_HOLD_GROUPS) - 1)

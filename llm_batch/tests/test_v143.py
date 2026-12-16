@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+NEW204 = tuple(int(x) for x in V.VERSION.split(".")) >= (0, 20, 4)   # (0.20.4) strcat 의 기존 길이를 따라간다
 import vtest_shim  # noqa: F401  (0.15.0) 옛 시험은 옛 기본값으로
 
 shutil.rmtree(work, ignore_errors=True)
@@ -441,7 +442,8 @@ def held_b(text, why):
 check("2b 받는 쪽 검사: 크기 32 배열에 길이 미상 문자열 복사(strcpy_s(p, sizeof(p), s))를 보류",
       "strcpy(p, s);" in asked_b and held_b("strcpy(p, s)", "원본이 문자열 리터럴이 아니라") and "strcpy(p, s);" in cb)
 check("2b 받는 쪽 검사: 크기 6 배열에 %02d-%02d(범위 미상 정수)를 보류(최대 23바이트)", held_b('sprintf(c, "%02d-%02d"', "최대 23바이트") and 'sprintf(c, "%02d-%02d", a, b);' in cb)
-check("2b 받는 쪽 검사: \"12345\"가 든 크기 6 배열에 strcat 을 보류(기존 길이)", held_b('strcat(d, "X")', "이미 든 글의 길이") and 'strcat(d, "X");' in cb)
+check("2b 받는 쪽 검사: \"12345\"가 든 크기 6 배열에 strcat 을 보류(기존 길이)",
+      (held_b('strcat(d, "X")', "이미 든 글의 길이") or NEW204 and held_b('strcat(d, "X")', "넘침 의심")) and 'strcat(d, "X");' in cb)   # (0.20.4) 기존 길이 5 를 따라가 5+1+NUL > 6: 넘침 의심
 check("2b 받는 쪽 검사: 크기 40 배열에 %f 를 보류", held_b('sprintf(f, "%f", x)', "최대 길이를 정할 수 없음") and 'sprintf(f, "%f", x);' in cb)
 check("2b 받는 쪽 검사: 크기 19 배열에 19자 리터럴은 넘침 의심으로 보류", held_b('strcpy(t, "1234567890123456789")', "넘침 의심"))
 check("2b 받는 쪽 검사: memcpy 에도 쓰는 버퍼(자동 규칙의 제외 사유)를 다시 검사해 보류", held_b('strcpy(m, "abc")', "바이트 단위 함수"))

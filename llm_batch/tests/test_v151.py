@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+NEW204 = tuple(int(x) for x in V.VERSION.split(".")) >= (0, 20, 4)   # (0.20.4) strcat 의 기존 길이를 따라간다: 이 시험의 Cat 은 '붙일 글 길이 모름' 으로
 
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
@@ -120,9 +121,10 @@ sec = sec[:sec.find("\n## ")]
 print(sec)
 check("줄 사유: 부르는 곳 없는 함수 인자, %f, strcat, vsprintf, 바이트 단위 쓰임이 각각 분명한 글로",
       "부르는 곳을 패키지에서 찾지 못했다(밖에서 부르거나" in notes.get(6, "") and "값의 크기에 따라" in notes.get(12, "")
-      and "앞의 쓰기를 따라가" in notes.get(19, "") and "va_list" in notes.get(27, "") and "바이트 단위 함수" in notes.get(35, ""))
+      and ("앞의 쓰기를 따라가" in notes.get(19, "") or NEW204 and "붙일 글의 길이를 모름" in notes.get(19, ""))   # (0.20.4) 기존 길이는 따라가 확인한다
+      and "va_list" in notes.get(27, "") and "바이트 단위 함수" in notes.get(35, ""))
 check("보고서: 원인 표에 원인별 줄 수와 다음 단계",
-      "| 함수 인자인데 부르는 곳이 없음 | 1 |" in sec and "| %f 의 길이 | 1 |" in sec and "| strcat 의 기존 길이 | 1 |" in sec
+      "| 함수 인자인데 부르는 곳이 없음 | 1 |" in sec and "| %f 의 길이 | 1 |" in sec and ("| strcat 의 기존 길이 | 1 |" in sec or NEW204 and "| strcat 의 붙일 글 길이 모름 | 1 |" in sec)
       and "| vsprintf 의 형식 | 1 |" in sec and "| 버퍼를 바이트 단위로도 씀 | 1 |" in sec and "그대로 둔다(정책)" in sec)
 check("보고서: 없앤 옵션(--disable-rule)을 안내하지 않음", "--disable-rule %s" % "R-T2" not in rep and "`--disable-rule" not in rep)
 

@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+NEW205 = tuple(int(x) for x in V.VERSION.split(".")) >= (0, 20, 5)   # (0.20.5) 범위 밖 보류는 대상별로 '현재 파일에서 고칠 길이 없음' 일 때만 멈춘다
 
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
@@ -231,7 +232,9 @@ check("C1. 앞서 선언 요약(첫 줄 class CBig 만 같음)만 줬으면 완�
       "CBig" in found1 and "m_szLast[16];" in txt1 and "m_nField29;" in txt1 and "완전한 정의" in txt1)
 check("C2. 선언과 구현 시그니처를 함께 비교해 근거에 넣음", "// 선언 Inc/big.h" in txt1 and "// 구현 Src/big.cpp" in txt1 and "인자 형식 같음" in txt1)
 check("C3. 정의 본문 전체를 이미 줬으면 그 정의는 다시 넣지 않음", "CBig" not in found2)
-check("C4. 완전한 정의를 준 뒤에도 헤더를 고쳐야 한다는 보류는 다시 묻지 않고 그 사유를 남김", again is False and "헤더" in note3 and "다시 묻지 않음" in note3)
+check("C4. 완전한 정의를 준 뒤에도 헤더를 고쳐야 한다는 보류는 다시 묻지 않고 그 사유를 남김",
+      (again is False and "헤더" in note3 and "다시 묻지 않음" in note3) if not NEW205 else
+      (again is False and not t3.get("ev_hdr") and "헤더를 고칠 수 없어" not in note3))   # (0.20.5) 대상과 잇지 못한 작업은 '헤더를 고쳐야 함' 으로 단정하지 않는다
 
 # ---------------------------------------------------------------- D. sLLM 연결 확인
 class Wrong(BaseHTTPRequestHandler):

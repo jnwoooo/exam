@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+NEW205 = tuple(int(x) for x in V.VERSION.split(".")) >= (0, 20, 5)   # (0.20.5) 범위 밖 보류는 대상별로 '현재 파일에서 고칠 길이 없음' 일 때만 멈춘다
 
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
@@ -237,7 +238,8 @@ note = (row[0]["note"] if row else "") or ""
 check("B4. 실제 꼴의 '수정할 수 없어 해결 불가' 보류는 근거 부족이 아니라 '작업 범위 밖 수정 필요' 로 기록",
       bool(row) and row[0]["status"] == "manual" and note.startswith("보류(작업 범위 밖 수정 필요, 모델 판단)"))
 check("B5. 처음 물음에 헤더의 선언(선언·구현 대조)을 이미 줬고 범위 밖이면 다시 묻지 않고 그 사유를 적음(호출 1회)",
-      "헤더를 고칠 수 없어 보류" in note and len(prompts) == 1)
+      ("헤더를 고칠 수 없어 보류" in note and len(prompts) == 1) if not NEW205 else
+      ("인자 형식이 다름" in note and "도구 확인" in note and "헤더를 고칠 수 없어" not in note and len(prompts) == 2))   # (0.20.5) 구현을 선언에 맞출 길이 있어 대상별 확인 사실로 한 번 더 묻는다
 check("B6. 처음 물음에 handler 의 선언·구현 대조(인자 형식 다름)가 들어감",
       bool(prompts) and "선언·구현 대조(CIpc::handler)" in prompts[0] and "인자 형식 다름" in prompts[0])
 srv.shutdown()
