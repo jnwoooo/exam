@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.21.1"
+VERSION = "0.21.2"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -495,6 +495,7 @@ DEFAULT_SERVER = {
         "decl_change_check": True,   # 선언을 없앴는데 다른 줄에서 쓰이거나, 이미 있는 이름을 다시 선언한 수정을 기각한다
         "unused_decl_check": True,   # (0.17.5) 새로 선언하고 어디에서도 쓰지 않는 변수(기본 타입·포인터·구조체)를 넣은 수정을 기각한다
         "revert_ineffective": True,  # (0.17.6) 빌드 오류를 고친 수정이 효과가 없으면(같은 오류가 같은 자리에 남음) 되돌린다. 되돌려 새 오류가 생기면 둔다
+        "dup_inline_def": "remove",  # (0.21.2) 같은 함수 중복 정의(C2084: 헤더 인라인 정의 + .cpp 정의)의 정책. remove: 본문까지 같고 확실할 때 .cpp 의 정의를 지운다 / manual: 늘 수동 검토
         "size_arg_check": True,      # 새로 쓴 sizeof(이름) 의 이름이 포인터로 확정되면 기각한다
         "rule_candidate_min": 3,     # 보고서의 규칙 후보: sLLM 이 같은 수정을 이 횟수 이상 했을 때 알린다
         "chunk_head_lines": 25,      # 뒤 조각에 참고로 붙이는 함수 앞부분 줄 수
@@ -10515,7 +10516,8 @@ _BUILD_LLM_ERR = OrderedDict([
     ("C3861", "식별자를 찾지 못한다. 템플릿의 기반 클래스 멤버면 this-> 를 붙이거나 기반 클래스 이름으로 한정한다(2단계 이름 조회). "
               "없어진 함수면 같은 일을 하는 표준 함수로 바꾼다. 헤더가 빠졌으면 HOLD: [범위밖] 빠진 헤더"),
     ("C2065", "선언되지 않은 식별자다. for 문 밖에서 루프 변수를 쓰면 변수를 for 문 앞에서 선언한다. 템플릿의 기반 클래스 멤버면 this-> 를 붙인다"),
-    ("C2039", "그 이름이 그 클래스나 이름공간에 없다. 템플릿 기반 클래스의 형식이면 typename 기반::이름 으로 쓴다. 헤더가 빠졌으면 HOLD: [범위밖] 빠진 헤더"),
+    ("C2039", "그 이름이 그 클래스나 이름공간에 없다. 템플릿 기반 클래스의 형식이면 typename 기반::이름 으로 쓴다. "
+              "이 조각에서 고칠 수 없으면(헤더가 빠졌다, 선언이 다른 파일에 없다) HOLD: [범위밖] 사유"),   # (0.21.2) 선언이 없는 멤버의 정의는 build_error_scan 이 따로 나눈다(_undecl_member_def)
     ("C2397", "중괄호 초기화의 좁히기 변환이다. static_cast<대상 형식>(값) 으로 밝힌다"),
     ("C2440", "형식을 바꿀 수 없다. 문자열 상수는 const char* 로 받고, 메시지 맵 처리 함수는 LRESULT f(WPARAM, LPARAM) 꼴로 맞춘다(선언이 다른 파일이면 HOLD: [범위밖] 그 선언)"),
     ("C2664", "인자의 형식이 맞지 않는다. const 를 맞추거나 알맞게 캐스팅한다. 함수의 선언을 바꿔야 하면 HOLD: [범위밖] 그 선언"),
@@ -10702,6 +10704,8 @@ def build_error_scan(ctx):
     rows, seen, n_send, failed = [], set(), 0, []
     n_hold = 0                                                 # (0.19.3) 선행 타입 오류로 묶어 보류한 진단 수
     n_dup = 0                                                  # (0.20.5) 같은 함수 중복 정의(C2084)로 확인해 수동 검토로 남긴 진단 수
+    n_dupfix = 0                                               # (0.21.2) 본문까지 같아 .cpp 의 정의를 지우기로 한 진단 수
+    n_undecl = n_stub = 0                                      # (0.21.2) 선언이 없는 멤버 정의(C2039): 수동 검토로 남긴 것, 로컬 삭제 후보로 sLLM 에 보낸 것
     ctx.build_err_counts = {}                                  # (0.16.5) (파일, 코드, 메시지) -> 원본의 건수(고친 뒤 다시 볼 때 견준다)
     ctx.build_err_tucounts = {}                                # (0.16.7) (파일, 코드, 메시지, 번역 단위) -> 그 번역 단위에서의 건수
     ctx.build_err_tulocs = {}                                  # (0.16.8) (파일, 코드, 메시지, 번역 단위) -> 원본의 줄 목록(고치지 않은 것 포함)
@@ -10731,6 +10735,7 @@ def build_error_scan(ctx):
             casc = {}
         for i_dg, dg in enumerate(diags):
             cz = casc.get(i_dg)                                # 이 진단이 선행 타입 오류(또는 그 후속)인가
+            stub = None                                        # (0.21.2) 로컬 삭제 후보(C2039)
             code, kind = dg["code"], dg["kind"]
             drive = re.match(r"^[A-Za-z]:[\\/]", dg["file"]) is not None and not sys.platform.startswith("win")   # 다른 OS 의 절대 경로(시험)
             frel = None if drive else _pkg_rel(ctx, dg["file"], os.path.dirname(src), real)   # (0.16.6) 대소문자를 패키지의 이름으로
@@ -10765,12 +10770,28 @@ def build_error_scan(ctx):
                 why = "경고(4단계): --scope warn 이상에서 보낸다"
             elif kind != "warning" and code == "C2084":       # (0.20.5) 함수에 이미 본문이 있음: 헤더 인라인 정의와 같은 함수로 확인되면 근거를 붙여 수동 검토로
                 dup = _dup_body_check(ctx, frel, dg["line"], dg["msg"])
-                if dup.get("same"):
+                if dup.get("same") and dup.get("remove"):      # (0.21.2) 본문까지 같고 확실하다: 정책에 따라 .cpp 의 정의를 지운다(sLLM 에 보내지 않는다)
+                    cz = {"note": dup["remove"]["note"], "cause": {"type": "같은 함수 중복 정의(본문 같음)", "file": frel, "line": dg["line"], "code": code,
+                                                                    "msg": dg["msg"][:200], "defs": []}, "role": "dupfix", "remove": dup["remove"]}
+                    n_dupfix += 1
+                elif dup.get("same"):
                     cz = {"note": dup["note"], "cause": {"type": "같은 함수 중복 정의", "file": frel, "line": dg["line"], "code": code,
                                                           "msg": dg["msg"][:200], "defs": []}, "role": "dup"}
                     n_dup += 1
                 else:
                     why = "한 곳에서 고칠 수 있는 오류로 분류하지 않은 코드(C2084: %s)" % dup.get("why", "헤더 인라인 정의와 같은 함수임을 확인하지 못함")
+            elif kind != "warning" and code == "C2039" and cz is None:   # (0.21.2) 선언이 없는 멤버의 클래스 밖 정의: '헤더 선언 누락'으로만 다루지 않는다
+                try:
+                    ud = _undecl_member_def(ctx, frel, dg["line"], dg["msg"])
+                except Exception as ex:
+                    LOG2.debug("%s:%d C2039 의 정의 확인 실패(%s)" % (frel, dg["line"], ex))
+                    ud = {"kind": "other"}
+                if ud["kind"] == "manual":                     # 선언·쓰는 곳·본문을 확인했으나 지울 수 있다고 확정하지 못함: 수동 검토
+                    cz = {"note": ud["note"], "cause": {"type": "선언이 없는 멤버 정의", "file": frel, "line": dg["line"], "code": code,
+                                                         "msg": dg["msg"][:200], "defs": []}, "role": "undecl"}
+                    n_undecl += 1
+                elif ud["kind"] == "stub":                     # 미선언·미사용 빈 정의: 로컬 삭제 후보(근거를 붙여 sLLM 에 보내고, 받는 쪽은 그 정의의 삭제만 받는다)
+                    stub = ud
             elif kind != "warning" and code not in _BUILD_LLM_ERR:
                 why = "한 곳에서 고칠 수 있는 오류로 분류하지 않은 코드"
             if not why and code in _BUILD_NAME_CODES:
@@ -10791,16 +10812,24 @@ def build_error_scan(ctx):
                 ent = {"line": dg["line"], "code": code, "msg": dg["msg"][:200], "tu": rel, "tus": [rel],
                        "key": _diag_msg_key(dg["msg"]), "text": txt,
                        "tu_keys": {rel: _diag_msg_key(dg["msg"])}, "tu_msgs": {rel: dg["msg"][:200]}}   # (0.16.8)
-                if cz is not None:
+                if stub is not None and cz is None:            # (0.21.2) 로컬 삭제 후보: sLLM 에 보내되 안내와 받는 쪽 검사가 다르다
+                    ent["local_del"] = {"hint": stub["hint"], "norm": stub["norm"], "lines": list(stub["lines"]), "note": stub["note"], "qn": stub["qn"]}
+                    n_stub += 1
+                if cz is not None and cz.get("role") == "dupfix":   # (0.21.2) 기계적 제거: 보류도 sLLM 대상도 아니다
+                    ent["dup_remove"] = cz["remove"]
+                elif cz is not None:
                     ent["hold"], ent["cause"] = cz["note"], cz["cause"]
-                    n_hold += 1 if cz.get("role") != "dup" else 0
+                    n_hold += 1 if cz.get("role") not in ("dup", "undecl") else 0
                 else:
                     n_send += 1
                 ctx.build_errors.setdefault(frel, []).append(ent)
                 entry_of[key] = ent
             if kind != "warning" or not why.startswith("다루지 않는"):
-                done_ = ("보류(같은 함수 중복 정의, 수동 검토): %s" % cz["note"][:160]) if (cz is not None and frel and cz.get("role") == "dup") else \
+                done_ = ("기계적 제거(같은 함수 중복 정의, 본문 같음): %s" % cz["note"][:200]) if (cz is not None and frel and cz.get("role") == "dupfix") else \
+                    ("보류(선언이 없는 멤버 정의, 수동 검토): %s" % cz["note"][:200]) if (cz is not None and frel and cz.get("role") == "undecl") else \
+                    ("보류(같은 함수 중복 정의, 수동 검토): %s" % cz["note"][:160]) if (cz is not None and frel and cz.get("role") == "dup") else \
                     ("보류(%s): %s" % ("선행 타입 오류" if cz["role"] == "root" else "선행 타입 오류의 후속", cz["cause"]["type"])) if (cz is not None and frel) \
+                    else ("sLLM 에 보냄(R-T3-BUILD-ERR). 로컬 삭제 후보: %s" % stub["note"][:200]) if (stub is not None and not why) \
                     else "sLLM 에 보냄(R-T3-BUILD-ERR)"
                 rows.append((frel or fab, dg["line"], code, dg["msg"][:120], why or done_))
     skipped = len(all_tus) - len(tus)
@@ -10828,8 +10857,202 @@ def build_error_scan(ctx):
         LOG2.warn("원본 컴파일 오류 수집: 번역 단위 %d개를 컴파일하지 못함(%s)" % (len(failed), state))
     LOG2.info("원본 컴파일 오류: 번역 단위 %d개, 진단 %d건, sLLM 에 보낼 것 %d건%s%s(out/build_errors.md)"
               % (len(tus), len(rows), n_send, (", 선행 타입 오류로 묶어 보류 %d건" % n_hold) if n_hold else "",
-                 (", 같은 함수 중복 정의(C2084)로 수동 검토 %d건" % n_dup) if n_dup else ""))
+                 ((", 같은 함수 중복 정의(C2084)로 수동 검토 %d건" % n_dup) if n_dup else "")
+                 + ((", 본문이 같은 중복 정의(C2084) 제거 %d건" % n_dupfix) if n_dupfix else "")
+                 + ((", 선언이 없는 멤버 정의(C2039): 로컬 삭제 후보 %d건·수동 검토 %d건" % (n_stub, n_undecl)) if (n_stub or n_undecl) else "")))
     return ctx.build_errors
+
+
+_STUB_BODY_RE = re.compile(r'(?:return(?:\(?(?:-?\d+[uUlL]*|FALSE|TRUE|NULL|nullptr|false|true|""|L"")\)?)?;)?')   # 빈 본문, return; , return 상수;
+
+
+def _undecl_member_def(ctx, rel, line, msg):
+    """(0.21.2) C2039('이름': '클래스'의 멤버가 아님)가 '클래스에 선언이 없는 멤버의 클래스 밖 정의' 줄에서 났는지 보고 나눈다.
+    전에는 C2039 를 모두 sLLM 에 보내고 '헤더가 빠졌으면 HOLD' 로만 안내해, 이 꼴도 헤더 선언 누락(범위 밖)으로만 끝났다.
+    돌려주는 값: {"kind": other|stub|manual, "note": 수동 검토 메모, "hint": sLLM 안내, "norm": 지울 정의의 견주기용 글, "lines": (첫 줄, 끝 줄)}
+      other : 그 줄이 Class::name 의 정의가 아니다(쓰는 줄, 이름공간의 이름 등). 예전대로 다룬다
+      stub  : 로컬 삭제 후보. 클래스 정의(패키지에 하나)에 그 이름의 선언이 없고, 패키지 어디에서도 그 이름을 쓰지 않고, 본문이 빈 정의
+              (비었거나 return; / return 상수; 한 문장)다. 현재 파일에서 그 정의를 지워 풀 수 있다
+      manual: 선언이 없는 정의인데 위를 하나라도 확인하지 못했다(본문이 있다, 쓰는 곳이 있다, 클래스 정의가 없거나 여럿이다, 조건부 컴파일 구간 안이다 등)"""
+    out = {"kind": "other", "note": "", "hint": "", "norm": "", "lines": None}
+    qs = re.findall(r"'([^']+)'", msg or "")
+    if len(qs) < 2 or not re.fullmatch(r"~?[A-Za-z_]\w*", qs[0].strip()):
+        return out
+    mem = qs[0].strip()
+    cm = re.findall(r"[A-Za-z_]\w*", re.sub(r"<.*", "", re.sub(r"^\s*(?:class|struct)\s+", "", qs[1])))
+    if not cm:
+        return out
+    cls = cm[-1]
+    d0 = get_doc(ctx, rel)
+    here = [dict(r) for r in ctx.store.q("SELECT name, sig_start, body_start, end FROM functions WHERE path=?", (rel,))
+            if re.sub(r"\s+", "", r["name"]).split("::")[-2:] == [cls, mem]
+            and d0.line_of(r["sig_start"]) <= line <= d0.line_of(max(r["sig_start"], r["body_start"]))]
+    if len(here) != 1:
+        return out                                             # 그 줄은 Class::name 의 정의가 아니다
+    f = here[0]
+    qn = "%s::%s" % (cls, mem)
+    ob = d0.struct.find("{", max(f["sig_start"], f["body_start"] - 1))
+    cb = _match_fwd(d0.struct, ob, "{", "}", 400000) if ob >= 0 else -1
+    head = " ".join(_arg_clean(d0.text[f["sig_start"]:ob if ob >= 0 else f["body_start"]]).split())
+    pm = re.search(r"%s\s*::\s*%s\s*\(" % (re.escape(cls), re.escape(mem)), d0.struct[f["sig_start"]:(ob if ob >= 0 else f["body_start"]) + 1])
+    pc = _paren_close(d0.struct, f["sig_start"] + pm.end() - 1) if pm else -1
+    facts, bad = [], []                                        # 확인한 사실, 로컬 삭제 후보로 보지 못하는 까닭
+    es = _sx_structs(ctx)["defs"].get(cls) or []
+    if len(es) != 1:
+        bad.append("클래스 %s 의 정의가 패키지에 %d곳(선언이 없음을 확인하지 못함)" % (cls, len(es)))
+    else:
+        cands = _class_method_decls(ctx, es[0], mem, cls)
+        if cands:
+            bad.append("패키지의 클래스 %s(%s:%d)에는 %s 의 선언이 있다(%d줄. 컴파일러가 본 정의와 다를 수 있다)" % (cls, es[0]["rel"], es[0]["line"], mem, cands[0][0]))
+        else:
+            facts.append("클래스 %s(%s:%d)에 %s 의 선언이 없다" % (cls, es[0]["rel"], es[0]["line"], mem))
+    uses = [u for u in _name_sites(ctx, mem.lstrip("~"))
+            if not (u["rel"] == rel and f["sig_start"] <= u["pos"] < (cb + 1 if cb >= 0 else f["end"]))]   # 이 정의 자신(머리와 본문) 말고 그 이름이 나온 곳
+    if uses:
+        bad.append("패키지에서 이름 %s 가 %d곳에 더 나온다(%s)" % (mem, len(uses), ", ".join("%s:%d" % (u["rel"], u["line"]) for u in uses[:3])))
+    else:
+        facts.append("패키지에서 이 이름을 쓰는 곳이 없다")
+    body = _code_norm(d0.text[ob + 1:cb]) if (ob >= 0 and cb > ob) else None
+    tail = _code_norm(d0.text[pc + 1:ob]) if (pc >= 0 and ob > pc) else None
+    if body is None or tail is None:
+        bad.append("정의의 본문 범위를 읽지 못함")
+    elif not _STUB_BODY_RE.fullmatch(body) or tail not in ("", "const"):
+        bad.append("본문이 비어 있지 않다(%s)" % " ".join(_arg_clean(d0.text[pc + 1:cb + 1]).split())[:60])
+    else:
+        facts.append("본문이 비어 있다(%s)" % (" ".join(_arg_clean(d0.text[ob:cb + 1]).split()) if body else "{}"))
+    conds = _pp_open_conds(d0.text, f["sig_start"])
+    if conds:
+        bad.append("조건부 컴파일 구간 안의 정의다(%s)" % "; ".join(conds[:2])[:100])
+    ls = d0.text.rfind("\n", 0, f["sig_start"]) + 1
+    le = (d0.text.find("\n", cb) + 1) or len(d0.text) if cb >= 0 else f["end"]
+    if cb >= 0 and (d0.struct[ls:f["sig_start"]].strip() or d0.struct[cb + 1:le].strip().strip(";").strip()):
+        bad.append("정의가 줄 처음에서 시작하지 않거나 닫는 중괄호 뒤에 다른 코드가 있다")
+    l1, l2 = d0.line_of(f["sig_start"]), d0.line_of(cb if cb >= 0 else f["sig_start"])
+    lead = "선언이 없는 멤버 정의(C2039): %s:%d~%d 의 %s(%s). " % (rel, l1, l2, qn, head[:80])
+    if bad:
+        out.update(kind="manual", lines=(l1, l2), note=(
+            lead + "; ".join(facts + bad) + ". 헤더에 선언을 더할지, 정의를 지우거나 다른 클래스의 것으로 고칠지 사람이 정한다"
+            "(헤더 선언 누락으로 단정하지 않는다). 자동으로 고치지 않음")[:700])
+        return out
+    out.update(kind="stub", lines=(l1, l2), qn=qn, norm=_code_norm(d0.text[f["sig_start"]:cb + 1]),
+               note=lead + "; ".join(facts) + ". 로컬 삭제 후보(현재 파일에서 이 정의를 지워 풀 수 있다)",
+               hint=("[도구 확인: 로컬 삭제 후보] 이 줄은 %s 의 정의인데 %s. 헤더에 선언을 더하지 않는다(범위 밖). "
+                     "이 정의 전체(머리부터 닫는 중괄호까지, 원본 %d~%d줄)를 지운다. 다른 줄은 바꾸지 않는다. 지우면 안 되는 까닭이 보이면 HOLD: [범위밖] 사유"
+                     % (qn, ", ".join(facts), l1, l2)))
+    return out
+
+
+def _local_del_note(ctx):
+    """(0.21.2) 로컬 삭제 후보(선언·쓰는 곳이 없는 빈 멤버 정의, C2039)인데 고쳐지지 않고 수동 검토로 남은 이슈의 메모 끝에 도구가 확인한 사실을 붙인다.
+    sLLM 이 보류했거나 지우는 블록을 받지 못했어도, 사람이 '헤더 선언 누락'이 아니라 '지워도 되는 빈 정의'임을 알 수 있게 한다. 돌려주는 값: 붙인 수"""
+    n = 0
+    be = _build_errors_of(ctx)
+    for r in ctx.store.q("SELECT id, path, line, note FROM issues WHERE rule_id='R-T3-BUILD-ERR' AND status='manual'"):
+        ld = next((e["local_del"] for e in (be.get(r["path"]) or []) if e.get("line") == r["line"] and e.get("local_del")), None)
+        if ld and "로컬 삭제 후보" not in (r["note"] or ""):
+            ctx.store.x("UPDATE issues SET note=? WHERE id=?", (((r["note"] or "") + " / 도구 확인: " + ld["note"])[:900], r["id"]))
+            n += 1
+    return n
+
+
+def _stub_delete_check(ctx, t, e):
+    """(0.21.2) 로컬 삭제 후보(선언·쓰는 곳이 없는 빈 멤버 정의, C2039)를 덮은 블록의 검사. 걸리면 사유 목록, 아니면 [].
+    받는 것은 '그 정의 전체를 지우기만 한 블록'뿐이다: 지운 글이 도구가 확인한 정의와 같고(주석·공백 제외) 새로 쓴 코드가 없어야 한다.
+    선언을 더하거나, 머리를 고치거나, 다른 줄까지 지운 블록은 받지 않는다. 통과하면 e["stub_del"] 에 정의 이름을 적는다(영향도 판정이 본다)"""
+    P = t.get("plan") or {}
+    mem = P.get("members") or []
+    te = _trim_edit(e)
+    if not mem or te is None or not t.get("ls1"):
+        return []
+    l1, l2 = bisect.bisect_right(t["ls1"], te["start"]), bisect.bisect_right(t["ls1"], max(te["start"], te["end"] - 1))
+    be = _build_errors_of(ctx).get(t["path"]) or []
+    lds = [ld for l, i in mem if l1 <= l <= l2 and str(i["rule_id"] or "") == "R-T3-BUILD-ERR"
+           for ld in [next((x["local_del"] for x in be if x.get("line") == i["line"] and x.get("local_del")), None)] if ld]
+    if not lds:
+        return []
+    ld = lds[0]
+    if mask_preprocessor(mask_code(te["after"])[0]).strip() or _code_norm(te["before"]) != ld["norm"]:
+        return ["이 대상은 선언도 쓰는 곳도 없는 빈 정의다(로컬 삭제 후보). 그 정의 전체(원본 %d~%d줄, 머리부터 닫는 중괄호까지)만 지운다: "
+                "SEARCH 에 그 정의의 줄을 그대로 넣고 REPLACE 는 비운다. 선언을 더하거나 머리를 고치거나 다른 줄을 함께 지우지 않는다. "
+                "지우면 안 되면 HOLD: [범위밖] 사유" % tuple(ld["lines"])]
+    e["stub_del"] = ld.get("qn") or "빈 정의"
+    return []
+
+
+def dup_def_policy(ctx):
+    """(0.21.2) 같은 함수 중복 정의(C2084)의 처리 정책: remove(본문까지 같고 확실하면 .cpp 의 정의를 지운다. 기본) / manual(늘 수동 검토).
+    설정 limits.dup_inline_def. 알 수 없는 값은 manual 로 본다(확실할 때만 고친다)"""
+    v = str((ctx.cfg.get("limits") or {}).get("dup_inline_def", "remove") or "").strip().lower()
+    return "remove" if v == "remove" else "manual"
+
+
+def _pp_open_conds(text, pos):
+    """(0.21.2) text 의 pos 를 감싼 조건부 컴파일 구간의 여는 지시문들(바깥부터). 파일 처음의 include 가드
+    (#ifndef X 또는 #if !defined(X) 바로 뒤에 #define X)는 뺀다. 구간 안의 코드는 다른 구성에서 없을 수 있어 '확실'로 보지 않는다"""
+    stack = []
+    for m in _PP_DIR_RE.finditer(text or ""):
+        if m.start() >= pos:
+            break
+        k = m.group(1)
+        if k in ("if", "ifdef", "ifndef"):
+            stack.append((" ".join(m.group(0).split()), m.end()))
+        elif k == "endif" and stack:
+            stack.pop()
+    out = []
+    for n, (txt, end) in enumerate(stack):
+        if n == 0:
+            nm = re.match(r"#\s*(?:ifndef\s+|if\s*!\s*defined\s*\(?\s*)([A-Za-z_]\w*)", txt)
+            nx = re.match(r"\s*#[ \t]*define[ \t]+([A-Za-z_]\w*)", (text or "")[end:end + 300])
+            if nm and nx and nm.group(1) == nx.group(1):
+                continue                                       # include 가드
+        out.append(txt)
+    return out
+
+
+def _dup_body_same(ctx, dc, hdr_pclose, hdr_open, d0, f, cls, m):
+    """(0.21.2) 헤더의 인라인 정의와 .cpp 의 정의가 본문까지 같은가(인자 목록 뒤의 const·초기화 목록·본문을 주석과 공백을 빼고 글자 그대로 견준다).
+    같아도 아래면 '확실하지 않음'으로 돌려준다(자동으로 지우지 않는다):
+      - 어느 한쪽이 조건부 컴파일 구간(#if/#ifdef) 안이다(다른 구성에서는 한쪽만 있을 수 있다)
+      - 본문의 이름을 .cpp 가 스스로 #define·#undef 한다(같은 글이 다르게 펼쳐질 수 있다)
+      - .cpp 의 정의가 줄 처음에서 시작하지 않거나 닫는 중괄호 뒤에 다른 코드가 있다(줄 단위로 지울 수 없다)
+    돌려주는 값: {"same": 본문이 같은가, "sure": 지워도 되는가, "why": 사유, "span": (.cpp 에서 지울 시작, 끝), "lines": (첫 줄, 끝 줄)}"""
+    out = {"same": False, "sure": False, "why": "", "span": None, "lines": None}
+    hc = _match_fwd(dc.struct, hdr_open, "{", "}", 400000)
+    mm = None
+    for mm in re.finditer(r"%s\s*::\s*%s\s*\(" % (re.escape(cls), re.escape(m)), d0.struct[f["sig_start"]:f["body_start"] + 1]):
+        pass                                                   # 머리의 마지막 Class::method(
+    if hc < 0 or mm is None:
+        out["why"] = "본문의 범위를 읽지 못함"
+        return out
+    pc = _paren_close(d0.struct, f["sig_start"] + mm.end() - 1)
+    ob = d0.struct.find("{", pc) if pc >= 0 else -1
+    cb = _match_fwd(d0.struct, ob, "{", "}", 400000) if ob >= 0 else -1
+    if pc < 0 or cb < 0:
+        out["why"] = "본문의 범위를 읽지 못함"
+        return out
+    a_txt, b_txt = dc.text[hdr_pclose + 1:hc + 1], d0.text[pc + 1:cb + 1]
+    if _code_norm(a_txt) != _code_norm(b_txt):
+        out["why"] = "본문이 다르다(헤더 %d자, .cpp %d자. 주석·공백 제외)" % (len(_code_norm(a_txt)), len(_code_norm(b_txt)))
+        return out
+    out["same"] = True
+    ls = d0.text.rfind("\n", 0, f["sig_start"]) + 1            # 정의가 시작하는 줄의 처음
+    le = d0.text.find("\n", cb)
+    le = len(d0.text) if le < 0 else le + 1                    # 닫는 중괄호가 있는 줄의 끝(줄 바꿈 포함)
+    out["span"], out["lines"] = (ls, le), (d0.line_of(ls), d0.line_of(cb))
+    conds = _pp_open_conds(dc.text, hdr_open) + _pp_open_conds(d0.text, f["sig_start"])
+    if conds:
+        out["why"] = "조건부 컴파일 구간 안의 정의다(%s). 다른 구성에서는 한쪽만 있을 수 있다" % "; ".join(conds[:2])[:120]
+        return out
+    if d0.struct[ls:f["sig_start"]].strip() or d0.struct[cb + 1:le].strip().strip(";").strip():
+        out["why"] = ".cpp 의 정의가 줄 처음에서 시작하지 않거나 닫는 중괄호 뒤에 다른 코드가 있다"
+        return out
+    names = set(re.findall(r"[A-Za-z_]\w*", mask_code(b_txt)[0]))
+    local = set(re.findall(r"(?m)^[ \t]*#[ \t]*(?:define|undef)[ \t]+([A-Za-z_]\w*)", d0.text)) & names
+    if local:
+        out["why"] = "본문의 이름(%s)을 이 .cpp 가 #define·#undef 한다. 같은 글이 다르게 펼쳐질 수 있다" % ", ".join(sorted(local)[:3])
+        return out
+    out["sure"] = True
+    return out
 
 
 def _dup_body_check(ctx, rel, line, msg):
@@ -10880,7 +11103,7 @@ def _dup_body_check(ctx, rel, line, msg):
         lead = body[a:mm.start()]
         k = e["pos"] + a + (len(lead) - len(lead.lstrip()))
         head = " ".join(_arg_clean(dc.text[k:e["pos"] + cl + 1 + z.start()]).split())   # 여는 중괄호 앞까지(끝의 const·초기화 목록 포함)
-        inl.append((dc.line_of(k), head, bool(re.match(r"\s*const\b", tail))))
+        inl.append((dc.line_of(k), head, bool(re.match(r"\s*const\b", tail)), e["pos"] + cl, e["pos"] + cl + 1 + z.start()))   # (0.21.2) 인자 목록의 닫는 괄호, 본문의 여는 중괄호
     if not inl:
         out["why"] = "헤더 %s 의 클래스 %s 에서 %s 의 인라인 정의가 0곳" % (e["rel"], cls, m)
         return out
@@ -10890,16 +11113,29 @@ def _dup_body_check(ctx, rel, line, msg):
         out["why"] = ("헤더 %s 의 클래스 %s 에서 %s 의 인라인 정의 %d곳 가운데 인자 형식이 같은 것이 %d곳(같은 함수로 정하지 못함)"
                       % (e["rel"], cls, m, len(inl), len(same_p)))
         return out
-    hl, head, _hconst = same_p[0]
+    hl, head, _hconst, h_pc, h_ob = same_p[0]
     diffs = _sig_diffs(_sig_parts(head, m, cls), si)
     if diffs is None or diffs:
         out["why"] = "헤더 인라인 정의와 .cpp 정의의 %s 가 같음을 확인하지 못함(%s / %s)" % (
             "·".join(ko for _k, ko in diffs) if diffs else "시그니처", head[:60], impl[:60])
         return out
-    out.update(same=True, hdr=(e["rel"], hl), cpp=(rel, d0.line_of(f["sig_start"])),
-               note=("같은 함수 중복 정의: 헤더 %s:%d 의 인라인 정의(%s)와 %s:%d 의 정의(%s)가 같은 함수 %s 다(반환형·인자·const 같음). "
-                     "어느 본문을 남길지(헤더를 선언으로 바꾸거나 .cpp 정의를 지움) 사람이 정한다. 자동으로 고치지 않음"
-                     % (e["rel"], hl, head[:80], rel, d0.line_of(f["sig_start"]), impl[:80], qn)))
+    try:                                                       # (0.21.2) 본문까지 같은가, 지워도 되는가
+        bd = _dup_body_same(ctx, dc, h_pc, h_ob, d0, f, cls, m)
+    except Exception as ex:
+        bd = {"same": False, "sure": False, "why": "본문을 견주지 못함(%s)" % type(ex).__name__, "span": None, "lines": None}
+    pol = dup_def_policy(ctx)
+    base = ("같은 함수 중복 정의: 헤더 %s:%d 의 인라인 정의(%s)와 %s:%d 의 정의(%s)가 같은 함수 %s 다(반환형·인자·const 같음). "
+            % (e["rel"], hl, head[:80], rel, d0.line_of(f["sig_start"]), impl[:80], qn))
+    if bd.get("sure") and pol == "remove":                     # 본문까지 같고 확실하다: 정책에 따라 .cpp 의 정의를 지운다(헤더의 인라인 정의가 남는다)
+        out.update(remove={"start": bd["span"][0], "end": bd["span"][1], "lines": bd["lines"], "hdr": (e["rel"], hl), "qn": qn,
+                           "note": ("같은 함수 중복 정의(C2084): 헤더 %s:%d 의 인라인 정의와 본문이 같아(주석·공백 제외) %s:%d~%d 의 정의 %s 를 지움. "
+                                    "헤더의 인라인 정의가 남는다(정책 limits.dup_inline_def=remove). 재컴파일로 확인"
+                                    % (e["rel"], hl, rel, bd["lines"][0], bd["lines"][1], qn))})
+    tail_ = ("본문도 같다(주석·공백 제외). 정책이 manual 이라 지우지 않았다(limits.dup_inline_def)" if bd.get("sure") else
+             "본문은 같으나 자동으로 지우지 않았다: %s" % bd.get("why") if bd.get("same") else
+             "본문 비교: %s" % (bd.get("why") or "견주지 못함"))
+    out.update(same=True, hdr=(e["rel"], hl), cpp=(rel, d0.line_of(f["sig_start"])), body=bd,
+               note=(base + tail_ + ". 어느 본문을 남길지(헤더를 선언으로 바꾸거나 .cpp 정의를 지움) 사람이 정한다. 자동으로 고치지 않음"))
     return out
 
 
@@ -11120,6 +11356,17 @@ def build_error_recheck(ctx):
     ctx.build_err_left = left
     seen = {r["id"] for its in by_tu.values() for r, _e in its}
     _be_adopt_unverified(ctx, adopt - seen, "원본 진단에서 이 줄의 오류를 찾지 못함")   # 다시 컴파일해 볼 번역 단위를 모르는 이슈
+    for tu_, its_ in by_tu.items():                            # (0.21.2) 본문이 같아 지운 중복 정의, 지운 로컬 삭제 후보: 재컴파일 결과를 메모에 남긴다
+        for r_, e_ in its_:
+            if not (e_.get("dup_remove") or e_.get("local_del")):
+                continue
+            cur = ctx.store.q("SELECT status, note FROM issues WHERE id=?", (r_["id"],))
+            if cur and cur[0]["status"] == "fixed" and not (cur[0]["note"] or ""):
+                done_ = not any(nd[0] == r_["path"] and nd[1] == r_["line"] for nd in notdone)
+                what = ("같은 함수 중복 정의: 헤더 %s:%d 의 인라인 정의와 본문이 같아 .cpp 의 정의를 지움(C2084). " % tuple(e_["dup_remove"]["hdr"])
+                        if e_.get("dup_remove") else "선언도 쓰는 곳도 없는 빈 멤버 정의를 지움(C2039 로컬 삭제 후보). ")
+                ctx.store.x("UPDATE issues SET note=? WHERE id=?",
+                            ((what + ("재컴파일 확인: 이 자리에 같은 오류가 없음" if done_ else "재컴파일하지 못해 확인하지 못함(도구가 확인한 사실로 지움)"))[:300], r_["id"]))
     for iid in sorted(adopt & seen):                           # (0.21.0) 재컴파일로 확인된 것: 어떻게 풀렸는지 메모에 남긴다
         cur = ctx.store.q("SELECT status, note FROM issues WHERE id=?", (iid,))
         if cur and cur[0]["status"] == "fixed" and "재컴파일 확인" not in (cur[0]["note"] or ""):
@@ -11492,11 +11739,18 @@ def _det_build_error(rule, doc, env=None):
                 return _C4430_UNSURE
             return _BUILD_LLM_ERR.get(c_) or _BUILD_LLM_WARN.get(c_) or ""
         hint = hint_of(e0["code"])
+        ld = next((e["local_del"] for e in keep if e.get("local_del")), None)
+        if ld and e0.get("local_del"):                         # (0.21.2) 로컬 삭제 후보: 도구가 확인한 사실과 '정의를 지운다'를 안내한다
+            hint = ld["hint"]
         more_hints = ["[%s] %s" % (c_, hint_of(c_)) for c_ in OrderedDict.fromkeys(e["code"] for e in keep) if c_ != e0["code"]]
         msg = msgs[0] + ("" if len(msgs) == 1 else " (같은 자리의 다른 진단: %s)" % " / ".join(msgs[1:])[:400])
         hit = {"start": a + lead, "end": b, "detail": "%s: %s | 고치는 방법: %s" % (e0["code"], msg, " / ".join([hint] + more_hints))}
         held = [e for e in keep if e.get("hold")]
-        if held:                                               # (0.19.3) 선행 타입 오류와 그 후속 진단: 보내지 않고 보류(사유는 묶음의 원인)
+        rm = next((e["dup_remove"] for e in keep if e.get("dup_remove")), None)
+        if rm:                                                 # (0.21.2) 본문까지 같은 중복 정의: 규칙 수정으로 .cpp 의 정의를 지운다(S4. 범위는 dup_remove 의 것)
+            hit["after"], hit["no_llm"], hit["review"] = "", True, True
+            hit["detail"] = "%s: %s | 처리: %s" % (e0["code"], msg, rm["note"][:500])
+        elif held:                                             # (0.19.3) 선행 타입 오류와 그 후속 진단: 보내지 않고 보류(사유는 묶음의 원인)
             hit["hold"] = held[0]["hold"]
             hit["detail"] = "%s: %s | 원인: %s" % (e0["code"], msg, held[0]["hold"][:300])
         hits.append(hit)
@@ -11582,8 +11836,8 @@ def s2_detect(ctx):
                 st.x("INSERT INTO issues(path,start,end,line,source,rule_id,tier,llm,title,detail,after,review,status,note) "
                      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                      (rel, h["start"], h["end"], d.line_of(h["start"]), "rule", rule["id"], tier,
-                      1 if rule.get("llm") else 0, rule["title"], h.get("detail", ""), h.get("after"),
-                      1 if rule.get("review") else 0, status, note))
+                      1 if (rule.get("llm") and not h.get("no_llm")) else 0, rule["title"], h.get("detail", ""), h.get("after"),   # (0.21.2) 도구가 직접 고치는 탐지(no_llm)
+                      1 if (rule.get("review") or h.get("review")) else 0, status, note))
     st.set_meta("scrt_stat", _DET["stat"])
     _DET["ctx"], _DET["stat"] = None, None              # 이 단계 밖의 탐지(검증의 재탐지, 규칙 시험)는 파일 하나만 보고 판정한다
     st.set_meta("skipped_hits", n_skipped)
@@ -11639,11 +11893,16 @@ def s4_apply_rules(ctx):
     st.x("DELETE FROM edits")
     n_ok = n_overlap = 0
     last_path, last_end = None, -1
+    gone = {}                                                  # (0.21.2) 파일 -> 지우는 중복 정의의 범위 [(시작, 끝)]
+    n_dup = _apply_dup_removals(ctx, gone)
     rows = st.q("SELECT * FROM issues WHERE tier IN ('T1','T2') AND after IS NOT NULL AND status='open' "
                 "ORDER BY path, start, end")
     for r in rows:
         if r["path"] != last_path:
             last_path, last_end = r["path"], -1
+        if any(a <= r["start"] < b for a, b in gone.get(r["path"], ())):   # (0.21.2) 지워지는 중복 정의 안의 규칙 수정: 할 것이 없다(헤더의 인라인 정의가 남는다)
+            st.x("UPDATE issues SET status='skipped', note='지워지는 중복 정의 안(같은 본문의 헤더 인라인 정의가 남는다)' WHERE id=?", (r["id"],))
+            continue
         if r["start"] < last_end:
             st.x("UPDATE issues SET status='manual', note='다른 규칙 수정과 범위가 겹침' WHERE id=?", (r["id"],))
             n_overlap += 1
@@ -11657,7 +11916,39 @@ def s4_apply_rules(ctx):
         last_end = r["end"]
         n_ok += 1
     st.commit()
-    LOG4.info("규칙 수정 레코드 %d건 생성, 겹쳐서 수동 검토로 보낸 것 %d건" % (n_ok, n_overlap))
+    LOG4.info("규칙 수정 레코드 %d건 생성, 겹쳐서 수동 검토로 보낸 것 %d건%s" % (n_ok, n_overlap, (", 본문이 같은 중복 정의 제거 %d건" % n_dup) if n_dup else ""))
+
+
+def _build_errors_of(ctx):
+    """(0.21.2) 원본 컴파일 오류(build_error_scan 의 결과). 이 실행의 값이 없으면 저장소의 값(재처리)"""
+    be = getattr(ctx, "build_errors", None)
+    if be:
+        return be
+    try:
+        return (ctx.store.get_meta("build_errors_detail", {}) or {}).get("errors") or {}
+    except Exception:
+        return {}
+
+
+def _apply_dup_removals(ctx, gone):
+    """(0.21.2) 본문까지 같은 중복 정의(C2084)의 제거를 규칙 수정 레코드로 만든다. 이슈는 R-T3-BUILD-ERR(탐지가 after='' 로 표시), 지울 범위는
+    build_error_scan 이 확인해 둔 .cpp 의 정의 전체(dup_remove). 고친 뒤 재컴파일(build_error_recheck)이 그 자리의 오류가 사라졌는지 본다.
+    지울 범위의 글이 확인 때와 다르거나 범위를 찾지 못하면 지우지 않고 수동 검토로 돌린다. gone 에 파일별 지운 범위를 채운다. 돌려주는 값: 만든 수"""
+    st, n = ctx.store, 0
+    be = _build_errors_of(ctx)
+    for r in st.q("SELECT * FROM issues WHERE rule_id='R-T3-BUILD-ERR' AND after IS NOT NULL AND status='open' ORDER BY path, start"):
+        rm = next((e["dup_remove"] for e in (be.get(r["path"]) or []) if e.get("line") == r["line"] and e.get("dup_remove")), None)
+        d = get_doc(ctx, r["path"])
+        if not rm or not (0 <= rm["start"] < rm["end"] <= len(d.text)) or any(a < rm["end"] and rm["start"] < b for a, b in gone.get(r["path"], ())):
+            st.x("UPDATE issues SET status='manual', note=? WHERE id=?",
+                 ("같은 함수 중복 정의(C2084): 지울 범위를 확정하지 못해 자동으로 지우지 않음. 어느 본문을 남길지 사람이 정한다", r["id"]))
+            continue
+        st.x("INSERT INTO edits(path,base,start,end,before,after,origin,ref,issue_ids,review,status,note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+             (r["path"], "snapshot", rm["start"], rm["end"], d.text[rm["start"]:rm["end"]], "", "rule", r["rule_id"], str(r["id"]), 1, "accepted",
+              rm["note"][:600]))
+        gone.setdefault(r["path"], []).append((rm["start"], rm["end"]))
+        n += 1
+    return n
 
 
 # ============================================================================
@@ -20434,7 +20725,7 @@ def _alt_bad(ctx, t, e):
     """(0.15.5) 겹친 수정 후보로 남길 블록의 검사(받는 블록과 같은 검사). 걸리면 사유를 로그에 남기고 후보로 두지 않는다"""
     try:
         why = _api_arg_check(t, [e], ctx.env) or (_sizeof_pointer_check(ctx, t, [e]) + _secure_convert_check(ctx, t, [e])) or _fail_check(t, e) \
-            or _scope_check(ctx, t, e)                         # (0.21.0)
+            or _scope_check(ctx, t, e) or _stub_delete_check(ctx, t, e)   # (0.21.0), (0.21.2)
     except Exception as ex:
         why = ["검사를 하지 못함(%s)" % type(ex).__name__]
     if why:
@@ -21843,6 +22134,109 @@ def _decl_impl_info(ctx, d0, f):
                 diffs=[k for k, _ko in diffs] if diffs is not None else None,
                 cmp="unknown" if (diffs is None or dt is None or it is None) else ("same" if not diffs else "diff"))
     return info
+
+
+def _class_method_decls(ctx, e, m, cls):
+    """(0.21.2) 클래스 정의 e(_sx_structs 의 항목) 바로 안에서 이름이 m 인 멤버 함수의 선언·인라인 정의. [(줄, 선언 글, _sig_parts, 본문이 있는가)]
+    선언 글은 세미콜론이나 여는 중괄호 앞까지다(주석 제외). 찾는 방법은 _decl_impl_info 와 같고, 인라인 본문 안의 호출(깊이 2 이상)은 뺀다"""
+    dc = get_doc(ctx, e["rel"])
+    body = dc.struct[e["pos"]:e["end"]]                        # 주석·문자열을 가린 클래스 본문
+    ob = body.find("{")
+    out = []
+    for mm in re.finditer(r"(?<![\w~:])%s\s*\(" % re.escape(m), body):
+        if ob < 0 or mm.start() < ob or body.count("{", ob, mm.start()) - body.count("}", ob, mm.start()) != 1:
+            continue                                           # 클래스 바로 안(깊이 1)의 선언만: 인라인 본문 안의 호출이 아니다
+        a = max(body.rfind(";", 0, mm.start()), body.rfind("{", 0, mm.start()), body.rfind("}", 0, mm.start())) + 1
+        labs = [a + lab.end() for lab in re.finditer(r"\b(?:public|protected|private)\s*:(?!:)", body[a:mm.start()])]
+        if labs:
+            a = labs[-1]                                       # 접근 지정자 뒤에서 시작
+        z = re.search(r"[;{]", body[mm.start():])
+        if not z:
+            continue
+        lead = body[a:mm.start()]
+        pos = e["pos"] + a + (len(lead) - len(lead.lstrip()))
+        decl = " ".join(_arg_clean(dc.text[pos:e["pos"] + mm.start() + z.start()]).split())
+        out.append((dc.line_of(pos), decl, _sig_parts(decl, m, cls), z.group(0) == "{"))
+    return out
+
+
+def _ool_head(text, cls, m):
+    """(0.21.2) 클래스 밖 정의의 글에서 머리(반환형부터 여는 중괄호 앞까지. 끝의 const·초기화 목록 포함)만 떼어 한 줄로. cls::m( 를 찾지 못하면 """""
+    code = mask_code(text or "")[0]
+    mm = re.search(r"(?<![\w~])%s\s*::\s*%s\s*\(" % (re.escape(cls), re.escape(m)), code)
+    if not mm:
+        return ""
+    cl = _paren_close(code, mm.end() - 1)
+    if cl < 0:
+        return ""
+    ob = code.find("{", cl)                                    # 본문의 여는 중괄호(인자 목록 뒤의 첫 중괄호)
+    return " ".join(_arg_clean((text or "")[:ob if ob >= 0 else len(text or "")]).split())
+
+
+def _out_of_line_impl_matches_decl(ctx, rel, name, head_after, head_before=""):
+    """(0.21.2) 현재 파일의 클래스 밖 정의(Class::method)의 머리를 고친 결과가 기존 클래스 선언과 정확히 일치하는가.
+    일치하면 그 수정은 구현을 선언에 맞춘 것이다. 선언(헤더)도 부르는 곳도 그대로라 인터페이스 변경이 아니다(막지도 전파하지도 않는다).
+    조건(단일·정확). 하나라도 확인하지 못하면 일치로 보지 않고 예전 판정으로 넘긴다:
+      1) 이름이 Class::method 이고 고친 머리에도 Class::method( 가 있다(이름을 바꾸지 않았다)
+      2) 클래스 Class 의 정의가 패키지에 하나다
+      3) 그 클래스의 method 선언 가운데 고친 머리와 인자 형식·const·참조 한정자가 같은 것이 정확히 하나고, 그 선언에 본문(인라인 정의)이 없다
+      4) 그 선언과 반환형·인자 형식·const/volatile·참조 한정자·noexcept 가 모두 같다(_sig_parts, _sig_diffs)
+      5) 고치기 전의 머리가 같은 클래스의 다른 선언과 정확히 일치하지 않았다(다른 오버로드의 정의를 이 선언의 정의로 바꾼 것이 아니다)
+      6) 같은 시그니처의 정의가 패키지에 이미 있지 않다(중복 정의를 만들지 않는다)
+    돌려주는 값: {"match": bool, "why": 일치로 보지 않은 까닭, "decl_rel", "decl_line", "decl_text"}"""
+    out = {"match": False, "why": "", "decl_rel": "", "decl_line": 0, "decl_text": ""}
+    parts = [x for x in re.sub(r"\s+", "", name or "").split("::") if x]
+    if len(parts) < 2:
+        out["why"] = "클래스 밖 정의(클래스::함수)가 아님"
+        return out
+    cls, m = parts[-2], parts[-1]
+    ha = _ool_head(head_after, cls, m)
+    sa = _sig_parts(ha, m, cls) if ha else {"ok": False}
+    if not sa.get("ok"):
+        out["why"] = "고친 머리에서 %s::%s 의 시그니처를 읽지 못함" % (cls, m)
+        return out
+    es = _sx_structs(ctx)["defs"].get(cls) or []
+    if len(es) != 1:
+        out["why"] = "클래스 %s 의 정의가 패키지에 %d곳(하나로 정하지 못함)" % (cls, len(es))
+        return out
+    cands = _class_method_decls(ctx, es[0], m, cls)
+    exact = [c for c in cands if c[2]["ok"] and c[2]["params"] == sa["params"] and (c[2]["cv"], c[2]["ref"]) == (sa["cv"], sa["ref"])]
+    if len(exact) != 1:
+        out["why"] = ("클래스 %s(%s:%d)의 %s 선언 %d곳 가운데 고친 머리와 인자 형식·const 가 같은 것이 %d곳"
+                      % (cls, es[0]["rel"], es[0]["line"], m, len(cands), len(exact)))
+        return out
+    ln, decl, sd, has_body = exact[0]
+    out.update(decl_rel=es[0]["rel"], decl_line=ln, decl_text=decl)
+    if has_body:
+        out["why"] = "선언 %s:%d 에 본문이 있다(인라인 정의). 클래스 밖 정의는 중복이 된다" % (es[0]["rel"], ln)
+        return out
+    diffs = _sig_diffs(sd, sa)
+    if diffs is None or diffs:
+        out["why"] = "선언 %s:%d 과 다른 부분: %s" % (es[0]["rel"], ln, "·".join(ko for _k, ko in diffs) if diffs else "시그니처를 읽지 못함")
+        return out
+    hb = _ool_head(head_before, cls, m)
+    sb = _sig_parts(hb, m, cls) if hb else {"ok": False}
+    if sb.get("ok"):
+        other = [c for c in cands if c is not exact[0] and c[2]["ok"] and _sig_diffs(c[2], sb) == []]
+        if other:
+            out["why"] = "고치기 전의 머리는 다른 선언(%s:%d)의 정의였다(다른 오버로드의 정의를 이 선언의 정의로 바꿨다)" % (es[0]["rel"], other[0][0])
+            return out
+    n_same = 0                                                 # 같은 시그니처의 정의(스냅샷): 고친 정의 자신(고치기 전에도 같았을 때)은 하나로 센다
+    for r in ctx.store.q("SELECT path, name, sig_start, body_start FROM functions WHERE name LIKE ?", ("%" + m,)):
+        if re.sub(r"\s+", "", r["name"]).split("::")[-2:] != [cls, m]:
+            continue
+        try:
+            d_ = get_doc(ctx, r["path"])
+            h_ = _ool_head(d_.text[r["sig_start"]:r["body_start"]], cls, m) or " ".join(_arg_clean(d_.text[r["sig_start"]:r["body_start"]]).split())
+        except Exception:
+            continue
+        if _sig_diffs(_sig_parts(h_, m, cls), sa) == []:
+            n_same += 1
+    if n_same - (1 if (sb.get("ok") and _sig_diffs(sb, sa) == []) else 0) > 0:
+        out["why"] = "같은 시그니처의 %s::%s 정의가 패키지에 이미 있다(중복 정의가 된다)" % (cls, m)
+        return out
+    out["match"] = True
+    return out
 
 
 def _decl_impl_pair(ctx, d0, f, info=None):
@@ -25861,7 +26255,19 @@ def _task_prompt(ctx, task):
                            if follow else "[이전 응답이 기각된 이유] 아래 문제를 고쳐 다시 답한다.", fb_all)) if fb_all else ""
     if task.get("ledger"):
         extra += "\n[앞 조각에서 바꾼 내용] 같은 이름과 방식으로 일관되게 고친다.\n%s\n" % task["ledger"]
-    return ctx.user_template.format(extra=extra, feedback=fb, **task["fmt"])
+    fmt = task["fmt"]
+    keep = task.get("hold_keep") or {}
+    if keep and fb_all:                                        # (0.21.2) 다시 묻는 물음: 앞 답의 HOLD 로 보류해 둔 대상 줄에 표시를 붙인다(다시 답할 대상을 좁힌다)
+        vl = task.get("vline_of") or {}
+        marks = {vl.get(l, l) for l, i in ((task.get("plan") or {}).get("members") or []) if i["id"] in keep}
+        tl = []
+        for ln_ in str(fmt.get("targets") or "").split("\n"):
+            tl.append(ln_)
+            m_ = re.match(r"- (\d+)번째 줄 \[", ln_)
+            if m_ and int(m_.group(1)) in marks:
+                tl.append("  (앞 답의 HOLD 로 보류해 둠: 이 줄은 다시 답하지 않아도 된다)")
+        fmt = dict(fmt, targets="\n".join(tl))
+    return ctx.user_template.format(extra=extra, feedback=fb, **fmt)
 
 
 def _replan(ctx, t, groups, why, split=False):
@@ -26856,13 +27262,34 @@ def _impact_on_accept(ctx, t, edits):
             continue
         if not ch:
             continue
+        if e.get("stub_del"):                                  # (0.21.2) 도구가 선언·쓰는 곳이 없음을 확인한 빈 정의의 삭제: 영향받는 곳이 없다
+            _impact_record(ctx, ch, rel, bisect.bisect_right(t["ls1"], ch["a"]), "llm", "task%d" % t["id"],
+                           {"sites": [], "files": [], "block": [], "doubt": []}, "받음(선언·쓰는 곳이 없는 빈 정의를 지움: 로컬 삭제 후보)")
+            t.setdefault("stub_del", []).append(str(e["stub_del"]))
+            continue
         ev = _impact_eval(ctx, ch, rel, text1, aux["blocks1"], e0, own)
         line = bisect.bisect_right(t["ls1"], ch["a"])
         ev["line"] = line
         label = "%s %s" % (IMPACT_KINDS.get(ch["kind"], ch["kind"]), ch["name"])
+        om = None
+        if ch["kind"] == "func" and "::" in (ch["name"] or ""):   # (0.21.2) 현재 파일의 클래스 밖 정의의 머리를 고쳤다:
+            try:                                               # 고친 결과가 기존 클래스 선언과 정확히 같은지 '먼저' 본다(같으면 인터페이스 변경이 아니다)
+                om = _out_of_line_impl_matches_decl(ctx, rel, ch["name"], text1[ch["a"]:e["start"]] + e["after"] + text1[e["end"]:ch["b"]],
+                                                    text1[ch["a"]:ch["b"]])
+            except Exception as ex:
+                om = {"match": False, "why": "확인하지 못함(%s)" % type(ex).__name__}
+            if om["match"]:                                    # 선언(헤더)과 부르는 곳은 그대로다: 막지 않고, 전파하지도 않는다
+                _impact_record(ctx, ch, rel, line, "llm", "task%d" % t["id"], dict(ev, block=[], doubt=[]),
+                               "받음(구현을 기존 선언 %s:%d 에 맞춤. 선언은 그대로라 인터페이스 변경이 아님: 전파 없음)" % (om["decl_rel"], om["decl_line"]))
+                t.setdefault("impl_match", {})[ch["name"]] = "%s:%d" % (om["decl_rel"], om["decl_line"])
+                LOG6.info("%s: 작업 %d 의 %s 머리 수정은 기존 선언(%s:%d)과 정확히 같아 인터페이스 변경으로 보지 않습니다"
+                          % (rel, t["id"], ch["name"], om["decl_rel"], om["decl_line"]))
+                continue
         if t.get("iface") == "keep" and (ch["kind"] in ("func", "member") or ch.get("member_func")):   # (0.20.2) 기존 선언 유지 요청: 선언을 바꾼 블록은 받지 않는다
             reasons[k] = ("%s(%d줄)의 선언을 바꿨다. 이 요청은 기존 선언(헤더)을 유지하는 요청이다(요청 분석 keep). 선언을 바꾸지 않고 구현을 선언에 맞춘다. "
                           "선언을 바꿔야만 풀리면 HOLD: [범위밖] 사유" % (label, line))
+            if om and om.get("why"):                           # (0.21.2) 구현 머리를 고쳤으나 기존 선언과 같지 않다: 무엇이 다른지 알려 준다
+                reasons[k] += ". 고친 머리가 기존 선언과 정확히 같지 않다(%s)" % om["why"][:200]
             _impact_record(ctx, ch, rel, line, "llm", "task%d" % t["id"], ev, "기각(선언 유지 요청)")
             grp.append((k, ch, ev, True))
             continue
@@ -29640,7 +30067,75 @@ def _impact_site_ok(ch, after):
     return bool(calls) and all(lo <= n <= hi and _kind_bind(txt, n, [(lo, hi, want)], ti=2, lo=0, hi=1) for n, txt in calls)   # (0.12.2, A-3) 인자 종류도
 
 
+def _hold_keep_rejected(ctx, t, verdict, content):
+    """(0.21.2) 수정 블록과 HOLD 가 함께 온 답인데 블록이 받아들여지지 않았다: 그 HOLD 를 대상별로 보존한다.
+    전에는 블록이 기각돼 다시 물으면 같은 답의 HOLD 가 버려졌다. 다음 답이 HOLD 를 되풀이하지 않으면 그 대상은 '답에 없음'으로 다시 묻거나,
+    끝내 기각되면 블록의 기각 사유가 HOLD 대상에도 적혔다.
+      - HOLD 가 가리킨 대상(줄 번호·이름으로 이은 것) 가운데 이번 답의 블록이 덮지 않은 대상을 보류로 적는다(hold_keep, hold_done).
+        대상을 가리지 못한 HOLD(일반 사유)는 블록의 범위를 모두 알 때만 '블록이 덮지 않은 대상'의 사유로 본다
+      - 다음 답이 HOLD 를 되풀이하지 않아도 이어 쓰게 hold_carry 에 둔다(받은 블록 + HOLD 인 답과 같은 길로 처리된다)
+    돌려주는 값: 다시 물을 때 안내에 붙일 글(보존한 대상이 없으면 "")"""
+    holds = [h for h in (t.get("model_hold") or []) if h]
+    P = t.get("plan") or {}
+    mem = P.get("members") or []
+    if not holds or not mem or t.get("nochg_hold"):
+        return ""
+    ids = [i["id"] for _l, i in mem]
+    by, general, _hmap = _hold_split(t, holds, ids)
+    raw = [(s_.replace("\r\n", "\n"), r_.replace("\r\n", "\n")) for s_, r_ in _SR_RE.findall(content or "")]
+    edits, _rs, bad_raw = _blocks_to_edits(t, raw, quiet=True)
+    cov = set()                                                # 이번 답의 블록이 고치려던 대상(SEARCH 가 조각에 맞은 블록만 범위를 안다)
+    for e in edits:
+        te = _trim_edit(e) or e
+        l1, l2 = bisect.bisect_right(t["ls1"], te["start"]), bisect.bisect_right(t["ls1"], max(te["start"], te["end"] - 1))
+        cov |= {i["id"] for l, i in mem if l1 <= l <= l2}
+    span_known = bool(edits) and not bad_raw                   # 모든 블록의 범위를 안다(일반 사유를 '블록 밖 대상'의 것으로 볼 수 있다)
+    keep, vl, told = dict(t.get("hold_keep") or {}), t.get("vline_of") or {}, []
+    words = lambda x: set(re.findall(r"[A-Za-z_]\w{2,}", mask_code(x or "")[0])) - _REF_SKIP - set(_EV_SKIP)
+    view_w = words(t.get("view") or "")
+    line_txt = lambda n: t["text1"][t["ls1"][n - 1]:(t["ls1"][n] if n < len(t["ls1"]) else len(t["text1"]))]
+
+    def elsewhere(h, l):                                       # 사유가 조각의 다른 줄에만 있는 이름을 말한다(이 대상의 사유가 아니다. 이어 묻는 작업에서 앞 대상의 사유를 되풀이한 답 등)
+        return bool((set(re.findall(r"[A-Za-z_]\w{2,}", h)) & view_w) - words(line_txt(l)))
+    for l, i in mem:
+        iid = i["id"]
+        if iid in cov:
+            continue                                           # 블록이 고치려던 대상: 기각된 수정을 다시 받는다
+        hs = by.get(iid) or ([g for g in general if not elsewhere(g, l)] if span_known else [])
+        if not hs:
+            continue
+        ctx.store.x("UPDATE issues SET status='manual', note=? WHERE id=?", (_hold_note(ctx, i, [_hold_msg(t, hs, None, iid)]), iid))
+        keep[iid] = list(hs)
+        told.append("%d번째 줄" % vl.get(l, l))
+    t["hold_carry"] = {"holds": list(holds), "ids": sorted(set((t.get("hold_carry") or {}).get("ids") or []) | {x for x in keep if x in ids})}
+    if not told:
+        LOG6.trace("C48", "기각답의보류 작업=%d 가린대상=없음 사유=%s" % (t["id"], _tv("; ".join(holds), 200)))
+        return ""
+    t["hold_keep"] = keep
+    t["hold_done"] = set(t.get("hold_done") or ()) | set(keep)
+    LOG6.info("%s: 작업 %d 의 답은 수정 블록이 받아들여지지 않았으나 HOLD 는 대상 %d곳(%s)의 보류로 적어 둡니다(%s)"
+              % (t["path"], t["id"], len(told), ", ".join(told)[:60], verdict))
+    LOG6.trace("C48", "기각답의보류 작업=%d 가린대상=%s 판정=%s 사유=%s" % (t["id"], ",".join(told), verdict, _tv("; ".join(holds), 200)))
+    return ("- 앞 답의 HOLD(%s)는 %s의 것으로 적어 두었다. 그 줄은 다시 답하지 않아도 보류로 남는다(고칠 수 있게 됐을 때만 수정 블록을 쓴다). "
+            "이번에는 받지 않은 수정 블록만 위 사유를 고쳐 다시 쓴다. 다른 [수정 대상 줄]을 빠뜨리지 않는다."
+            % ("; ".join(holds)[:200], ", ".join(told)[:80]))
+
+
 def _handle_response(ctx, t, ok, content, kind=""):
+    """(0.21.2) 응답 하나를 처리한다(_handle_response_core). 수정 블록과 HOLD 가 함께 온 답의 블록이 받아들여지지 않았으면
+    그 HOLD 를 대상별로 보존하고(_hold_keep_rejected), 다시 묻는 안내에 '보류로 적어 둔 줄'과 '기각된 수정만 다시 쓴다'를 붙인다"""
+    verdict, note = _handle_response_core(ctx, t, ok, content, kind)
+    try:
+        if ok and verdict != "수용" and _SR_RE.search(content or ""):
+            add = _hold_keep_rejected(ctx, t, verdict, content)
+            if add and verdict == "재요청":
+                t["feedback"] = ((t.get("feedback") or "") + "\n" + add).strip("\n")
+    except Exception as ex:
+        LOG6.debug("작업 %s: 기각된 답의 HOLD 를 보존하지 못함(%s: %s)" % (t.get("id"), type(ex).__name__, ex))
+    return verdict, note
+
+
+def _handle_response_core(ctx, t, ok, content, kind=""):
     """응답 하나를 처리한다. 돌려주는 값: (판정, 설명). 판정은 수용/재요청/변경없음/수동 중 하나.
     토큰 한도 초과와 잘린 응답은 여기 오기 전에 s6_llm 이 다시 계획한다."""
     st, llm = ctx.store, ctx.cfg["llm"]
@@ -29667,6 +30162,10 @@ def _handle_response(ctx, t, ok, content, kind=""):
             t["nochg_hold"], t["hold_src"] = True, "NO_CHANGE"   # 'NO_CHANGE 로 답함' 은 메모를 만들 때 붙인다(분류에 섞지 않는다)
             _ev_counter(ctx)["nochg_hold"] += 1
             LOG6.trace("C48", "NO_CHANGE->보류 작업=%d 갈래=%s 까닭=%s" % (t["id"], k0 or "근거부족", _tv(nochg_why, 300)))
+    t.pop("hold_from_carry", None)
+    if blocks and not holds and (t.get("hold_carry") or {}).get("holds"):
+        holds = list(t["hold_carry"]["holds"])                 # (0.21.2) 앞 답(블록이 받아들여지지 않아 다시 물은 답)의 HOLD 를 이어 쓴다:
+        t["hold_from_carry"] = True                            # 이번 답이 블록만 고쳐 보내도 그 대상의 보류 사유가 버려지지 않는다
     t["model_hold"] = holds
     if holds:
         t["hold_kind"] = _ev_hold_kind(holds)                  # (0.19.7) 원래 사유로 나눈 갈래를 따로 둔다
@@ -29842,7 +30341,7 @@ def _handle_response(ctx, t, ok, content, kind=""):
     for e in edits:                               # (0.10.3) 보안 함수의 크기 인자와 바꾼 꼴: 걸린 블록만 뺀다
         try:
             why = _api_arg_check(t, [e], ctx.env) or (_sizeof_pointer_check(ctx, t, [e]) + _secure_convert_check(ctx, t, [e])) \
-                or _fail_check(t, e) or _scope_check(ctx, t, e)   # (0.15.3) 명세 먼저, (0.15.5) 요청 작업의 실패 처리, (0.21.0) 지침의 범위
+                or _fail_check(t, e) or _scope_check(ctx, t, e) or _stub_delete_check(ctx, t, e)   # (0.15.3) 명세 먼저, (0.15.5) 요청 작업의 실패 처리, (0.21.0) 지침의 범위, (0.21.2) 로컬 삭제 후보
         except Exception as ex:                   # (0.14.3) 검사를 하지 못한 것은 '사유 없음'이 아니라 보류다
             LOG6.warn("%s: 보안 함수 검사를 하지 못함(%s: %s). 이 수정은 받지 않습니다" % (t["path"], type(ex).__name__, ex))
             why = ["보류(검사를 하지 못함): 보안 함수 검사에서 %s" % type(ex).__name__]
@@ -30026,7 +30525,12 @@ def _handle_response(ctx, t, ok, content, kind=""):
             holds_left = mine or [h for h in t["model_hold"] if not hmap.get(h)]   # 대상을 가리지 못한 사유는 가린 사유가 없을 때만
             t["hold_map"] = {h: sorted(v) for h, v in hmap.items()}
         keep_l = t.get("hold_keep") or {}              # (0.21.0) 앞 답에서 사유를 받아 이미 보류로 적은 대상: 새 사유가 없으면 그 메모를 둔다
-        left = [x for x in left if not (x in keep_l and not by_l.get(x))]
+        c_ids = set((t.get("hold_carry") or {}).get("ids") or []) if t.get("hold_from_carry") else set()   # (0.21.2) 앞 답의 HOLD 를 이어 쓴 대상은 받은 블록 + HOLD 인 답과 같이 다룬다
+        left = [x for x in left if x in c_ids or not (x in keep_l and not by_l.get(x))]
+        if c_ids and left and not holds_left:          # 이어 쓴 HOLD 가 일반 사유뿐이었다: 그 대상의 사유로 쓴다
+            holds_left = [h for x in left if x in c_ids for h in (keep_l.get(x) or [])]
+            holds_left = list(OrderedDict.fromkeys(holds_left))
+            gen_l = list(holds_left)
         need_m = _NEED_RE.search(_SR_RE.sub("", content or "")) if (left and not t.get("model_hold")) else None
         if need_m:                                     # (0.21.0) 블록과 NEED_CONTEXT 가 함께 온 답: 남은 대상은 그 정의가 필요하다는 보류로 보고 근거를 붙여 이어 묻는다
             holds_left = ["[근거부족] %s 의 정의가 필요하다(NEED_CONTEXT 로 요청함)" % need_m.group(1)]
@@ -30090,6 +30594,12 @@ def _handle_response(ctx, t, ok, content, kind=""):
             memo.append("근거 없이 강제 수정(정의를 찾지 못함: %s). 이 이름의 타입과 크기를 확인한다" % ", ".join(t["forced"]))
         if t.get("ev_names"):                                  # (0.19.1) 근거 부족(HOLD) 뒤 도구가 찾은 근거로 고친 수정
             memo.append("근거 보강 후 수정(도구가 찾은 근거: %s). 그 근거로 바꿔도 동작이 같은지 확인한다" % "; ".join(t.get("ev_brief") or t["ev_names"])[:240])
+        if t.get("stub_del"):                                  # (0.21.2) 로컬 삭제 후보를 지운 수정
+            memo.append("선언도 쓰는 곳도 없는 빈 멤버 정의를 지움(C2039 로컬 삭제 후보: %s). 도구가 클래스 선언·패키지의 쓰는 곳·본문을 확인했다. 재컴파일로 확인"
+                        % ", ".join(sorted(set(t["stub_del"])))[:120])
+        if t.get("impl_match"):                                # (0.21.2) 구현 머리를 기존 클래스 선언에 맞춘 수정
+            memo.append("구현 머리를 기존 선언에 맞춤(%s). 선언·부르는 곳은 그대로라 인터페이스 변경으로 보지 않았다(전파 없음)"
+                        % ", ".join("%s -> 선언 %s" % kv for kv in sorted(t["impl_match"].items()))[:200])
         if t.get("be_adopt"):                                  # (0.21.0) 컴파일 오류 줄을 덮지 않은 수정이 같은 함수의 오류를 맡았다
             memo.append("컴파일 오류 줄을 직접 바꾸지 않고 같은 함수의 다른 줄을 고친 수정(맡은 오류 이슈 %d건). 재컴파일로 그 자리의 오류가 사라졌는지 확인한다(build_errors.md)"
                         % len(t["be_adopt"]))
@@ -30102,7 +30612,7 @@ def _handle_response(ctx, t, ok, content, kind=""):
             side = _edit_side_lines(t, e)
         except Exception:
             side = []
-        if side:
+        if side and not e.get("stub_del"):                     # (0.21.2) 확인한 빈 정의를 통째로 지운 수정은 본문 줄이 함께 지워지는 것이 정상이다
             memo.append("대상 줄이 아닌 줄도 바뀜(%s줄). 지침과 관계있는 변경인지 확인한다" % _short_lines(sorted(set(side))))
         es, ee, bf, eids = e["start"], e["end"], e["before"], ids
         repl = []
@@ -31834,7 +32344,7 @@ def _hold_group(row):
         any(x in n for x in ("sLLM 수정 실패", "sLLM 의 수정을 받지 않음", "수정 블록", "제안을 받지 않았다", "재요청 한도")),
         "sLLM 이 고치지 않음" in n or "NO_CHANGE" in n or "요청 미충족" in n or "이 대상의 수정·사유 없음" in n or "이 지점은 고쳐지지 않았다" in n,   # (0.21.0) 답에 이 대상이 빠진 것, 고침으로 적혔으나 그대로인 것
         "요청의 대상" in n or "찾은 곳(고치지 않음)" in n or "고치지 않는 파일" in n,
-        "자동 수정 대상이 아닌 유형" in n or "같은 함수 중복 정의" in n,   # (0.20.5) C2084 같은 함수 중복 정의(사람이 정함)
+        "자동 수정 대상이 아닌 유형" in n or "같은 함수 중복 정의" in n or "선언이 없는 멤버 정의" in n,   # (0.20.5) C2084 같은 함수 중복 정의(사람이 정함). (0.21.2) C2039 선언 없는 정의
         n.startswith("토큰 한도"),
     )
     return next((k for k, hit in enumerate(tests) if hit), len(_HOLD_GROUPS) - 1)
@@ -31955,6 +32465,7 @@ def s9_report(ctx):
     _safe_lines(ctx, "최종 결과 기준 이슈 판정", _issue_final_recheck, ctx)   # (0.15.5) 보고서와 목록보다 먼저
     _safe_lines(ctx, "원본 컴파일 오류 다시 보기", build_error_recheck, ctx)   # (0.16.4) 고친 뒤에도 같은 오류가 남았는가
     _safe_lines(ctx, "원본 컴파일 오류 다시 보기(다른 줄의 수정으로 풀린 것)", lambda c: (build_error_gone_recheck(c), [])[1], ctx)   # (0.21.0) 그 줄은 고치지 않았지만 다른 줄의 수정으로 사라진 오류
+    _safe_lines(ctx, "로컬 삭제 후보 표시", lambda c: (_local_del_note(c), [])[1], ctx)   # (0.21.2) 고치지 못한 로컬 삭제 후보(C2039)에 도구가 확인한 사실을 남긴다
     _safe_lines(ctx, "구조 분석 결과 문서(최종 반영 상태)", _sx_write_scan, ctx, True)   # (0.17.9) S5 에서 쓴 표를 최종 반영 상태로 다시 쓴다
     _safe_lines(ctx, "요청문 처리 추적 파일", _write_ask_trace, ctx, True)    # 요청문 -> 의도 -> 대상·수정 요청·미수정(최종 건수)
     _safe_lines(ctx, "집계 로그", _log_tallies, ctx)                           # 처리 단계별, 의도별 집계를 실행 로그에 적는다

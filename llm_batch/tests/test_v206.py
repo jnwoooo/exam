@@ -77,7 +77,9 @@ threading.Thread(target=srv.serve_forever, daemon=True).start()
 url = "http://127.0.0.1:%d/v1" % srv.server_address[1]
 sp = os.path.join(work, "server.json")
 with open(sp, "w", encoding="utf-8") as fh:
-    json.dump({"limits": {"llm_gate": False}}, fh)
+    # (0.21.2) 이 시험은 '같은 함수임을 확인'하는 일을 본다. 본문이 같은 중복 정의를 지우는 정책은 꺼 둔다(지우는 일은 test_v212 가 본다.
+    # 이 시험의 모의 cl 은 줄 번호가 고정이라 정의를 지운 뒤의 결과본에 맞지 않는다)
+    json.dump({"limits": dict({"llm_gate": False}, **({"dup_inline_def": "manual"} if tuple(int(x) for x in V.VERSION.split(".")[:3]) >= (0, 21, 2) else {}))}, fh)
 
 
 def run(tag, pkg, upto=None, **kw):
