@@ -21,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+NEW211 = tuple(int(x) for x in V.VERSION.split(".")[:3]) >= (0, 21, 1)   # (0.21.1) 보고서의 대상·작업·호출을 따로 적는다
 import vtest_shim  # noqa: F401  (0.15.0) 옛 시험은 옛 기본값으로
 os.environ["VUPDATE_PREJUDGE"] = "0"   # (0.14.6) 이 시험은 sLLM 에 보낸 보안 함수 줄을 받는 쪽 검사가 판정하는 것을 본다(미리 판정은 test_v144·v146)
 
@@ -160,7 +161,9 @@ check("추적 파일: 조건 의도는 처리 경로가 남음", "### ASK-1-3 [c
 plan = json.loads(r["plan"]) if r["plan"] else {}
 att = (((plan.get("asks") or [{}])[0].get("analysis") or {}).get("attempts") or [{}])[0]
 check("ask_plan.json 의 analysis 에 답 원문과 호출 정보가 있음", att.get("raw") == RAW_GOOD and att.get("usable") is True and att.get("source") == "호출")
-check("보고서: 요청문 처리 추적 표와 미수정 비고", "### 요청문 처리 추적" in report and "| ASK-1 | ASK-1-1 | modify | WriteLog | 2 | 0 | 2(1/1) | 2 | 0 |" in report and "out/ask_trace.md" in report)
+# (0.21.1) 한 칸에 '요청(작업/호출)' 로 섞어 적던 것을 sLLM 수정 요청 / 보낸 대상 / 걸친 작업 / 그 호출 네 칸으로 나눴다
+ROW_ASK = "| ASK-1 | ASK-1-1 | modify | WriteLog | 2 | 0 | 2 | 2 | 1 | 1 | 2 | 0 |" if NEW211 else "| ASK-1 | ASK-1-1 | modify | WriteLog | 2 | 0 | 2(1/1) | 2 | 0 |"
+check("보고서: 요청문 처리 추적 표와 미수정 비고", "### 요청문 처리 추적" in report and ROW_ASK in report and "out/ask_trace.md" in report)
 check("보고서: 처리 단계별 집계 표", "### 처리 단계별 집계(--compat-llm)" in report and "| 1단계 기계적 변경(규칙) |" in report and "| 3단계 sLLM 수정 |" in report
       and "지금 단계는 --compat-llm 3 이다" in report)
 check("로그: 의도별 집계 줄", "요청 ASK-1-1 [modify] 집계: 대상 2 / 규칙 수정 0 / sLLM 수정 요청 2(보낸 것 2, 작업 1, 호출 1) / sLLM 수정 2 / 미수정 0" in log

@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.21.0"
+VERSION = "0.21.1"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -1212,7 +1212,7 @@ CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, path TEXT, start_line I
     grp INTEGER, part INTEGER, parts INTEGER);
 CREATE TABLE IF NOT EXISTS llm_calls(id INTEGER PRIMARY KEY, task_id INTEGER, attempt INTEGER,
     prompt_file TEXT, response_file TEXT, est_in INTEGER, ms INTEGER, ok INTEGER, note TEXT,
-    tok_in INTEGER, tok_out INTEGER, kind TEXT);
+    tok_in INTEGER, tok_out INTEGER, kind TEXT, cached INTEGER);
 CREATE TABLE IF NOT EXISTS llm_cache(key TEXT PRIMARY KEY, response TEXT);
 CREATE TABLE IF NOT EXISTS verifications(id INTEGER PRIMARY KEY, path TEXT, level TEXT,
     result TEXT, detail TEXT);
@@ -1237,7 +1237,8 @@ class Store:
         self.con.executescript(_SCHEMA)
         # 이전 판으로 만든 실행 폴더를 이어서 쓸 때를 위한 열 추가(이미 있으면 건너뛴다)
         for tbl, col in (("tasks", "grp INTEGER"), ("tasks", "part INTEGER"), ("tasks", "parts INTEGER"),
-                         ("llm_calls", "tok_in INTEGER"), ("llm_calls", "tok_out INTEGER"), ("llm_calls", "kind TEXT")):
+                         ("llm_calls", "tok_in INTEGER"), ("llm_calls", "tok_out INTEGER"), ("llm_calls", "kind TEXT"),
+                         ("llm_calls", "cached INTEGER")):     # (0.21.1) 1 이면 서버에 보내지 않고 캐시의 답을 쓴 것
             try:
                 self.con.execute("ALTER TABLE %s ADD COLUMN %s" % (tbl, col))
             except sqlite3.OperationalError:
@@ -8231,8 +8232,10 @@ def llm_connect_state(llm_cfg):
         return res
     ping = dict(llm_cfg, max_output_tokens=8, timeout_sec=min(60, int(llm_cfg.get("timeout_sec") or 60)), busy_retries=1)   # 확인은 빨리 끝낸다(과부하 대기 1번)
     ok, body, _ms, info = llm_chat(ping, "연결 확인", LLM_PING_USER)
+    res["pings"] = 1                                           # (0.21.1) 연결 확인으로 서버에 보낸 생성 요청 수(보고서의 호출 수에 넣는다)
     if ok and not str(body or "").strip() and (info or {}).get("finish") == "length":
         ok, body, _ms, info = llm_chat(dict(ping, max_output_tokens=64), "연결 확인", LLM_PING_USER)   # (0.19.7) 추론 블록이 상한을 먹었을 수 있어 한 번 더(64토큰)
+        res["pings"] = 2
     empty = ok and not str(body or "").strip()                 # (0.19.7) 응답은 왔으나 출력 글이 비었다: 생성을 확인하지 못함
     res["gen"] = ("빈 응답(출력 없음, finish=%s%s)" % ((info or {}).get("finish") or "?", ", 추론 블록만 있음" if (info or {}).get("think") else "")) if empty \
         else ("성공(출력 %d자)" % len(str(body).strip()) if ok else "실패: " + " ".join(str(body).split())[:300])
@@ -18455,6 +18458,7 @@ def _ask_model(ctx, system, user, tag):
         ok, content, ms, _info = llm_chat(llm, system, user)
         ctx.llm_calls += 1
         source = "호출"
+    _side_call(ctx, "ask", hit is not None)                  # (0.21.1) 수정 작업 밖의 물음도 호출 수에 넣는다
     if isinstance(content, str):                            # 짝 없는 대리 문자처럼 파일에 쓸 수 없는 글자는 ? 로 바꾼다(로그를 쓰다 멈추지 않게)
         content = content.encode("utf-8", "replace").decode("utf-8")
     write_text(ctx.p("logs", "llm", "%s.txt" % tag),
@@ -19318,15 +19322,112 @@ def _ids_of(text):
     return {int(x) for x in str(text or "").split(",") if x.strip().isdigit()}
 
 
+# (0.21.1) sLLM 의 건수는 단위가 셋이다. 보고서·로그는 이 셋을 섞어 적지 않는다.
+#   대상(곳): 고칠 자리 하나(이슈)            작업(개): sLLM 에 한 번에 묻는 단위(코드 조각 하나와 그 안의 대상들)
+#   호출(회): 서버에 실제로 보낸 요청. 같은 작업을 다시 물으면 늘어난다. 캐시에서 답한 것은 호출이 아니다(캐시 재사용으로 따로 센다)
+_SIDE_CALL_NAMES = OrderedDict((("ask", "요청문 분석"), ("review", "수정 뒤 재검토"), ("conflict", "겹친 수정 판정"),
+                                ("autoinc", "include 보완"), ("ping", "연결 확인")))
+
+
+def _side_call(ctx, purpose, cached=False, n=1):
+    """(0.21.1) 수정 작업 밖의 sLLM 물음을 센다(meta llm_side_calls: {목적: {"call": 서버 호출, "cache": 캐시 재사용}}).
+    수정 작업의 물음은 llm_calls 표에 줄마다 남지만, 요청문 분석·수정 뒤 재검토·겹친 수정 판정·include 보완·연결 확인은 표에 없어
+    보고서의 호출 수에서 빠져 있었다"""
+    try:
+        d = ctx.store.get_meta("llm_side_calls", {}) or {}
+        e = d.setdefault(purpose, {"call": 0, "cache": 0})
+        e["cache" if cached else "call"] = int(e.get("cache" if cached else "call") or 0) + int(n)
+        ctx.store.set_meta("llm_side_calls", d)
+    except Exception:
+        pass                                                   # 세지 못해도 실행은 그대로 간다
+
+
+def _calls_of_tasks(st, task_ids):
+    """(0.21.1) 작업 번호들의 (서버 호출 수, 캐시 재사용 수). 작업이 아주 많아도 문장이 길어지지 않게 500개씩 센다"""
+    call = cache = 0
+    ids = sorted(set(int(x) for x in task_ids))
+    for k in range(0, len(ids), 500):
+        r = st.q("SELECT COALESCE(SUM(COALESCE(cached,0)=0),0) AS c, COALESCE(SUM(COALESCE(cached,0)=1),0) AS h FROM llm_calls "
+                 "WHERE task_id IN (%s)" % ",".join(str(x) for x in ids[k:k + 500]))[0]
+        call += int(r["c"] or 0)
+        cache += int(r["h"] or 0)
+    return call, cache
+
+
+def _llm_counts(ctx):
+    """(0.21.1) sLLM 의 건수를 단위별로 겹침 없이 센다. 돌려주는 값:
+    req sLLM 에 맡긴 대상(곳) / sent 그 가운데 작업에 넣어 보낸 대상 / sent_fixed 보낸 대상 가운데 고친 것 / sent_left 보낸 뒤 고치지 않은 것 /
+    not_sent 보내지 않은 대상({결과 단계: 곳}) / tasks 작업(개) / task_status {상태: 개} /
+    calls 수정 작업의 서버 호출(회) / calls_first 작업의 첫 물음 / calls_again 같은 작업을 다시 물음 / calls_fail 실패한 호출 / cache 캐시 재사용 /
+    side {목적: {"call", "cache"}} / calls_all 서버 호출 전체(수정 작업 + 작업 밖) / cache_all 캐시 재사용 전체 / ms 수정 작업 호출의 걸린 시간"""
+    st = ctx.store
+    c = {"req": 0, "sent": 0, "sent_fixed": 0, "sent_left": 0, "not_sent": OrderedDict(), "tasks": 0, "task_status": OrderedDict(),
+         "calls": 0, "calls_first": 0, "calls_again": 0, "calls_fail": 0, "cache": 0, "side": OrderedDict(), "calls_all": 0, "cache_all": 0, "ms": 0}
+    sent = set()
+    for t in st.q("SELECT issue_ids, status FROM tasks ORDER BY id"):
+        sent |= _ids_of(t["issue_ids"])
+        c["tasks"] += 1
+        c["task_status"][t["status"]] = c["task_status"].get(t["status"], 0) + 1
+    for r in st.q("SELECT id, llm, status, title, note FROM issues ORDER BY id"):
+        if r["title"] in _ASK_UNRESOLVED_TITLES or not (int(r["llm"] or 0) or r["id"] in sent):
+            continue                                           # 대상을 찾지 못한 요청 줄, sLLM 에 맡기지 않은 대상
+        c["req"] += 1
+        if r["id"] in sent:
+            c["sent"] += 1
+            c["sent_fixed" if r["status"] == "fixed" else "sent_left"] += 1
+        else:
+            k = _result_stage(1, r["status"], r["note"], False)
+            c["not_sent"][k] = c["not_sent"].get(k, 0) + 1
+    for r in st.q("SELECT attempt, ok, ms, COALESCE(cached,0) AS cached FROM llm_calls"):
+        if r["cached"]:
+            c["cache"] += 1
+            continue
+        c["calls"] += 1
+        c["calls_first" if int(r["attempt"] or 0) <= 1 else "calls_again"] += 1
+        c["calls_fail"] += 0 if r["ok"] else 1
+        c["ms"] += int(r["ms"] or 0)
+    side = st.get_meta("llm_side_calls", {}) or {}
+    for k in list(_SIDE_CALL_NAMES) + [x for x in side if x not in _SIDE_CALL_NAMES]:
+        e = side.get(k) or {}
+        c["side"][k] = {"call": int(e.get("call") or 0), "cache": int(e.get("cache") or 0)}
+    c["calls_all"] = c["calls"] + sum(v["call"] for v in c["side"].values())
+    c["cache_all"] = c["cache"] + sum(v["cache"] for v in c["side"].values())
+    return c
+
+
+def _llm_count_lines(ctx, c=None):
+    """(0.21.1) 보고서 6절의 '대상·작업·호출' 표와 설명 줄"""
+    c = c or _llm_counts(ctx)
+    ns = c["not_sent"]
+    not_sent = sum(ns.values())
+    t_txt = "sLLM 에 맡긴 대상. 작업에 넣어 보낸 것 %d곳(고침 %d, 고치지 않음 %d), 보내지 않은 것 %d곳%s" % (
+        c["sent"], c["sent_fixed"], c["sent_left"], not_sent,
+        ("(%s)" % ", ".join("%s %d" % (k, v) for k, v in ns.items())) if ns else "")
+    k_txt = "대상을 코드 조각으로 묶어 한 번에 묻는 단위%s. 상태: %s" % (
+        (". 보낸 대상 %d곳 ÷ 작업 %d개 = 작업 1개에 평균 %.1f곳" % (c["sent"], c["tasks"], c["sent"] / float(c["tasks"]))) if c["tasks"] else "",
+        ", ".join("%s %d" % (k, v) for k, v in c["task_status"].items()) or "작업 없음")
+    side = ["%s %d회" % (_SIDE_CALL_NAMES.get(k, k), v["call"]) for k, v in c["side"].items() if v["call"] or v["cache"]]
+    h_txt = "서버에 실제로 보낸 요청. 수정 작업 %d회(작업의 첫 물음 %d, 같은 작업을 다시 물음 %d)%s. 실패 %d회" % (
+        c["calls"], c["calls_first"], c["calls_again"], (", " + ", ".join(side)) if side else "", c["calls_fail"])
+    L = ["- 단위가 셋이다. 대상(곳) = 고칠 자리 하나 / 작업(개) = sLLM 에 한 번에 묻는 코드 조각(대상이 여러 곳 들 수 있다) / "
+         "호출(회) = 서버에 실제로 보낸 요청(같은 작업을 다시 물으면 늘고, 캐시에서 답한 것은 넣지 않는다). 세 수는 서로 같지 않다.", ""]
+    L += _table(["단위", "수", "내용"], [("대상(곳)", c["req"], t_txt), ("작업(개)", c["tasks"], k_txt), ("호출(회)", c["calls_all"], h_txt),
+                                     ("캐시 재사용(회)", c["cache_all"], "같은 물음의 앞선 답을 다시 쓴 것(서버에 보내지 않음. 호출 수에 넣지 않는다). 재처리(--retry)나 같은 물음이 되풀이될 때 생긴다")])
+    L += [""]
+    return L
+
+
 def _tally_rows(ctx, rows, by_rule=False):
     """이슈 행들을 세어 집계 하나로 만든다. 돌려주는 값의 키:
     targets 대상 / rule_fixed 규칙이 고침 / llm_req sLLM 에 맡기기로 한 것 / llm_sent 그 가운데 실제로 작업에 넣어 보낸 것 /
     llm_fixed sLLM 이 고침 / llm_keep sLLM 이 고칠 필요가 없다고 본 것 / merged 다른 수정에 포함된 것 / absorbed 설정으로 처리 /
     left 미수정 / unresolved 대상을 찾지 못한 요청·이름 / tasks 작업 수 / calls 호출 수 /
-    notes [(구분, 건수, 규칙, 비고, 처음 파일, 줄)] / task_rows [(작업, 파일, 줄, 상태, 시도, 비고)]"""
+    notes [(구분, 건수, 규칙, 비고, 처음 파일, 줄)] / task_rows [(작업, 파일, 줄, 상태, 시도, 비고)]
+    (0.21.1) calls 는 서버에 실제로 보낸 요청만 센다(캐시에서 답한 것은 cache). tasks·calls 는 이 행의 대상이 든 작업과 그 작업의 호출이라,
+    한 작업에 다른 행(단계·의도)의 대상이 함께 들면 양쪽 행에 모두 세어진다. 겹침 없는 합은 task_ids 의 합집합으로 센다(_calls_of_tasks)"""
     st = ctx.store
     t = {"targets": 0, "rule_fixed": 0, "llm_req": 0, "llm_sent": 0, "llm_fixed": 0, "llm_keep": 0, "merged": 0, "absorbed": 0,
-         "left": 0, "unresolved": 0, "tasks": 0, "calls": 0, "notes": [], "task_rows": [],
+         "left": 0, "unresolved": 0, "tasks": 0, "calls": 0, "cache": 0, "task_ids": [], "notes": [], "task_rows": [],
          "res": OrderedDict((k, 0) for k in _RESULT_STAGES)}  # (0.15.2) 결과 단계별 위치 수
     ids, groups, trows = set(), OrderedDict(), []
     for r in rows:
@@ -19364,9 +19465,8 @@ def _tally_rows(ctx, rows, by_rule=False):
             task_ids.append(int(task["id"]))
             t["task_rows"].append((task["id"], task["path"], "%s~%s" % (task["start_line"], task["end_line"]), task["status"],
                                    task["attempts"] or 0, (task["note"] or "")[:200]))
-        t["tasks"], t["llm_sent"] = len(task_ids), len(sent)
-        for k in range(0, len(task_ids), 500):               # 작업이 아주 많아도 문장이 길어지지 않게 500개씩 센다
-            t["calls"] += st.one("SELECT COUNT(*) FROM llm_calls WHERE task_id IN (%s)" % ",".join(str(x) for x in task_ids[k:k + 500])) or 0
+        t["tasks"], t["llm_sent"], t["task_ids"] = len(task_ids), len(sent), task_ids
+        t["calls"], t["cache"] = _calls_of_tasks(st, task_ids)   # (0.21.1) 캐시에서 답한 것은 호출에 넣지 않는다
     else:
         sent = set()
     for iid, llm, status, note in trows:                       # (0.15.2) 결과 단계
@@ -19522,6 +19622,16 @@ def _stage_extra(ctx):
 def _log_tallies(ctx):
     """처리 단계별 집계와 요청문의 의도별 집계를 실행 로그에 적는다(S9). 미수정과 오류의 비고는 건수가 많은 것부터 몇 개만 적는다."""
     cap = int(ctx.cfg["limits"].get("tally_log_notes", 8) or 0)
+    try:                                                       # (0.21.1) 겹침 없는 전체 수를 먼저 적는다(아래 단계·의도별 줄의 작업·호출은 서로 겹칠 수 있다)
+        lc = _llm_counts(ctx)
+        if lc["req"] or lc["calls_all"] or lc["cache_all"]:
+            side = ["%s %d" % (_SIDE_CALL_NAMES.get(k, k), v["call"]) for k, v in lc["side"].items() if v["call"]]
+            LOG9.info("sLLM 건수(전체, 겹침 없이): 대상 %d곳(보낸 것 %d곳: 고침 %d, 고치지 않음 %d / 보내지 않은 것 %d곳) / 작업 %d개 / "
+                      "서버 호출 %d회(수정 작업 %d%s, 실패 %d) / 캐시 재사용 %d회"
+                      % (lc["req"], lc["sent"], lc["sent_fixed"], lc["sent_left"], sum(lc["not_sent"].values()), lc["tasks"], lc["calls_all"],
+                         lc["calls"], (", " + ", ".join(side)) if side else "", lc["calls_fail"], lc["cache_all"]))
+    except Exception:
+        pass
     stages = _stage_tally(ctx)
     if stages:
         LOG9.info("처리 단계별 집계(환경 호환성 규칙). " + " ".join(_stage_extra(ctx)[:1]))
@@ -19544,15 +19654,44 @@ def _log_tallies(ctx):
                 LOG9.info("  요청 %s %s 비고(%d건): %s%s" % (r["id"], kind, n, note[:300], _first_at(note, path, line)))
 
 
+_TALLY_NOTE = ("- 대상·규칙 수정·sLLM 수정 요청·보낸 대상·sLLM 수정·미수정은 대상(곳) 수다. '걸친 작업'은 그 행의 대상이 든 작업(개), '그 호출'은 그 작업들의 "
+               "서버 호출(회)이다. 한 작업에 여러 행의 대상이 함께 들면 그 작업과 호출은 각 행에 모두 세어지므로, 행을 더하면 실제보다 클 수 있다. "
+               "실제 작업·호출 수는 합계 행(겹침 없이 한 번씩)과 6절의 '대상·작업·호출' 표에 있다.")
+
+
+def _tally_total(ctx, tallies):
+    """(0.21.1) 집계 여러 행의 합: 대상(곳)은 더하고, 작업·호출은 작업 번호의 합집합으로 겹침 없이 센다. 돌려주는 값은 _tally_rows 와 같은 키의 일부"""
+    tot = {k: sum(t[k] for t in tallies) for k in ("targets", "rule_fixed", "llm_req", "llm_sent", "llm_fixed", "absorbed", "left", "unresolved")}
+    ids = set()
+    for t in tallies:
+        ids |= set(t.get("task_ids") or [])
+    tot["tasks"] = len(ids)
+    tot["calls"], tot["cache"] = _calls_of_tasks(ctx.store, ids)
+    tot["overlap"] = sum(t["tasks"] for t in tallies) != tot["tasks"]     # 한 작업이 여러 행에 걸쳤는가
+    return tot
+
+
+def _stage_table(ctx, stages):
+    """(0.21.1) 처리 단계별 표. '보낸 것(작업/호출)' 한 칸에 섞어 적던 대상·작업·호출을 세 칸으로 나누고, 겹침 없는 합계 행을 붙인다"""
+    rows = [(name, t["targets"], t["rule_fixed"], t["llm_req"], t["llm_sent"], t["tasks"], t["calls"], t["llm_fixed"], t["absorbed"], t["left"])
+            for _k, name, t in stages]
+    tot = _tally_total(ctx, [t for _k, _n, t in stages])
+    if len(stages) > 1:
+        rows.append(("**합계**(작업·호출은 겹침 없이)", tot["targets"], tot["rule_fixed"], tot["llm_req"], tot["llm_sent"], tot["tasks"], tot["calls"],
+                     tot["llm_fixed"], tot["absorbed"], tot["left"]))
+    L = _table(["처리 단계", "대상", "규칙 수정", "sLLM 수정 요청", "보낸 대상", "걸친 작업", "그 호출", "sLLM 수정", "설정으로 처리", "미수정"], rows)
+    if tot["tasks"]:
+        L += ["", _TALLY_NOTE]
+    return L
+
+
 def _stage_report_lines(ctx):
     """보고서 4절에 붙이는 처리 단계별 집계."""
     stages = _stage_tally(ctx)
     if not stages:
         return []
     L = ["", "### 처리 단계별 집계(--compat-llm)", ""] + ["- " + x for x in _stage_extra(ctx)] + [""]
-    L += _table(["처리 단계", "대상", "규칙 수정", "sLLM 수정 요청", "보낸 것(작업/호출)", "sLLM 수정", "설정으로 처리", "미수정"], [
-        (name, t["targets"], t["rule_fixed"], t["llm_req"], "%d(%d/%d)" % (t["llm_sent"], t["tasks"], t["calls"]), t["llm_fixed"], t["absorbed"],
-         t["left"]) for _k, name, t in stages])
+    L += _stage_table(ctx, stages)
     L += ["", "결과 단계(0.15.2. 위치 수. 호출 전 판정 = 도구가 보내기 전에 보류·대상 아님으로 정함, 보낸 뒤 미수정 = 응답을 받았으나 기각·보류·고치지 않음):", ""]
     L += _table(["처리 단계"] + list(_RESULT_STAGES) + ["비고 그룹/위치", "작업/호출"], [
         tuple([name] + [t["res"][k] for k in _RESULT_STAGES] + ["%d/%d" % (t.get("groups", 0), t.get("locs", 0)), "%d/%d" % (t["tasks"], t["calls"])])
@@ -19563,9 +19702,7 @@ def _stage_report_lines(ctx):
     if dbs:
         a = ctx.env.get("db") or {}
         L += ["", "### DB 규칙의 처리 단계별 집계(--compat-llm %d, %s)" % (int(ctx.env.get("db_compat") or ctx.env.get("compat") or 1), env_axis_text(a) or "-"), ""]
-        L += _table(["처리 단계", "대상", "규칙 수정", "sLLM 수정 요청", "보낸 것(작업/호출)", "sLLM 수정", "설정으로 처리", "미수정"], [
-            (name, t["targets"], t["rule_fixed"], t["llm_req"], "%d(%d/%d)" % (t["llm_sent"], t["tasks"], t["calls"]), t["llm_fixed"], t["absorbed"],
-             t["left"]) for _k, name, t in dbs])
+        L += _stage_table(ctx, dbs)
         notes += [(name.split(" ")[0] + "(DB)", kind, n, rid, note, "%s:%d" % (path or "-", line))
                   for _k, name, t in dbs for kind, n, rid, note, path, line in sorted(t["notes"], key=lambda x: -x[1])]
     if notes:                                                  # (0.14.5) 모두 보인다(곳마다의 목록은 out/unchanged_list.md)
@@ -19618,10 +19755,10 @@ def _ask_trace_report_lines(ctx):
         return []
     L = ["", "### 요청문 처리 추적", "", "요청문 하나가 sLLM 의 의미 분석에서 어떤 의도로 나뉘었고 의도마다 몇 건이 대상이 되어 몇 건이 고쳐졌는지다. "
          "모델의 답 원문과 미수정 비고의 전체 목록은 `out/ask_trace.md` 에 있다.", ""]
-    rows, notes = [], []
+    rows, notes, tallies = [], [], []
     for rec in plan:
         if rec.get("failed"):
-            rows.append((rec["id"], "-", "분석하지 못함", "-", "-", "-", "-", "-", "-", rec["failed"][:200]))
+            rows.append((rec["id"], "-", "분석하지 못함", "-", "-", "-", "-", "-", "-", "-", "-", "-", rec["failed"][:200]))
         for r in rec.get("intents") or []:
             t = _ask_tally(ctx, r["id"])
             names = ", ".join(r.get("names") or [])
@@ -19634,11 +19771,18 @@ def _ask_trace_report_lines(ctx):
             if r.get("words"):
                 names += ("; " if names else "") + "낱말: " + ", ".join(r["words"])
             extra = "".join(" / %s %d" % (lab, t[k]) for k, lab in (("llm_keep", "sLLM 이 고칠 필요가 없다고 본 곳"), ("merged", "다른 수정에 포함")) if t[k])
+            tallies.append(t)
             rows.append((rec["id"], r["id"], r["type"], names or "-",
-                         t["targets"], t["rule_fixed"], "%d(%d/%d)" % (t["llm_req"], t["tasks"], t["calls"]), t["llm_fixed"],
+                         t["targets"], t["rule_fixed"], t["llm_req"], t["llm_sent"], t["tasks"], t["calls"], t["llm_fixed"],
                          t["left"] + t["unresolved"], (r.get("result") or "-")[:300] + extra))
             notes += [(r["id"], kind, n, note, "%s:%d" % (path or "-", line)) for kind, n, _rid, note, path, line in sorted(t["notes"], key=lambda x: -x[1])]
-    L += _table(["요청", "의도", "종류", "이름", "대상", "규칙 수정", "sLLM 수정 요청(작업/호출)", "sLLM 수정", "미수정", "처리 경로와 결과"], rows)
+    tot = _tally_total(ctx, tallies) if tallies else None      # (0.21.1) 의도 여럿이 한 작업에 함께 들면 작업·호출이 행마다 되풀이된다
+    if tot and len(tallies) > 1:
+        rows.append(("**합계**", "-", "-", "(작업·호출은 겹침 없이)", tot["targets"], tot["rule_fixed"], tot["llm_req"], tot["llm_sent"], tot["tasks"],
+                     tot["calls"], tot["llm_fixed"], tot["left"] + tot["unresolved"], "-"))
+    L += _table(["요청", "의도", "종류", "이름", "대상", "규칙 수정", "sLLM 수정 요청", "보낸 대상", "걸친 작업", "그 호출", "sLLM 수정", "미수정", "처리 경로와 결과"], rows)
+    if tot and tot["tasks"]:
+        L += ["", _TALLY_NOTE]
     if notes:
         L += ["", "미수정과 오류의 비고(의도마다 모두. 곳마다의 목록은 `out/unchanged_list.md`):", ""] + _table(["의도", "구분", "건수", "비고", "처음 위치"], notes)
     return L
@@ -19656,7 +19800,10 @@ def _write_ask_trace(ctx, final=False):
          "- 물음과 답의 전체 원문: `logs/llm/ask_*.txt`",
          "- 이름을 찾는 범위(--ask-match): %d(%s)" % (ask_match_level(ctx), _ASK_MATCH[ask_match_level(ctx)]),
          "- 건수의 뜻: 대상(의도가 가리킨 코드의 자리) / 규칙 수정(sLLM 없이 고친 것) / sLLM 수정 요청(sLLM 에 맡기기로 한 자리. 괄호 안은 실제로 보낸 자리, 작업 수, 호출 수) / "
-         "sLLM 수정(받아들인 것) / 미수정(수동 검토로 남은 것)"]
+         "sLLM 수정(받아들인 것) / 미수정(수동 검토로 남은 것)",
+         "- (0.21.1) 단위: 대상·보낸 것·sLLM 수정·미수정은 대상(곳), 작업은 sLLM 에 한 번에 묻는 코드 조각(개), 호출은 서버에 실제로 보낸 요청(회. 캐시에서 답한 것은 넣지 않는다)이다. "
+         "작업·호출은 그 의도의 대상이 든 작업과 그 작업의 호출이라, 한 작업에 여러 의도의 대상이 함께 들면 의도마다 되풀이해 적힌다. "
+         "겹침 없는 수는 요청마다의 '의도 합계' 줄과 report.md 6절에 있다"]
     for rec in plan:
         L += ["", "## %s" % rec["id"], "", "**요청 원문**", ""] + ["> " + x for x in (rec["text"].splitlines() or [""])]
         an = rec.get("analysis")
@@ -19681,6 +19828,11 @@ def _write_ask_trace(ctx, final=False):
             (r["id"], r["type"], r["instruction"], ", ".join(r.get("names") or []) or "-", ", ".join(r.get("names_dropped") or []) or "-",
              ", ".join(r.get("words") or []) or "-", r.get("construct") or "any", ", ".join(r.get("files") or []) or "-",
              {"keep": "유지", "change": "변경"}.get(r.get("iface"), "모름")) for r in its])   # (0.20.2) 요청 분석이 본 선언 변경 여부
+        if len(its) > 1:                                       # (0.21.1) 의도마다의 작업·호출은 겹칠 수 있다: 요청 하나의 실제 수를 따로 적는다
+            tot = _tally_total(ctx, [_ask_tally(ctx, r["id"]) for r in its])
+            L += ["", "- 의도 합계(작업·호출은 겹침 없이 한 번씩): 대상 %d곳 / sLLM 수정 요청 %d곳(보낸 대상 %d곳) / 작업 %d개 / 호출 %d회%s / sLLM 수정 %d곳 / 미수정 %d곳" % (
+                tot["targets"], tot["llm_req"], tot["llm_sent"], tot["tasks"], tot["calls"],
+                (", 캐시 재사용 %d회" % tot["cache"]) if tot["cache"] else "", tot["llm_fixed"], tot["left"] + tot["unresolved"])]
         for r in its:
             t = _ask_tally(ctx, r["id"])
             L += ["", "### %s [%s]" % (r["id"], r["type"]), "", "- 지시: %s" % r["instruction"], "- 처리 경로와 결과: %s" % (r.get("result") or "-")]
@@ -20910,7 +21062,7 @@ def write_llm_index(ctx):
     tasks = {r["id"]: r for r in st.q("SELECT * FROM tasks")}
     issues = {r["id"]: r for r in st.q("SELECT id, rule_id, line FROM issues")}
     edits = [r for r in st.q("SELECT path, start, end, after, before, origin, ref, status, issue_ids FROM edits WHERE origin IN ('llm','impact','request') ORDER BY path, start")]
-    rows = []
+    rows, n_hit = [], 0
     for c in st.q("SELECT * FROM llm_calls ORDER BY id"):
         t = tasks.get(c["task_id"])
         if not t:
@@ -20927,14 +21079,18 @@ def write_llm_index(ctx):
             except Exception:
                 ln = 0
             got.append("%d줄 %s" % (ln, e["status"]))
-        rows.append((c["task_id"], t["path"], "%d~%d" % (t["start_line"] or 0, t["end_line"] or 0), rules, c["attempt"],
-                     "성공" if c["ok"] else "실패", (c["note"] or "")[:120], c["prompt_file"] or "-", c["response_file"] or "-",
+        hit = int((c["cached"] if "cached" in c.keys() else 0) or 0)
+        n_hit += hit
+        rows.append((c["task_id"], t["path"], "%d~%d" % (t["start_line"] or 0, t["end_line"] or 0), rules, len(ids), c["attempt"],
+                     ("성공" if c["ok"] else "실패") + ("(캐시)" if hit else ""), (c["note"] or "")[:120], c["prompt_file"] or "-", c["response_file"] or "-",
                      "; ".join(OrderedDict.fromkeys(got))[:160] or "-"))
     L = ["# sLLM 호출 목록", "",
          "- 호출마다 대상 파일·줄(조각)·규칙·판정과 로그 파일을 잇는다. 로그는 `logs/llm/` 에 있다. 파일 이름에 작업 번호, 보낸 차례(s), 시도(a), 파일, 줄이 들어 있다.",
          "- '받은 수정'은 그 작업의 이슈에 묶인 수정의 원본 줄과 상태다(applied, verified 등). diff 의 줄과 맞춰 본다.", "",
-         "모두 %d번." % len(rows), ""]
-    L += _table(["작업", "파일", "조각 줄", "규칙", "시도", "결과", "판정·사유", "물음 파일", "답 파일", "받은 수정"], rows) if rows else ["- 없음"]
+         "- (0.21.1) 한 줄이 물음 한 번이다. '대상'은 그 작업에 든 대상(곳) 수이고, 결과에 '(캐시)'가 붙은 줄은 서버에 보내지 않고 앞선 답을 다시 쓴 것이다. "
+         "요청문 분석·수정 뒤 재검토 같은 작업 밖의 호출은 이 표에 없다(report.md 6절).", "",
+         "모두 %d번." % len(rows) + (" 그 가운데 서버 호출 %d번, 캐시 재사용 %d번. 작업 %d개." % (len(rows) - n_hit, n_hit, len({r[0] for r in rows})) if rows else ""), ""]
+    L += _table(["작업", "파일", "조각 줄", "규칙", "대상", "시도", "결과", "판정·사유", "물음 파일", "답 파일", "받은 수정"], rows) if rows else ["- 없음"]
     os.makedirs(ctx.p("out"), exist_ok=True)
     write_text(ctx.p("out", "llm_index.md"), "\n".join(L) + "\n")
     return len(rows)
@@ -25674,7 +25830,7 @@ def _task_end_report(m):
     """(0.20.1) 보고서 줄: sLLM 작업이 끝난 까닭별 작업 수(그중 1차 물음에서 끝난 수)"""
     if not m:
         return []
-    L = ["- sLLM 작업이 끝난 까닭(다시 묻지 않은 까닭. 괄호는 1차 물음에서 끝난 수):"]
+    L = ["- sLLM 작업이 끝난 까닭(작업 수. 다시 묻지 않은 까닭. 괄호는 1차 물음에서 끝난 수):"]
     for k in [x for x in _END_ORDER if x in m] + [x for x in m if x not in _END_ORDER]:
         L.append("  - %s: %d개(1차 %d개). 예 %s" % (k, m[k]["n"], m[k]["first"], m[k]["ex"]))
     return L
@@ -27373,6 +27529,7 @@ def _post_review(ctx, rel, all_tasks, only_llm_refs=None):
         if cached is None:
             ctx.llm_calls += 1
             n_call += 1
+        _side_call(ctx, "review", cached is not None)        # (0.21.1)
         todo.append((prompt, items, key, cached))
     if todo:
         LOG6.info("%s: 수정 %d건을 %d번에 나눠 sLLM 이 재검토합니다(새 호출 %d건)" % (rel, sum(len(j[1]) for j in todo), len(todo), n_call))
@@ -27856,6 +28013,7 @@ def _cf_ask(ctx, rel, la, lb, before_ctx, base, after_ctx, cands):
     prompt = "\n".join(prompt)
     key = sha256_bytes(("conflict\0" + llm["model"] + "\0" + CONFLICT_SYSTEM + "\0" + prompt).encode("utf-8"))
     cached = ctx.store.one("SELECT response FROM llm_cache WHERE key=?", (key,))
+    _side_call(ctx, "conflict", cached is not None)          # (0.21.1)
     if cached is None:
         ctx.llm_calls += 1
         ok, content, _ms, _info = llm_chat(llm, CONFLICT_SYSTEM, prompt)
@@ -28144,6 +28302,7 @@ def _auto_inc_llm(ctx, rel, names, d, merged):
               % (rel, "\n".join("- " + x for x in incs) or "(없음)", ", ".join(sorted(names)), diff))
     key = sha256_bytes(("autoinc\0" + llm["model"] + "\0" + AUTO_INC_SYSTEM + "\0" + prompt).encode("utf-8"))
     cached = ctx.store.one("SELECT response FROM llm_cache WHERE key=?", (key,))
+    _side_call(ctx, "autoinc", cached is not None)           # (0.21.1)
     if cached is None:
         ctx.llm_calls += 1
         ok, content, _ms, _info = llm_chat(llm, AUTO_INC_SYSTEM, prompt)
@@ -28431,7 +28590,7 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
         for k, v in (("_ratio", learned[0]), ("_overhead", learned[1])):
             if v is not None:
                 llm[k] = v
-    LOG6.info("sLLM 작업 %d건 (이슈 %d건), 동시 요청 %d, 한도 %d토큰(출력 상한 %d, 서버 몫 %d)"
+    LOG6.info("sLLM 작업 %d개(대상 %d곳), 동시 요청 %d, 한도 %d토큰(출력 상한 %d, 서버 몫 %d)"
               % (len(tasks), n_open, llm["max_parallel"], llm["max_total_tokens"], llm["max_output_tokens"],
                  overhead_tokens(llm)))
     os.makedirs(ctx.p("logs", "llm"), exist_ok=True)
@@ -28534,10 +28693,11 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
             retry_ids = set()
 
             def record(t, rfile, ms, ok, note, info, kind):
-                st.x("INSERT INTO llm_calls(task_id,attempt,prompt_file,response_file,est_in,ms,ok,note,tok_in,tok_out,kind) "
-                     "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                st.x("INSERT INTO llm_calls(task_id,attempt,prompt_file,response_file,est_in,ms,ok,note,tok_in,tok_out,kind,cached) "
+                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                      (t["id"], t["attempts"], rfile[:-len("response.txt")] + "prompt.txt", rfile, t.get("est_in", 0), ms, int(ok),
-                      note, info.get("in") or info.get("asked_in"), info.get("out"), kind))
+                      note, info.get("in") or info.get("asked_in"), info.get("out"), kind,
+                      1 if t.get("cached") is not None else 0))   # (0.21.1) 캐시의 답은 서버 호출이 아니다(보고서가 따로 센다)
 
             for t in send:
                 ok, content, ms, info = (True, t["cached"], 0, {}) if t["cached"] is not None else results[t["id"]]
@@ -28738,8 +28898,15 @@ def _s6_core_send(ctx, keep=False, reuse_calib=False):
                               "samples": len(llm.get("_tok_hist") or []), "replans": n_replan, "rejects": n_reject,
                               "limit": llm["max_total_tokens"], "limit_config": cfg_limit})
     ts = {r["status"]: r["n"] for r in st.q("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status")}
-    LOG6.info("sLLM 수정 완료: 수용 %d건, 수동 검토 %d건, 취소 %d건 (분할 묶음 %d개 중 취소 %d개)"
+    LOG6.info("sLLM 수정 완료(작업 수): 수용 %d개, 수동 검토 %d개, 취소 %d개 (분할 묶음 %d개 중 취소 %d개)"
               % (ts.get("done", 0), ts.get("manual", 0), ts.get("cancelled", 0), len(seen_groups), len(cancelled)))
+    try:                                                       # (0.21.1) 작업 수와 섞이지 않게 대상·호출을 따로 적는다
+        lc = _llm_counts(ctx)
+        LOG6.info("sLLM 건수: 대상 %d곳 가운데 %d곳을 작업 %d개로 물음 / 수정 작업의 서버 호출 %d회(작업의 첫 물음 %d, 다시 물음 %d, 실패 %d)%s"
+                  % (lc["req"], lc["sent"], lc["tasks"], lc["calls"], lc["calls_first"], lc["calls_again"],
+                     lc["calls_fail"], (", 캐시 재사용 %d회" % lc["cache"]) if lc["cache"] else ""))   # 고친 수는 병합·검증 뒤(S9)의 집계가 적는다
+    except Exception:
+        pass
     LOG6.info("토큰 한도 대응: 서버 거절 %d회, 다시 계획 %d회, 추정 보정 비율 %.2f, 서버 몫 %d토큰, 적용 한도 %d"
               % (n_reject, n_replan, float(llm.get("_ratio", 1.0)), overhead_tokens(llm), llm["max_total_tokens"]))
 
@@ -31760,14 +31927,16 @@ def _summary_lines(ctx):
     else:
         L += ["- 없음"]
     tk = {r["status"]: r["n"] for r in st.q("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status")}
-    calls = st.one("SELECT COUNT(*) FROM llm_calls") or 0
+    lc = _llm_counts(ctx)                                      # (0.21.1) 대상·작업·호출을 따로 적는다
     asks = ctx.request.get("asks") or []
     done = D["done"] + (["S9"] if "S9" not in D["done"] else [])
     prog = [("S0 준비", "환경 등급 %s" % (D["grade"] or "-")),
             ("S1 인벤토리", "파일 %d개(소스 %d개)" % (st.one("SELECT COUNT(*) FROM files") or 0, st.one("SELECT COUNT(*) FROM files WHERE kind='source'") or 0)),
             ("S2 탐지", "%d곳(규칙·요청 %d종)" % (D["issues"], st.one("SELECT COUNT(DISTINCT rule_id) FROM issues") or 0)),
             ("S5 영향분석", "요청 의도 %d개%s" % (len(asks), (", 기각 %d곳" % D["rej"]) if D["rej"] else "")),
-            ("S6 sLLM 수정", "작업 %d개(완료 %d), 호출 %d회" % (sum(tk.values()), tk.get("done", 0), calls)),
+            ("S6 sLLM 수정", "대상 %d곳(보낸 것 %d곳)을 작업 %d개(완료 %d)로 물음, 서버 호출 %d회%s" % (
+                lc["req"], lc["sent"], sum(tk.values()), tk.get("done", 0), lc["calls_all"],
+                (", 캐시 재사용 %d회" % lc["cache_all"]) if lc["cache_all"] else "")),
             ("S7 병합", "반영 파일 %d개" % len(D["changed"])),
             ("S8 검증", rows[2][1]),
             ("S9 산출", "이 문서, report.md 등")]
@@ -32003,7 +32172,9 @@ def s9_report(ctx):
     _est = {"verified": "verified(컴파일 통과)", "static_ok": "static_ok(정적 검사만, 컴파일 미수행)"}
     R += ["", "## 5. 수정 레코드", ""] + (_table(["출처", "상태", "건수"], [(r["origin"], _est.get(r["status"], r["status"]), r["n"]) for r in estat])
                                        if estat else ["없음."])
-    R += ["", "## 6. sLLM 사용", "", "- 호출 %d회(실패 %d회), 소요 %.1f초" % (calls["n"], calls["fail"], calls["ms"] / 1000.0),
+    lc = _llm_counts(ctx)                                      # (0.21.1) 대상(곳)·작업(개)·호출(회)을 따로 센다
+    R += ["", "## 6. sLLM 사용", ""] + _llm_count_lines(ctx, lc) + [
+          "- 소요: 수정 작업의 서버 호출 %d회에 모두 %.1f초" % (lc["calls"], lc["ms"] / 1000.0),
           "- 프롬프트 판: %s (내장 프롬프트나 교체 파일의 내용이 바뀌면 달라진다)" % prompt_version(ctx),
           "- 입력 토큰: 추정 합계 %d, 서버가 알려 준 실제 합계 %s (출력 %s)"
           % (calls["tok"], calls["tin"] if calls["tin"] is not None else "알 수 없음(서버가 알려 주지 않음)",
@@ -32013,7 +32184,7 @@ def s9_report(ctx):
                              lstat.get("replans", 0)),
           "- 토큰 추정 보정: 비율 %s, 서버 몫 %s토큰 (서버 실제 값 표본 %d개. 0개면 보정하지 못하고 추정치로만 판단한 것이다)"
           % (lstat.get("ratio", "-"), lstat.get("overhead", "-"), lstat.get("samples", 0)),
-          "- 작업 상태: %s" % (", ".join("%s %d건" % (r["status"], r["n"]) for r in tstat) or "작업 없음"),
+          "- 작업 상태(작업 수): %s" % (", ".join("%s %d개" % (r["status"], r["n"]) for r in tstat) or "작업 없음"),
           "- 분할 순차(한 번에 보낼 수 없어 나눠 처리한 구간): %d개, 조각 %d개, 그중 취소된 구간 %d개. "
           "이 경로의 수정은 모두 검토 대상이다" % (cg.get("total", 0), cg.get("parts", 0), cg.get("cancelled", 0)),
           _hold_ev_report(st.get_meta("hold_evidence", None) or {})] + _task_end_report(st.get_meta("task_end", None) or {}) + _ask_rej_report(ctx) + [   # (0.20.1) (0.20.2)
@@ -33056,9 +33227,13 @@ def _llm_gate(ctx, plan, skip=()):
         return why
     t0 = time.time()
     res = llm_connect_state(llm)                               # (0.19.5) 모델 목록과 생성(짧은 채팅)을 따로 보고 상태를 나눈다
+    n_ping = int(res.get("pings") or 0)
     if not res["ok"] and res["state"] != "키 거부":            # 잠깐 끊긴 것일 수 있어 3초 뒤 한 번 더(키 거부는 다시 해도 같다)
         time.sleep(3)
         res = llm_connect_state(llm)
+        n_ping += int(res.get("pings") or 0)
+    if n_ping:
+        _side_call(ctx, "ping", False, n_ping)                 # (0.21.1) 연결 확인의 생성 요청도 서버 호출이다
     ok, why = res["ok"], "[%s] %s" % (res["state"], res["why"])
     ctx.store.set_meta("llm_gate", {"ok": ok, "state": res["state"], "models": res["models"], "gen": res["gen"], "why": why,
                                     "endpoint": llm.get("endpoint"), "sec": round(time.time() - t0, 1)})
