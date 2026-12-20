@@ -12,7 +12,7 @@
   실행이 끝나면 실행 폴더의 run.json 의 options 에 이번 실행의 옵션 전체가 남는다. 그 run.json 을 -Options 로 주면 같은 옵션으로 다시 돈다
   (options 가 있는 파일이면 options 만 읽는다).
   모든 옵션과 설명: vupdate.exe options-example (run_options.example.jsonc, run_options.min.json 을 만든다)
-  종료 코드는 vupdate 의 것을 그대로 돌려준다(0 완료 / 1 수동 검토 있음 / 2 단계 실패 / 3 입력 오류 / 4 서버 한도로 보내지 못한 작업 남음).
+  종료 코드는 vupdate 의 것을 그대로 돌려준다(0 완료 / 1 수동 검토 있음 / 2 단계 실패 / 3 입력 오류 / 4 서버 한도로 보내지 못한 작업 남음 / 5 설정(config/include_dirs.json) 검토 후 재실행. 0.22.0 의 --compile-check).
 .EXAMPLE
   .\Invoke-VupdateJson.ps1 -Options .\config\run_options.min.json
 .EXAMPLE

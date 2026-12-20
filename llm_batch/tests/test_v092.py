@@ -408,12 +408,15 @@ for _title, rows in V.USAGE:
             else:
                 if "--out" not in argv:
                     argv += ["--out", os.path.join(work, "ex_out")]
-                argv += ["--no-llm", "--no-compile"]        # 예시의 옵션이 받아들여지는지만 본다(서버와 컴파일러는 쓰지 않는다)
+                # 예시의 옵션이 받아들여지는지만 본다(서버와 컴파일러는 쓰지 않는다). (0.22.0) --compile-check 는 --no-compile 과 같이 줄 수 없다
+                argv += ["--no-llm"] + ([] if "--compile-check" in argv else ["--no-compile"])
                 if "--dry-run" not in argv:
                     argv.append("--dry-run")
         code, text = cli(*argv)
         ran += 1
-        if code not in (0, 1, 4) or "입력 오류" in text:
+        # (0.22.0) 컴파일 환경 점검의 예: 컴파일러가 없는 PC 에서는 2, 설정 파일을 검토해야 하면 5 로 끝난다(옵션이 받아들여진 것이다)
+        ok_codes = (0, 1, 4) + ((2, 5) if ("--compile-check" in argv or argv[0] == "compile-check") else ())
+        if code not in ok_codes or "입력 오류" in text:
             bad_run.append((cmd, code, text[-300:]))
 mock.close()
 if bad_run:

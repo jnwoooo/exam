@@ -84,12 +84,12 @@ vupdate.py  -  C++ 버전 업데이트 대응 자동화 (단일 파일 실행본
   S8  검증      L0~L2 (+ 환경 '나'면 L3 컴파일 검사), 불합격 시 되돌림
   S9  산출      diff, 보고서, 매니페스트, 수동 검토 목록
   M10 실행기    단계 순서 실행, 재개, 오류 처리
-  M12 부가명령  서버 점검(llmcheck)
+  M12 부가명령  서버 점검(llmcheck), (0.22.0) 컴파일 환경 점검(compile-check)
 [0.9.0 에서 뺀 것]  0.8.0 에 있다(git 브랜치 add-vupdate-v0.8.0). 필요해지면 거기서 되살린다
   문장 요청(--say), 요청문의 문법(대상: 요청문, [if], /정규식/, @파일), 배열 요청의 정책 키, 구조체 변경 요청(struct_change),
   빌드 로그 되먹임(--build-log, buildlog), MCP 경유 호출과 중계 서버 참고 구현, 환경값 축과 프로필(--axis, --profile),
   --caller, --no-chunk, 실행 사이 공용 캐시
-  M11 명령줄    run / preflight / status / rules / selftest / llmcheck / examples
+  M11 명령줄    run / preflight / compile-check / status / rules / selftest / llmcheck / examples
   M13 사용 예   옵션별 사용 예의 표(vupdate examples, 23_옵션별_사용예시.md 의 원본)
 
 [로그 규칙]  모든 로그 줄은  "시각 수준 [모듈][함수명] 내용"  형식이다.
@@ -141,13 +141,14 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.21.2"
+VERSION = "0.22.0"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
           ("S8", "검증"), ("S9", "산출")]
 
 EXIT_OK, EXIT_REVIEW, EXIT_FAIL, EXIT_INPUT = 0, 1, 2, 3
+EXIT_SETUP = 5                                    # (0.22.0) 설정(config/include_dirs.json)을 검토한 뒤 다시 실행해야 한다(컴파일 환경 점검이 냄)
 EXIT_PENDING = 4                                  # sLLM 에 보내지 못한 작업이 남았다(호출 예산, 서버 한도). out/retry_list.md 에서 골라 --retry 로 보낸다
 
 
@@ -504,6 +505,9 @@ DEFAULT_SERVER = {
         "build_error_files": 3000,   # (0.16.4) 원본 컴파일 오류를 모으는 번역 단위 수의 상한(--compat-llm 3 이고 컴파일러가 있을 때). 0 이면 하지 않는다.
                                      # (0.16.22) 기본 300 -> 3000. 실행마다 --build-error-files N 으로 바꿀 수 있다(명령줄이 앞선다)
         "lib_check": 60,             # (0.16.4) dumpbin 으로 점검하는 .lib 수의 상한(Windows). 0 이면 하지 않는다
+        "compile_check": False,      # (0.22.0) run 을 시작할 때 컴파일 환경 점검(컴파일러 동작, 원본의 헤더 못 찾음)을 하고 통과하지 못하면 멈춘다. --compile-check
+        "compile_check_files": 0,    # (0.22.0) 컴파일 환경 점검이 컴파일해 보는 번역 단위 수의 상한. 0 이면 프로젝트에 실린 것 모두
+        "compile_check_rounds": 8,   # (0.22.0) 컴파일 환경 점검: 후보가 하나뿐인 폴더를 더해 다시 컴파일해 보는 횟수의 상한(뒤에 가려진 헤더를 한 번에 찾는다)
         "llm_gate": True,            # (0.17.2) --compat-llm 3 이면 단계를 돌기 전에 sLLM 연결을 확인하고 닿지 않으면 멈춘다.
                                      # false 면 확인하지 않는다(0.17.1 까지: 주소가 없거나 닿지 않으면 sLLM 대상은 수동 검토·대기로 간다)
         "sx_cursor": "keep",         # (0.18.3) 전문 버퍼의 커서 위치(nPos 등)를 offsetof 로 바꾸는가. keep: 바꾸지 않음(기본), replace: 근거가 입증된 접근만 바꿈.
@@ -1123,7 +1127,8 @@ def collect_opts(args, saved=None):
          "max_parallel": 0, "disable_rules": [], "exceptions": "", "backups": "skip", "ask_match": 0,
          "fix_level": None, "force_fix": None, "impact": None, "post_check": None, "scrt_track": None,
          "build_error_files": None,                            # (0.16.22) None 이면 설정 limits.build_error_files(기본 3000)
-         "hold_evidence_rounds": None}                         # (0.19.5) None 이면 설정 llm.hold_evidence_rounds(기본 1)
+         "hold_evidence_rounds": None,                         # (0.19.5) None 이면 설정 llm.hold_evidence_rounds(기본 1)
+         "compile_check": None}                                # (0.22.0) None 이면 설정 limits.compile_check(기본 끔)
     if saved is not None:
         o.update({k: saved[k] for k in o if k in saved})
     for k in ("no_llm", "no_compile"):
@@ -1172,6 +1177,9 @@ def collect_opts(args, saved=None):
     v = getattr(args, "post_check", None)      # (0.11.0) 수정 뒤 sLLM 재검토. 주지 않으면 설정(limits.post_check)
     if v is not None:
         o["post_check"] = str(v).lower() == "true"
+    v = getattr(args, "compile_check", None)   # (0.22.0) 컴파일 환경 점검. 주지 않으면 설정(limits.compile_check)
+    if v is not None:
+        o["compile_check"] = str(v).lower() == "true"
     only = _split_patterns(getattr(args, "only", None))
     if saved is not None:
         if only and only != o["only"]:
@@ -9526,7 +9534,11 @@ def cl_flags_for(env, cfg, proj_dir, alt_dir=None, extra_dirs=(), roots=None, tu
         a = os.path.normpath(os.path.join(roots[0], *rd.split("/"))) if (roots and rd) else (roots[0] if roots else proj_dir)
         if ("/I" + a) not in flags:
             flags.append("/I" + a)
-    if auto:
+    uabs = [x for x in (c_.get("inc_user_abs") or []) if x]    # (0.22.0) 사용자가 지정한 패키지 밖 폴더(절대 경로): 적은 그대로 끝에 붙인다
+    for ad in uabs:                                            # 패키지 밖 폴더마다
+        if ("/I" + ad) not in flags:                           # 이미 있으면 넣지 않는다
+            flags.append("/I" + ad)
+    if auto or uabs:
         flags.append("/showIncludes")                          # 실제로 고른 헤더를 남긴다
     return flags
 
@@ -10718,7 +10730,9 @@ def build_error_scan(ctx):
             proj_dir = os.path.join(ctx.package, *pdir.split("/")) if pdir else ctx.package
             src = os.path.join(ctx.package, *rel.split("/"))
             flags = cl_flags_for(ctx.env, cfg, proj_dir, None, (os.path.dirname(src),), roots=(ctx.package, None), tu=_plan_tu(plan))
-            ran, diags, raw = run_cl_syntax(ctx.tools, src, os.path.dirname(src), flags, tmo, plan["arch"])
+            hit = (getattr(ctx, "_cc_orig", None) or {}).get((src, tuple(flags), plan["arch"]))   # (0.22.0) 컴파일 환경 점검이 같은 명령으로 컴파일한 결과
+            ran, diags, raw = (hit[0], [dict(d) for d in hit[1]], hit[2]) if hit else \
+                run_cl_syntax(ctx.tools, src, os.path.dirname(src), flags, tmo, plan["arch"])
         except Exception as e:
             rows.append((rel, "-", "-", "컴파일하지 못함: %s" % e, "-"))
             failed.append(rel)
@@ -12640,17 +12654,10 @@ def _inc_autoadd(ctx):
     kinds = {r["path"]: r["kind"] for r in st.q("SELECT path, kind FROM files")}
     angle = {(r["path"], norm_rel(r["header"]).strip()): int(r["angle"] or 0) for r in st.q("SELECT path, header, angle FROM includes")}
     allp = _projects_all(ctx)
-    user = {}
-    up = os.path.join(app_dir(), "config", "include_dirs.json")
-    if os.path.isfile(up):
-        try:
-            for k, v in load_json(up, "include 폴더").items():
-                if isinstance(v, list) and not str(k).startswith("_"):
-                    pk, _sep, ck = str(k).partition("|")
-                    key = norm_rel(pk.strip()).lower() + (("|" + ck.strip().lower()) if ck.strip() else "")
-                    user[key] = [norm_rel(x).strip("/") for x in v]
-        except Exception as e:
-            LOG1.warn("config/include_dirs.json 을 읽지 못함: %s" % e)
+    ud = incdirs_read(ctx.pkg_name)                            # (0.22.0) // 주석과 줄 끝 쉼표를 받고, 패키지 구역과 패키지 밖 절대 경로를 읽는다
+    if ud["error"]:                                            # 형식 오류: 쓰지 않고 알린다(컴파일 환경 점검은 단계를 돌기 전에 입력 오류로 멈춘다)
+        LOG1.warn("config/include_dirs.json 을 읽지 못함: %s" % ud["error"])
+    user, user_abs = ud["rel"], ud["abs"]                      # 패키지 기준 폴더, 패키지 밖 절대 폴더
     cand_of = {}
 
     def cands_for(tail):
@@ -12675,6 +12682,13 @@ def _inc_autoadd(ctx):
             udirs = user.get(norm_rel(pf).lower(), []) + user.get(norm_rel(pf).lower() + "|" + cname.lower(), [])
             udirs = list(OrderedDict.fromkeys(udirs))
             cfg["inc_auto"] = udirs
+            uabs = user_abs.get(norm_rel(pf).lower(), []) + user_abs.get(norm_rel(pf).lower() + "|" + cname.lower(), [])
+            cfg["inc_user_abs"] = list(OrderedDict.fromkeys(uabs))   # (0.22.0) 사용자가 지정한 패키지 밖 폴더(절대 경로): 그 구성의 모든 번역 단위
+            for d in cfg["inc_user_abs"]:                      # 보고서의 표에도 사용자 지정으로 싣는다
+                it = items.setdefault((d, "(사용자 지정)", ""), {"dir": d, "header": "(사용자 지정)", "file": "", "evidence": "config/include_dirs.json",
+                                                              "from": "", "chain": [], "configs": [], "tus": []})
+                if cname not in it["configs"]:                 # 이 구성을 적는다
+                    it["configs"].append(cname)
             cfg["inc_auto_tu"], cfg["inc_auto_any"] = {}, []
             for d in udirs:
                 it = items.setdefault((d, "(사용자 지정)", ""), {"dir": d, "header": "(사용자 지정)", "file": "", "evidence": "config/include_dirs.json",
@@ -12685,14 +12699,21 @@ def _inc_autoadd(ctx):
             groups.setdefault(tuple(own + [d for d in udirs if d not in own]), []).append(cfg)
         for base_dirs, gcfgs in groups.items():
             cnames = [c.get("name") or "" for c in gcfgs]
+            g_abs = []                                         # (0.22.0) 이 구성들이 쓰는 패키지 밖 폴더(프로젝트가 적은 절대 폴더, 사용자가 지정한 절대 폴더)
+            for c in gcfgs:                                    # 구성마다 모은다
+                for x in (c.get("inc_abs") or []) + (c.get("ip_abs") or []) + (c.get("inc_user_abs") or []):
+                    if x and x not in g_abs:                   # 겹치지 않게
+                        g_abs.append(x)
             for tu in tus:
                 n_tu += 1
                 idirs = list(base_dirs)
                 tu_add = []
 
-                def miss(f, hn, ang, chain, hdirs, pf=pf, pdir=pdir, idirs=idirs, tu=tu, tu_add=tu_add, cnames=cnames):
+                def miss(f, hn, ang, chain, hdirs, pf=pf, pdir=pdir, idirs=idirs, tu=tu, tu_add=tu_add, cnames=cnames, g_abs=g_abs):
                     if ang:
                         return None                            # <…> 는 시스템 헤더로 보고 다루지 않는다
+                    if any(os.path.isfile(os.path.join(a, *hn.split("/"))) for a in g_abs):
+                        return None                            # (0.22.0) 패키지 밖 폴더에 그 헤더가 있다: 컴파일러가 거기서 찾으므로 못 찾은 것이 아니다
                     tail = "/".join(x for x in hn.split("/") if x not in ("", ".", "..")).lower()
                     if not tail:
                         return None
@@ -24556,7 +24577,8 @@ def _inc_auto_lines(ctx):
               for (pf, relp), c in sugg.items()]
     un = st.get_meta("inc_unresolved", []) or []
     if un:
-        L += ["", "패키지에 후보가 있지만 자동으로 더하지 않은 include(정하려면 config/include_dirs.json 에 \"프로젝트\" 또는 \"프로젝트|구성\" 키로 폴더를 적는다):", ""]
+        L += ["", "패키지에 후보가 있지만 자동으로 더하지 않은 include(정하려면 config/include_dirs.json 에 \"프로젝트\" 또는 \"프로젝트|구성\" 키로 폴더를 적는다. "
+              "(0.22.0) vupdate compile-check 가 후보를 그 파일에 주석 줄로 적어 주므로 쓸 줄의 // 만 지우면 된다):", ""]
         L += _table(["프로젝트", "구성", "include 글", "include 경로(예)", "번역 단위", "그 구성의 /I", "후보(근거)", "까닭"],
                     [(u["project"], ", ".join(u.get("configs") or []) or "-", u["header"],
                       _inc_chain_text(ctx, u.get("chain") or [u.get("from", "")], u["header"]),
@@ -32455,6 +32477,10 @@ def _summary_lines(ctx):
              ("manual_review.md", "수동 검토 목록"), ("unchanged_list.md", "고치지 않은 곳과 사유"), ("project_settings.md", "프로젝트 설정 변경"),
              ("build_errors.md", "컴파일 오류"), ("build_guide.md", "실제 빌드 절차"), ("retry_list.md", "다시 처리할 수 있는 실패")]
     out = ctx.p("out")
+    cc = st.get_meta("compile_check", None)                    # (0.22.0) 컴파일 환경 점검을 한 실행: 그 결과(재실행 결과 안내)
+    if cc:
+        L += [""] + _cc_summary_lines(cc)
+        files.append(("compile_check.md", "컴파일 환경 점검(컴파일러, 헤더, include 폴더 설정)"))
     L += ["", "## 자세히 볼 곳", ""] + _table(["파일", "내용"], [("`%s`" % a, b) for a, b in files if os.path.exists(os.path.join(out, a.rstrip("/")))])
     return L
 
@@ -33777,6 +33803,9 @@ def run_pipeline(ctx, plan):
     st.set_meta("failed_stage", "")
     t_all = time.time()
     _trace_env(ctx, plan, skip)
+    cc_on = (not skip) and "S1" in plan and compile_check_on(ctx)   # (0.22.0) 컴파일 환경 점검을 하는 실행인가(재처리는 하지 않는다)
+    if cc_on:
+        compile_check_precheck(ctx)                            # 같이 줄 수 없는 옵션, 설정 파일의 형식 오류: 단계를 돌기 전에 입력 오류로 멈춘다
     gate = _llm_gate(ctx, plan, skip)                          # (0.17.2) --compat-llm 3: sLLM 에 닿는지 단계를 돌기 전에 확인한다
     if gate:
         LOGM.error("sLLM 연결 확인 실패: %s" % gate)
@@ -33812,6 +33841,19 @@ def run_pipeline(ctx, plan):
         if sid == "S0":
             LOGM.trace("C01", "등급=%s 도구=%s" % (ctx.grade, _tv(ctx.tools or {}, 3000)))
         LOGM.info("===== %s %s 완료 (%.1f초) =====" % (sid, names[sid], time.time() - t0))
+        if sid == "S1" and cc_on:                              # (0.22.0) 컴파일 환경 점검: 컴파일러 동작과 원본의 헤더 못 찾음(C1083)만 본다
+            cc = compile_check(ctx, standalone=bool(getattr(ctx, "_cc_only", False)))
+            if cc["code"] in (EXIT_SETUP, EXIT_FAIL) or getattr(ctx, "_cc_only", False):   # 통과하지 못했거나 점검만 하는 명령: 여기서 끝낸다
+                if cc["code"] in (EXIT_SETUP, EXIT_FAIL):      # 코드 수정 단계를 시작하지 않는다
+                    st.set_meta("failed_stage", "컴파일 환경 점검")
+                    LOGM.error("컴파일 환경 점검을 통과하지 못해 작업을 시작하지 않고 멈춥니다(%s, 종료 코드 %d). 할 일은 %s"
+                               % (cc["title"], cc["code"], ctx.p("out", "summary.md")))
+                _trace_finish(ctx, "컴파일 환경 점검: %s" % cc["title"])
+                _finish_cleanup(ctx)                           # 스냅샷과 작업 폴더를 지운다(결과는 out)
+                LOGM.info("산출물: %s" % ctx.p("out"))
+                return cc["code"]
+            if cc["code"] != EXIT_OK:                          # 확인 필요(프로젝트 파일 없음, 컴파일하지 못한 번역 단위 등): 알리고 계속한다
+                LOGM.warn("컴파일 환경 점검: %s. 멈추지 않고 계속합니다(자세한 내용은 out/compile_check.md)" % cc["title"])
     n_manual = st.one("SELECT COUNT(*) FROM issues WHERE status IN ('manual','open') AND tier!='T0'") or 0
     n_changed = st.one("SELECT COUNT(*) FROM files WHERE status IN ('변경됨','부분수정')") or 0
     n_pending = st.one("SELECT COUNT(*) FROM issues WHERE status='pending'") or 0
@@ -33848,6 +33890,729 @@ def run_pipeline(ctx, plan):
     if n_unv:
         LOGM.warn("컴파일 검사를 다 하지 못한 변경 파일 %d개(검증 수준 L2). 완료가 아니라 확인 필요로 끝냅니다. 파일과 사유는 report.md 2절" % n_unv)
     return EXIT_REVIEW if (n_manual or n_unv) else EXIT_OK
+
+
+# ============================================================================
+# [M12 컴파일 환경 점검]  compile-check (0.22.0. 138_추가_0.22.0.md)
+# 목적: 코드를 고치기 전에, 이 PC 에서 원본을 컴파일해 볼 수 있는 환경인지를 본다. 두 가지만 본다.
+#   (가) 컴파일러가 실제로 도는가(두 줄짜리 시험 소스. S0 의 smoke_test_compiler)
+#   (나) 원본을 컴파일할 때 헤더를 못 찾는가(C1083 만). 대상 VS 에서 나는 코드 오류는 보지 않는다(코드 수정 단계의 일이다)
+# 못 찾은 헤더는 패키지에서 후보를 찾아 config/include_dirs.json 에 적는다(프로젝트 파일은 고치지 않는다).
+#   후보 1곳(근거가 분명)  : 그 폴더를 쓰는 줄로 적는다                       -> [vupdate 자동]
+#   후보 여럿·근거 없음    : 후보를 모두 주석 줄로 적는다. 사용자가 쓸 줄의 // 를 지운다 -> [vupdate 선택], [vupdate 후보]
+#   패키지에 없음          : 폴더를 적을 자리를 주석으로 적는다                  -> [vupdate 못 찾음]
+# 새로 적은 것이 있거나 골라야 할 것이 남으면 종료 코드 5(EXIT_SETUP: 설정 검토 후 재실행)로 끝낸다.
+# 사용자가 주석을 지운 줄과 직접 적은 줄은 건드리지 않는다. 도구는 [vupdate …] 표시가 붙은 주석 줄만 실행할 때마다 다시 쓴다.
+# 쓰는 곳: 명령 'vupdate compile-check'(점검만), 'vupdate run --compile-check true'(S1 뒤에 점검하고 통과하지 못하면 멈춘다)
+# ============================================================================
+LOGK = Log("M12.컴파일점검")
+
+_ABS_DIR_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|[\\/]{2})")      # 절대 경로로 보는 꼴: 드라이브(D:/…), 공유 폴더(//서버/…)
+_INCDIRS_OWN_RE = re.compile(r'^[ \t]*//[ \t]*(?:"(?:[^"\\]|\\.)*"[ \t]*,?[ \t]*//[ \t]*)?\[vupdate[ \]]')   # 도구가 쓴 주석 줄(후보 줄 포함)
+_INCDIRS_HEAD = [                                              # 새로 만드는 파일의 머리말(도구 표시가 없어 다시 쓰지 않는다)
+    "// vupdate 의 include 폴더 설정(0.22.0). 패키지 이름 아래에 프로젝트 파일마다 헤더를 찾을 폴더를 적는다.",
+    "// 폴더는 패키지 기준 경로로 적는다. 패키지 밖의 폴더는 절대 경로로 적는다(구분자는 / 를 쓴다. 예: \"D:/Common/Inc\").",
+    "// 'vupdate compile-check' 가 못 찾은 헤더의 후보를 주석 줄로 적어 둔다. 쓸 줄의 맨 앞 // 만 지우고 저장한 뒤 같은 명령을 다시 실행한다.",
+    "// 'vupdate' 표시가 붙은 주석 줄은 실행할 때마다 도구가 다시 쓴다. 주석을 지운 줄과 직접 적은 줄은 도구가 건드리지 않는다.",
+]
+_CC_INC_RE = re.compile(r'^[ \t]*#[ \t]*(include|import)[ \t]*([<"])([^>"\r\n]+)[>"]')   # include·import 줄: (지시어, 괄호, 적힌 글)
+_CC_GEN_SUFFIX = ("_i.h", "_h.h", "_p.h", "_i.c", ".tlh", ".tli")   # 빌드할 때 만들어지는 파일로 보이는 이름의 끝(MIDL, #import)
+_CC_TITLE = {"ok": "통과", "setup": "설정 검토 후 재실행 필요", "compiler": "컴파일러를 쓸 수 없음",
+             "noproject": "프로젝트 파일이 없어 헤더 점검을 하지 못함", "review": "확인 필요"}   # 판정의 이름
+
+
+def include_dirs_path():
+    """(0.22.0) include 폴더 설정 파일의 경로: 도구 폴더의 config/include_dirs.json"""
+    return os.path.join(app_dir(), "config", "include_dirs.json")
+
+
+def _incdirs_fix_paths(text):
+    """(0.22.0) 설정 글의 문자열 안에 적은 역슬래시를 / 로 바꾼다("D:\\Inc", "D:\\\\Inc" 모두 "D:/Inc"). 주석은 그대로 둔다.
+    이 파일의 문자열은 경로뿐이라 역슬래시는 모두 경로 구분자로 본다(JSON 은 역슬래시 하나를 받지 않아 형식 오류가 된다)"""
+    out, i, n, in_str = [], 0, len(text), False                # 결과 글자, 위치, 길이, 문자열 안인가
+    while i < n:                                               # 한 글자씩 본다
+        c = text[i]                                            # 지금 글자
+        if in_str:                                             # 문자열 안
+            if c == "\\" and i + 1 < n:                        # 역슬래시
+                if text[i + 1] == '"':                         # \" 는 따옴표 글자다: 그대로 둔다
+                    out.append('\\"')
+                    i += 2
+                    continue
+                out.append("/")                                # \\ 와 \x 는 경로 구분자로 본다
+                i += 2 if text[i + 1] == "\\" else 1           # \\ 는 두 글자를 한 구분자로
+                continue
+            if c == '"':                                       # 문자열 끝
+                in_str = False
+            out.append(c)                                      # 그 밖의 글자는 그대로
+            i += 1
+            continue
+        if c == '"':                                           # 문자열 시작
+            in_str = True
+        elif c == "/" and text.startswith("//", i):            # 주석: 줄 끝까지 그대로 옮긴다
+            j = text.find("\n", i)                             # 줄 끝
+            j = n if j < 0 else j                              # 마지막 줄이면 글 끝까지
+            out.append(text[i:j])
+            i = j
+            continue
+        out.append(c)                                          # 문자열 밖의 글자
+        i += 1
+    return "".join(out)
+
+
+def json_lenient(text):
+    """(0.22.0) 사람이 고치는 설정 글을 너그럽게 읽을 꼴로 바꾼다: // 주석과 } ] 앞의 쉼표를 지우고(strip_json_comments),
+    줄 끝에 쉼표를 빠뜨린 항목(문자열·] ·} 로 끝난 줄 다음 줄이 문자열로 시작) 사이에 쉼표를 넣는다. 줄 수는 그대로라 오류의 줄 번호가 원본과 같다"""
+    s = strip_json_comments(text)                              # 주석과 남는 쉼표를 지운 글
+    return re.sub(r'(["\]}])([ \t\r]*\n\s*)(?=")', r"\1,\2", s)   # 빠진 쉼표를 넣는다
+
+
+def incdirs_read(pkg_name, path=None, strict=False):
+    """(0.22.0) include 폴더 설정을 읽는다.
+    꼴: {"패키지 이름": {"프로젝트 파일": [폴더, …], "프로젝트 파일|구성": [폴더, …]}}. 예전 꼴(맨 바깥에 "프로젝트 파일": [폴더])도 읽는다(모든 패키지에 쓴다).
+    다른 패키지 이름의 구역은 읽지 않는다(패키지마다 프로젝트 경로가 같아도 섞이지 않는다). _ 로 시작하는 키는 설명으로 보고 건너뛴다.
+    폴더: 패키지 기준 경로, 또는 패키지 밖 폴더의 절대 경로(드라이브·공유 폴더로 시작. Windows 가 아니면 / 로 시작하고 실제로 있는 폴더).
+    돌려주는 값: {"rel": {키: [패키지 기준 폴더]}, "abs": {키: [절대 폴더]}, "exists", "error", "path", "section"}. 키는 소문자 '프로젝트 파일' 또는 '프로젝트 파일|구성'.
+    strict 면 형식 오류를 입력 오류로 던진다(줄 번호와 함께)"""
+    path = path or include_dirs_path()                         # 설정 파일
+    out = {"rel": {}, "abs": {}, "exists": os.path.isfile(path), "error": "", "path": path, "section": False}   # 돌려줄 값(section: 이 패키지의 구역이 있는가)
+    if not out["exists"]:                                      # 파일이 없으면 빈 설정
+        return out
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:       # BOM 이 있어도 읽는다
+            data = json.loads(json_lenient(_incdirs_fix_paths(f.read())))   # 역슬래시, 주석, 쉼표를 너그럽게
+        if not isinstance(data, dict):                         # 맨 바깥은 { } 여야 한다
+            raise ValueError("맨 바깥이 { } 가 아님")
+    except json.JSONDecodeError as e:                          # 형식 오류: 줄 번호를 알려 준다
+        out["error"] = "%d번째 줄 근처의 형식 오류(%s). 그 줄과 윗줄의 따옴표, 쉼표, 괄호 짝을 확인한다" % (e.lineno, e.msg)
+    except Exception as e:                                     # 그 밖의 읽기 오류
+        out["error"] = str(e)
+    if out["error"]:                                           # 읽지 못함
+        if strict:                                             # 컴파일 환경 점검: 사용자의 선택을 버린 채 진행하지 않는다
+            raise UserInputError("config/include_dirs.json 을 읽지 못했습니다: %s (%s)" % (out["error"], path))
+        return out
+
+    def take(k, v):
+        """키 하나(프로젝트 파일 또는 프로젝트 파일|구성)의 폴더 목록을 담는다"""
+        if not isinstance(v, list) or str(k).startswith("_"):  # 목록이 아니거나 설명 키
+            return
+        pk, _sep, ck = str(k).partition("|")                   # 프로젝트 파일 | 구성
+        key = norm_rel(pk.strip()).lower() + (("|" + ck.strip().lower()) if ck.strip() else "")   # 견줄 꼴(소문자)
+        for x in v:                                            # 폴더마다
+            if not isinstance(x, str) or not x.strip():        # 글이 아니거나 빈 값
+                continue
+            x = x.strip()                                      # 앞뒤 공백을 뗀다
+            posix_abs = (not sys.platform.startswith("win")) and x.startswith("/") and os.path.isdir(x)   # Windows 밖: / 로 시작하고 실제로 있는 폴더
+            if _ABS_DIR_RE.match(x) or posix_abs:              # 패키지 밖 폴더(절대 경로)
+                d, bucket = os.path.normpath(x), out["abs"]
+            else:                                              # 패키지 기준 폴더(예전처럼 앞뒤 / 는 뗀다)
+                d, bucket = norm_rel(x).strip("/"), out["rel"]
+                d = "" if d == "." else d                      # "." 은 패키지 루트
+            lst = bucket.setdefault(key, [])                   # 이 키의 목록
+            if d not in lst:                                   # 겹치지 않게
+                lst.append(d)
+
+    for k, v in data.items():                                  # 1) 예전 꼴: 맨 바깥의 "프로젝트 파일": [폴더]
+        if isinstance(v, list):
+            take(k, v)
+    for k, v in data.items():                                  # 2) 이 패키지의 구역
+        if isinstance(v, dict) and not str(k).startswith("_") and str(k).strip().lower() == str(pkg_name).strip().lower():
+            out["section"] = True                              # 이 패키지의 구역이 있다
+            for k2, v2 in v.items():                           # 구역 안의 프로젝트 키
+                take(k2, v2)
+    return out
+
+
+def _incdirs_scan(text):
+    """(0.22.0) 설정 글을 훑어 문자열과 구조 글자의 자리를 모은다(주석은 건너뛴다). 돌려주는 값: [(종류, 시작, 끝, 값)].
+    종류: 's' 문자열, 'v' 그 밖의 값(숫자, true 등), 그리고 구조 글자 { } [ ] : ,"""
+    toks, i, n = [], 0, len(text)                              # 토큰, 위치, 길이
+    while i < n:                                               # 한 글자씩 본다
+        c = text[i]                                            # 지금 글자
+        if c == '"':                                           # 문자열
+            j = i + 1                                          # 닫는 따옴표를 찾는다
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1               # 이스케이프한 글자는 건너뛴다
+            raw = text[i:j + 1]                                # 따옴표를 포함한 글
+            try:
+                val = json.loads(raw)                          # 문자열의 값
+            except Exception:
+                val = raw[1:-1]                                # 풀지 못하면(역슬래시 하나 등) 적힌 그대로
+            toks.append(("s", i, j + 1, val))
+            i = j + 1
+            continue
+        if c == "/" and text.startswith("//", i):              # 주석: 줄 끝까지 건너뛴다
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if c in "{}[]:,":                                      # 구조 글자
+            toks.append((c, i, i + 1, c))
+        elif not c.isspace():                                  # 그 밖의 값: 공백이나 구조 글자 앞까지 한 덩어리
+            j = i
+            while j < n and not text[j].isspace() and text[j] not in '{}[]:,"' and not text.startswith("//", j):
+                j += 1
+            toks.append(("v", i, j, text[i:j]))
+            i = j
+            continue
+        i += 1
+    return toks
+
+
+def _incdirs_node(toks, k):
+    """(0.22.0) toks[k] 에서 시작하는 값 하나를 읽는다. 돌려주는 값: (노드, 다음 토큰 번호).
+    노드: {"t": 'o' 객체 | 'a' 배열 | 'v' 값, "items": [(키, 노드)] 또는 [노드], "open": 여는 괄호의 자리, "close": 닫는 괄호의 자리,
+           "last": 닫는 괄호 앞 마지막 토큰의 끝, "comma": 그 마지막 토큰이 쉼표인가(비었으면 True)}. 쉼표가 빠진 글도 읽는다"""
+    if k >= len(toks):                                         # 값이 있어야 할 자리에 글이 끝남
+        raise ValueError("값이 있어야 할 자리에서 글이 끝남")
+    kind, a, b, val = toks[k]                                  # 지금 토큰
+    if kind not in "{[":                                       # 객체·배열이 아닌 값
+        return {"t": "v", "val": val, "items": [], "open": a, "close": b, "last": b, "comma": False}, k + 1
+    end = "}" if kind == "{" else "]"                          # 닫는 글자
+    node = {"t": "o" if kind == "{" else "a", "items": [], "open": a, "close": None, "last": b, "comma": True}   # 빈 것으로 시작
+    k += 1
+    while k < len(toks) and toks[k][0] != end:                 # 닫는 괄호까지
+        if toks[k][0] == ",":                                  # 쉼표
+            node["last"], node["comma"] = toks[k][2], True
+            k += 1
+            continue
+        if node["t"] == "o":                                   # 객체: "키" : 값
+            if toks[k][0] != "s" or k + 1 >= len(toks) or toks[k + 1][0] != ":":
+                raise ValueError("\"키\": 값 꼴이 아닌 곳이 있음")
+            child, k2 = _incdirs_node(toks, k + 2)             # 값
+            node["items"].append((toks[k][3], child))
+        else:                                                  # 배열: 값
+            child, k2 = _incdirs_node(toks, k)
+            node["items"].append(child)
+        node["last"], node["comma"] = toks[k2 - 1][2], False   # 마지막 토큰은 그 값의 끝
+        k = k2
+    if k >= len(toks):                                         # 닫는 괄호 없이 끝남
+        raise ValueError("닫는 %s 가 없음" % end)
+    node["close"] = toks[k][1]                                 # 닫는 괄호의 자리
+    return node, k + 1
+
+
+def _incdirs_tree(text):
+    """(0.22.0) 설정 글의 구조(맨 바깥 값의 노드). 형식이 깨졌으면 ValueError"""
+    toks = _incdirs_scan(text)                                 # 토큰
+    if not toks:                                               # 값이 없는 글
+        raise ValueError("내용이 없음")
+    return _incdirs_node(toks, 0)[0]
+
+
+def _incdirs_find(node, key, want):
+    """(0.22.0) 객체 노드에서 키(대소문자·역슬래시 무시)가 같고 종류가 want('o', 'a')인 값의 노드. 없으면 None"""
+    for k, ch in node["items"]:                                # 멤버마다
+        if norm_rel(str(k)).strip().lower() == norm_rel(key).strip().lower() and ch["t"] == want:
+            return ch
+    return None
+
+
+def _incdirs_insert(text, node, lines, active):
+    """(0.22.0) 객체·배열 노드의 닫는 괄호 앞에 줄들을 끼운 글을 돌려준다.
+    active: 끼우는 줄에 값(주석이 아닌 줄)이 있는가. 그러면 앞 항목 뒤에 쉼표가 있어야 하므로, 없으면 넣는다"""
+    close = node["close"]                                      # 닫는 괄호의 자리
+    if active and node["items"] and not node["comma"]:         # 앞 항목 뒤에 쉼표가 없다
+        text = text[:node["last"]] + "," + text[node["last"]:]  # 앞 항목 바로 뒤에 쉼표를 넣는다
+        close += 1                                             # 한 글자 밀렸다
+    ls = text.rfind("\n", 0, close) + 1                        # 닫는 괄호가 있는 줄의 시작
+    add = "".join(x + "\n" for x in lines)                     # 끼울 글
+    if text[ls:close].strip() == "":                           # 닫는 괄호가 제 줄에 따로 있다: 그 줄 앞에 끼운다
+        return text[:ls] + add + text[ls:]
+    ind = re.match(r"[ \t]*", text[ls:]).group(0)              # 한 줄에 적은 꼴: 줄을 바꾸고, 닫는 괄호는 그 줄의 들여쓰기에 맞춘다
+    return text[:close] + "\n" + add + ind + text[close:]
+
+
+def incdirs_update(pkg_name, projects, blocks, path=None):
+    """(0.22.0) include 폴더 설정 파일을 그 자리에서 고친다(없으면 만든다).
+    projects: 패키지의 프로젝트 파일 목록. 모두 패키지 구역의 키로 만든다(빈 목록이라도 보이게).
+    blocks: {프로젝트 파일: {"auto": [(폴더, 주석)], "lines": [도구가 쓰는 주석 줄(// 뺀 글)]}}.
+    하는 일: 1) 이 패키지의 구역에서 도구가 쓴 주석 줄([vupdate …])을 지운다  2) 패키지 구역과 프로젝트 키를 없으면 만든다
+            3) 프로젝트의 목록 끝에 새 자동 폴더(쓰는 줄)와 주석 줄을 끼운다. 사용자가 주석을 지운 줄, 직접 적은 줄, 다른 패키지의 구역은 건드리지 않는다.
+    글이 달라졌을 때만 쓴다(쓰기 전의 글은 같은 폴더의 include_dirs.json.bak 에 둔다). 돌려주는 값: {"path", "created", "changed", "added": [(프로젝트, 폴더)]}"""
+    path = path or include_dirs_path()                         # 설정 파일
+    created = not os.path.isfile(path)                         # 새로 만드는가
+    bom, crlf, old = True, False, ""                           # BOM 을 쓰는가, 줄끝이 CRLF 인가, 원래 글
+    if created:                                                # 새 파일: 머리말과 빈 객체
+        text = "\n".join(_INCDIRS_HEAD + ["{", "}"]) + "\n"
+    else:                                                      # 있는 파일: 그대로 읽는다
+        with open(path, "rb") as f:
+            raw = f.read()
+        bom = raw.startswith(b"\xef\xbb\xbf")                  # 원래 BOM 이 있었는가
+        old = raw.decode("utf-8-sig")                          # 원래 글
+        crlf = "\r\n" in old                                   # 원래 줄끝
+        text = old.replace("\r\n", "\n")                       # 안에서는 \n 으로 다룬다
+    if text and not text.endswith("\n"):                       # 마지막 줄에도 줄바꿈
+        text += "\n"
+    try:
+        root = _incdirs_tree(text)                             # 구조를 읽는다(주석은 건너뛴다)
+        if root["t"] != "o":                                   # 맨 바깥은 { } 여야 한다
+            raise ValueError("맨 바깥이 { } 가 아님")
+        sec = _incdirs_find(root, pkg_name, "o")               # 이 패키지의 구역
+        if sec is not None:                                    # 1) 도구가 쓴 주석 줄을 지운다: 이 패키지의 구역 안에서만(다른 패키지의 후보 줄은 그대로)
+            body = text[sec["open"]:sec["close"]]              # 구역의 글
+            body = "".join(ln for ln in body.splitlines(True) if not _INCDIRS_OWN_RE.match(ln))
+            text = text[:sec["open"]] + body + text[sec["close"]:]
+            root = _incdirs_tree(text)                         # 글이 바뀌었으니 구조를 다시 읽는다
+        if _incdirs_find(root, pkg_name, "o") is None:         # 2) 패키지 구역이 없으면 만든다
+            text = _incdirs_insert(text, root, ["  %s: {" % json.dumps(str(pkg_name), ensure_ascii=False), "  },"], True)
+        for pf in sorted(projects):                            # 프로젝트 키가 없으면 만든다
+            sec = _incdirs_find(_incdirs_tree(text), pkg_name, "o")   # 글이 바뀔 때마다 구조를 다시 읽는다
+            if _incdirs_find(sec, pf, "a") is None:
+                text = _incdirs_insert(text, sec, ["    %s: [" % json.dumps(norm_rel(pf), ensure_ascii=False), "    ],"], True)
+        added = []                                             # 새로 적은 자동 폴더
+        for pf in sorted(projects):                            # 3) 프로젝트마다 목록 끝에 끼운다
+            b = blocks.get(pf) or {}                           # 이 프로젝트에 적을 것
+            arr = _incdirs_find(_incdirs_find(_incdirs_tree(text), pkg_name, "o"), pf, "a")   # 이 프로젝트의 목록
+            lines = []                                         # 끼울 줄
+            for d, note in b.get("auto") or []:                # 자동 폴더: 쓰는 줄
+                lines.append("      %s,   // %s" % (json.dumps(d or ".", ensure_ascii=False), note))
+                added.append((pf, d))
+            n_act = len(lines)                                 # 값이 있는 줄 수
+            lines += ["      // " + x for x in (b.get("lines") or ["[vupdate 확인] 못 찾은 헤더 없음"])]   # 주석 줄
+            text = _incdirs_insert(text, arr, lines, n_act > 0)
+    except ValueError as e:                                    # 구조를 읽지 못함: 고치지 않고 알린다
+        raise UserInputError("config/include_dirs.json 의 형식을 읽지 못해 고치지 못했습니다: %s (%s)" % (e, path))
+    changed = text != old.replace("\r\n", "\n")                # 글이 달라졌는가
+    if changed:                                                # 달라졌을 때만 쓴다
+        os.makedirs(os.path.dirname(path), exist_ok=True)      # config 폴더가 없으면 만든다
+        if not created:                                        # 쓰기 전의 글을 남긴다
+            shutil.copyfile(path, path + ".bak")
+        with open(path, "w", encoding="utf-8-sig" if bom else "utf-8", newline="") as f:   # 원래의 BOM·줄끝을 지킨다(새 파일은 BOM 있음, \n)
+            f.write(text.replace("\n", "\r\n") if crlf else text)
+    return {"path": path, "created": created, "changed": changed, "added": added}
+
+
+def compile_check_on(ctx):
+    """(0.22.0) run 을 시작할 때 컴파일 환경 점검을 하는가. 명령줄 --compile-check(또는 처음 실행의 값), 설정 limits.compile_check, 끔 순서.
+    설정으로 켰는데 --no-compile 을 주면 하지 않는다(명령줄에서 둘을 같이 주면 compile_check_precheck 가 입력 오류로 알린다)"""
+    v = (ctx.opts or {}).get("compile_check")                  # 명령줄의 값
+    if v is None:                                              # 주지 않았으면 설정
+        v = (ctx.cfg.get("limits") or {}).get("compile_check", False)
+        if ctx.opts.get("no_compile"):                         # 설정으로 켠 점검은 --no-compile 이 끈다
+            return False
+    return bool(v) and str(v).lower() not in ("false", "0", "no", "")
+
+
+def compile_check_precheck(ctx):
+    """(0.22.0) 컴파일 환경 점검을 하는 실행이 단계를 돌기 전에 보는 것. 걸리면 입력 오류(종료 코드 3)로 멈춘다.
+    --no-compile 과 같이 줄 수 없다. 설정 파일(config/include_dirs.json)의 형식이 깨졌으면 줄 번호를 알려 준다(사용자의 선택을 버린 채 진행하지 않는다)"""
+    if ctx.opts.get("no_compile"):                             # 컴파일러를 쓰지 않는 실행
+        raise UserInputError("--compile-check true 와 --no-compile 은 같이 줄 수 없습니다(컴파일 환경 점검은 컴파일러를 씁니다)")
+    incdirs_read(ctx.pkg_name, strict=True)                    # 형식 오류면 여기서 입력 오류
+
+
+def _cc_norm(p):
+    """(0.22.0) 경로를 견줄 꼴로(.. 정리, 구분자 /, 소문자)"""
+    return os.path.normpath(p).replace("\\", "/").lower()
+
+
+def _cc_line(path, no):
+    """(0.22.0) 파일의 no 번째 줄(원본을 직접 읽는다. include 줄은 ASCII 라 CP949 로 풀어도 된다). 못 읽으면 빈 글"""
+    try:
+        with open(path, "rb") as f:                            # 원본 그대로
+            lines = f.read().split(b"\n")
+        return lines[no - 1].decode("cp949", "replace").rstrip("\r") if 1 <= no <= len(lines) else ""
+    except OSError:
+        return ""
+
+
+def _cc_classify(ctx, job, dg, env):
+    """(0.22.0) 헤더를 못 찾은 진단(C1083) 하나를 가린다. env: {"files", "kinds", "allp", "real", "cand"}(패키지의 파일 표).
+    돌려주는 값: {"cls", "header", "angle", "where", "why", …}. cls:
+      auto    패키지에 후보가 있고 근거가 분명한 하나("dir" 폴더, "file" 헤더, "evidence" 근거)
+      choose  후보가 여럿이거나 근거가 없다("cands": [(폴더 또는 None, 헤더, 근거)])
+      missing 패키지 안에 없다
+      rule    이 include 줄을 고치는 규칙이 있다(없어진 헤더: 코드 수정 단계가 고친다)
+      other   include 줄이 아니다(#import, 소스 자체 등)"""
+    base = os.path.dirname(job["src"])                         # 진단의 상대 경로를 풀 기준(컴파일한 소스의 폴더)
+    fab = dg["file"] if os.path.isabs(dg["file"]) else os.path.join(base, dg["file"])   # include 를 적은 파일
+    frel = _pkg_rel(ctx, dg["file"], base, env["real"])        # 패키지 기준 경로(패키지 밖이면 None)
+    txt = _cc_line(fab, dg["line"])                            # 그 줄의 글
+    m = _CC_INC_RE.match(txt)                                  # include 줄인가
+    where = "%s %d줄" % (frel or norm_rel(fab), dg["line"])     # 보고에 쓸 자리
+    q = re.search(r"'([^']+)'", dg["msg"] or "")               # 메시지의 따옴표 이름
+    info = {"cls": "other", "header": (m.group(3).strip() if m else (q.group(1) if q else "?")), "angle": bool(m and m.group(2) == "<"),
+            "where": where, "from": frel or "", "line": dg["line"], "why": "", "msg": (dg["msg"] or "")[:160]}
+    if not m or m.group(1) != "include":                       # #import 나 include 가 아닌 줄(소스·형식 라이브러리를 못 엶)
+        info["why"] = "include 줄이 아님(%s)" % (txt.strip()[:80] or "그 줄을 읽지 못함")
+        return info
+    for r in ctx.rules:                                        # 이 줄을 고치는 규칙이 있는가(없어진 헤더)
+        pat = r.get("pattern") or ""
+        if not isinstance(pat, str) or "include" not in pat:   # include 줄을 보는 규칙만(패턴이 글인 것)
+            continue
+        try:
+            if re.search(pat, txt):                            # 규칙이 이 줄을 잡는다
+                info.update(cls="rule", why="규칙 %s(%s)" % (r["id"], r.get("title") or ""))
+                return info
+        except re.error:
+            continue
+    hn = norm_rel(info["header"])                              # 적힌 글
+    tail = "/".join(x for x in hn.split("/") if x not in ("", ".", "..")).lower()   # ../ 를 뗀 끝부분
+    if tail not in env["cand"]:                                # 패키지에서 경로의 끝이 같은 파일(백업 제외)
+        env["cand"][tail] = sorted(p for low, p in env["files"].items() if (low == tail or low.endswith("/" + tail)) and env["kinds"].get(p) != "backup")
+    cands = env["cand"][tail] if tail else []
+    if not cands:                                              # 패키지 안에 없다
+        gen = tail.endswith(_CC_GEN_SUFFIX)                    # 빌드할 때 만들어지는 파일로 보이는가
+        info.update(cls="missing", why="빌드할 때 만들어지는 파일로 보인다(MIDL, #import). 한 번 빌드한 폴더에 있으면 그 폴더를 적는다" if gen
+                    else "패키지 안에 없다")
+        return info
+    pf, pdir, allp = job["pf"], job["pdir"], env["allp"]       # 이 프로젝트
+    regs = lambda p: allp.get(p.lower()) or []                 # 그 헤더를 실은 프로젝트들
+    other = lambda p: bool(regs(p)) and pf not in regs(p)      # 다른 프로젝트에만 실린 헤더
+    tiers = ([p for p in cands if pf in regs(p)],              # 근거 1: 이 프로젝트의 항목에 실린 헤더
+             [p for p in cands if not other(p) and pdir and p.lower().startswith(pdir.lower() + "/")])   # 근거 2: 프로젝트 폴더 아래
+    labels = (_INC_TIER[0], _INC_TIER[2])                      # 근거의 이름
+
+    def dir_of(p):
+        """후보 헤더 p 를 가리키는 /I 폴더. include 글의 ../ 때문에 폴더 하나로 가리킬 수 없으면 None"""
+        d = p[:len(p) - len(tail)].rstrip("/")                 # 끝부분을 뗀 폴더
+        return d if posixpath.normpath(posixpath.join(d, hn)).lower() == p.lower() else None
+
+    label = lambda p: next((lb for tr, lb in zip(tiers, labels) if p in tr), "근거 없음(다른 프로젝트의 헤더일 수 있다)")
+    pick, why = None, "후보가 이 프로젝트의 항목과 프로젝트 폴더 아래 어디에도 없음"
+    for tier, lb in zip(tiers, labels):                        # 가장 높은 근거에서 하나일 때만 정한다
+        if tier:
+            if len(tier) == 1:
+                pick = tier[0]
+            else:
+                why = "%s에 후보가 %d곳" % (lb, len(tier))
+            break
+    if pick and dir_of(pick) is None:                          # 폴더 하나로 가리킬 수 없다
+        pick, why = None, "include 글에 ../ 가 있어 폴더 하나로 이 후보를 가리킬 수 없음"
+    if pick:                                                   # 근거가 분명한 하나
+        info.update(cls="auto", dir=dir_of(pick), file=pick, evidence=label(pick))
+        return info
+    info.update(cls="choose", why=why, cands=[(dir_of(p), p, label(p)) for p in cands])
+    return info
+
+
+def compile_check(ctx, standalone=False):
+    """(0.22.0) 컴파일 환경 점검. S0·S1 이 끝난 뒤에 부른다(도구 정보, 프로젝트, include 폴더 자동 보완의 결과를 쓴다).
+    1) 컴파일러가 실제로 도는가(S0 의 시험 컴파일 결과). 안 되면 '컴파일러를 쓸 수 없음'(종료 코드 2)
+    2) 프로젝트에 실린 번역 단위를 프로젝트마다 그 구성으로 원본 그대로 컴파일해(cl /Zs) 헤더를 못 찾는 오류(C1083)만 본다.
+       후보가 하나로 정해지면 그 폴더를 더해 그 번역 단위를 다시 컴파일한다(컴파일러는 못 찾은 헤더를 한 번에 하나만 알려 주므로, 뒤에 가려진 것을 이번에 찾는다)
+    3) 결과를 config/include_dirs.json 에 적는다(incdirs_update). 새로 적은 폴더나 골라야 할 것, 패키지에 없는 헤더가 있으면 종료 코드 5
+    standalone: 명령 compile-check(점검만). 아니면 run 의 관문(종료 코드 5·2 면 run 이 멈춘다).
+    돌려주는 값: 결과 묶음(meta compile_check 에도 둔다). "code" 가 종료 코드, "state" 가 판정(ok, setup, compiler, noproject, review)"""
+    st, t = ctx.store, (ctx.tools or {})
+    res = {"state": "ok", "code": EXIT_OK, "standalone": bool(standalone), "file": include_dirs_path(), "file_changed": False, "file_created": False,
+           "compiler": {"ok": bool(t.get("smoke_ok")), "detail": t.get("smoke_detail") or "", "cl": t.get("cl_modern") or t.get("cl_in_path") or "",
+                        "sdk": t.get("sdk_math_h") or "", "version": t.get("cl_version") or "", "vs_given": t.get("vs_path_given") or "",
+                        "sdk_given": t.get("sdk_path_given") or ""},
+           "tus": 0, "jobs": 0, "ok": 0, "blocked": 0, "failed": 0, "compiles": 0, "rounds": 0, "free": 0, "skipped": 0,
+           "projects": [], "entries": [], "dropped": [], "failed_list": [], "new_auto": 0, "n_choose": 0, "n_missing": 0, "n_rule": 0, "n_other": 0}
+    LOGK.info("컴파일 환경 점검 시작(컴파일러 동작과 원본의 헤더 못 찾음만 본다. 대상 VS 에서 나는 코드 오류는 보지 않는다)")
+    if not res["compiler"]["ok"]:                              # 1) 컴파일러를 쓸 수 없다
+        res["state"], res["code"] = "compiler", EXIT_FAIL
+        return _cc_finish(ctx, res, {})
+    projects = st.get_meta("projects", {}) or {}               # 프로젝트 파일에서 읽은 설정
+    if not projects:                                           # 프로젝트 파일이 없다: 헤더 점검을 하지 않는다(문자 집합, 정의, include 폴더를 모른다)
+        res["state"], res["code"] = "noproject", EXIT_REVIEW
+        return _cc_finish(ctx, res, {})
+    ctx._inc_tab = ctx._proj_all = None                        # 파일 표를 지금의 저장소로 다시 만든다
+    files, allp = _inc_table(ctx)["files"], _projects_all(ctx)  # {소문자 경로: 경로}, {소문자 경로: [실은 프로젝트]}
+    rows = st.q("SELECT path, kind, sha256 FROM files")        # 파일의 종류와 해시
+    kinds, shas = {r["path"]: r["kind"] for r in rows}, {r["path"]: r["sha256"] for r in rows}
+    env = {"files": files, "kinds": kinds, "allp": allp, "real": {p.lower(): p for p in kinds}, "cand": {}}   # 가리기에 쓰는 표
+    src_tus = sorted(p for p, k in kinds.items() if k == "source" and p.lower().endswith(_TU_EXT))   # 패키지의 번역 단위
+    tus = [p for p in src_tus if any(pf in projects for pf in (allp.get(norm_rel(p).lower()) or []))]   # 프로젝트에 실린 것만
+    res["free"] = len(src_tus) - len(tus)                      # 어느 프로젝트에도 실리지 않은 소스(점검하지 않는다)
+    lim = int((ctx.cfg.get("limits") or {}).get("compile_check_files") or 0)   # 번역 단위 수의 상한(0 이면 모두)
+    if lim > 0 and len(tus) > lim:                             # 상한 밖은 따로 센다
+        res["skipped"], tus = len(tus) - lim, tus[:lim]
+    res["tus"] = len(tus)
+    plat, tmo = ctx.env.get("platform"), ctx.cfg["limits"]["compile_timeout_sec"]   # 요청 플랫폼, 컴파일 제한 시간
+    jobs = []                                                  # (번역 단위, 프로젝트)마다 한 건
+    for rel in tus:
+        for pf in allp.get(norm_rel(rel).lower()) or []:       # 그 소스를 실은 프로젝트마다(include 폴더와 정의가 다를 수 있다)
+            cfg = pick_config(projects[pf], plat) if pf in projects else None   # 검사에 쓸 구성
+            if cfg is None:                                    # 구성이 없는 프로젝트
+                continue
+            jobs.append({"rel": rel, "pf": pf, "cfg": cfg, "arch": config_arch(cfg, plat), "pdir": posixpath.dirname(norm_rel(pf)),
+                         "src": os.path.join(ctx.package, *rel.split("/")), "state": "", "hit": None, "added": [], "tried": set(), "seen": set(), "why": ""})
+    res["jobs"] = len(jobs)
+    for a_ in sorted({j["arch"] for j in jobs}):               # 개발자 환경은 아키텍처마다 한 번 만든다
+        get_vs_env(ctx.tools, a_)
+    ctx._cc_orig = {}                                          # 같은 명령의 컴파일 결과(원본 컴파일 오류 수집이 다시 쓴다)
+    rounds = max(1, int((ctx.cfg.get("limits") or {}).get("compile_check_rounds") or 8))   # 다시 컴파일해 보는 횟수의 상한
+    todo, t0 = list(jobs), time.time()
+    for rnd in range(1, rounds + 1):                           # 2) 컴파일해 C1083 만 본다
+        res["rounds"], nxt = rnd, []
+        for j in todo:
+            proj_dir = os.path.join(ctx.package, *j["pdir"].split("/")) if j["pdir"] else ctx.package   # 프로젝트 폴더(원본)
+            flags = cl_flags_for(ctx.env, j["cfg"], proj_dir, None, (os.path.dirname(j["src"]),), roots=(ctx.package, None), tu=j["rel"])
+            ran, diags, raw = run_cl_syntax(ctx.tools, j["src"], os.path.dirname(j["src"]), flags, tmo, j["arch"])   # 원본을 그대로 컴파일
+            res["compiles"] += 1
+            ctx._cc_orig[(j["src"], tuple(flags), j["arch"])] = (ran, diags, _SHOWINC_RE.sub("", raw or "")[:60000])   # 포함 파일 기록은 빼고 둔다
+            j["seen"] = {_cc_norm(m.group(2)) for m in _SHOWINC_RE.finditer(raw or "")}   # 실제로 연 헤더(/showIncludes)
+            if not ran:                                        # 컴파일하지 못함(개발자 환경, 명령줄 오류, 소스를 못 엶)
+                j["state"], j["why"] = "failed", " ".join((raw or "").split())[:160]
+                continue
+            c = next((d for d in diags if d["code"] == "C1083" and d["kind"] != "warning"), None)   # 헤더를 못 찾은 오류(치명적 오류라 하나뿐이다)
+            if c is None:                                      # 헤더는 모두 찾았다(그 밖의 오류는 보지 않는다)
+                j["state"], j["hit"] = "ok", None
+                continue
+            info = _cc_classify(ctx, j, c, env)                # 못 찾은 헤더를 가린다
+            key = (info.get("dir"), info["header"].lower())    # 더해 본 (폴더, 헤더)
+            if info["cls"] == "auto" and key in j["tried"]:    # 그 폴더를 더했는데도 같은 헤더를 못 찾는다
+                info.update(cls="other", why="폴더 %s 을(를) 더해도 같은 헤더를 못 찾음" % (info["dir"] or "(패키지 루트)"))
+                j["added"] = [x for x in j["added"] if (x["dir"], x["header"].lower()) != key]   # 소용없던 것은 뺀다
+            if info["cls"] == "auto":                          # 후보가 하나로 정해졌다: 그 폴더를 더해 다시 컴파일한다
+                j["tried"].add(key)
+                j["added"].append(info)
+                for c_ in projects[j["pf"]].get("configs") or []:   # 그 프로젝트의 구성마다, 이 번역 단위의 /I 끝에
+                    lst = c_.setdefault("inc_auto_tu", {}).setdefault(norm_rel(j["rel"]).lower(), [])
+                    if info["dir"] not in lst:
+                        lst.append(info["dir"])
+                j["state"] = "retry"
+                nxt.append(j)
+                continue
+            j["state"], j["hit"] = "blocked", info             # 사용자가 정해야 하거나, 여기서 풀 수 없는 것
+        todo = nxt
+        if not todo:                                           # 더 볼 것이 없다
+            break
+    for j in todo:                                             # 상한에 닿도록 풀리지 않은 것
+        j["state"], j["hit"] = "blocked", {"cls": "other", "header": j["added"][-1]["header"] if j["added"] else "?", "angle": False, "where": j["rel"],
+                                           "why": "다시 컴파일해 보는 횟수의 상한(limits.compile_check_rounds = %d)에 닿음. 한 번 더 실행한다" % rounds}
+    LOGK.info("원본 컴파일: 번역 단위 %d개(프로젝트별 %d건), 컴파일 %d회, %d차례 (%.1f초)" % (len(tus), len(jobs), res["compiles"], res["rounds"], time.time() - t0))
+    ud = incdirs_read(ctx.pkg_name)                            # 지금의 설정(쓰는 줄)
+    per = OrderedDict()                                        # 프로젝트마다의 결과
+    for pf in sorted(projects):
+        low = norm_rel(pf).lower()                             # 설정의 키
+        have_r = [d for k, v in ud["rel"].items() if k == low or k.startswith(low + "|") for d in v]   # 이미 쓰는 패키지 기준 폴더
+        have_a = [d for k, v in ud["abs"].items() if k == low or k.startswith(low + "|") for d in v]   # 이미 쓰는 패키지 밖 폴더
+        per[pf] = {"project": pf, "tus": 0, "ok": 0, "blocked": 0, "failed": 0, "auto": [], "choose": OrderedDict(), "missing": OrderedDict(),
+                   "rule": [], "other": [], "have_rel": list(OrderedDict.fromkeys(have_r)), "have_abs": list(OrderedDict.fromkeys(have_a))}
+
+    def add_auto(p, d, header, file_, ev, conf):
+        """자동 폴더 하나를 담는다(이미 설정에 있거나 같은 폴더가 담겼으면 넘어간다)"""
+        if d in p["have_rel"] or any(a["dir"] == d for a in p["auto"]):
+            return
+        p["auto"].append({"dir": d, "header": header, "file": file_, "evidence": ev, "confirmed": conf})
+
+    for j in jobs:                                             # 컴파일 결과를 프로젝트에 모은다
+        p = per[j["pf"]]
+        p["tus"] += 1
+        p[{"ok": "ok", "failed": "failed"}.get(j["state"], "blocked")] += 1
+        if j["state"] == "failed":
+            res["failed_list"].append((j["rel"], j["pf"], j["why"]))
+        h = j["hit"]
+        if not h:
+            continue
+        if h["cls"] in ("choose", "missing"):                  # 사용자가 정할 것: 헤더마다 한 묶음
+            e = p[h["cls"]].setdefault(h["header"].lower(), dict(h, tus=[], confirmed=True))
+            if j["rel"] not in e["tus"]:
+                e["tus"].append(j["rel"])
+        else:                                                  # 규칙이 고치는 include, 그 밖
+            p[h["cls"]].append(dict(h, tu=j["rel"]))
+    for pf, items in (st.get_meta("inc_auto", {}) or {}).items():   # S1 이 근거로 찾아 번역 단위에 더해 둔 폴더(정적 탐색)
+        if pf not in per:
+            continue
+        for it in items:
+            if not it.get("file"):                             # 사용자 지정 폴더
+                continue
+            tus_l = {x.lower() for x in it.get("tus") or []}
+            js = [j for j in jobs if j["pf"] == pf and j["rel"].lower() in tus_l]   # 그 폴더를 더한 번역 단위의 컴파일
+            fab = _cc_norm(os.path.join(ctx.package, *it["file"].split("/")))   # 그 헤더의 절대 경로
+            if any(fab in j["seen"] for j in js):              # 컴파일러가 실제로 그 헤더를 열었다
+                add_auto(per[pf], it["dir"], it["header"], it["file"], it["evidence"], True)
+            elif not js or any(j["state"] != "ok" for j in js):   # 앞의 헤더에서 멈춰 확인하지 못했다
+                add_auto(per[pf], it["dir"], it["header"], it["file"], it["evidence"], False)
+            else:                                              # 컴파일은 통과했는데 그 헤더를 열지 않았다(전처리 조건으로 가려진 include 등): 적지 않는다
+                res["dropped"].append((pf, it["dir"], it["header"]))
+    for j in jobs:                                             # 컴파일 오류로 찾아 더한 폴더(더한 뒤 그 헤더가 풀렸다). S1 이 찾은 것 다음에 적는다(/I 에 붙는 차례)
+        for a in j["added"]:
+            add_auto(per[j["pf"]], a["dir"], a["header"], a["file"], a["evidence"] + ", 컴파일 오류(C1083)로 확인", True)
+    blocked_tu = {(j["pf"], j["rel"].lower()) for j in jobs if j["state"] not in ("ok", "failed")}   # 헤더를 못 찾아 멈춘 번역 단위
+    for u in st.get_meta("inc_unresolved", []) or []:          # 정적 탐색이 정하지 못한 include: 멈춘 번역 단위의 것만 '확인 전'으로 함께 적는다
+        pf = u.get("project")
+        if pf not in per or not u.get("cands") or u["header"].lower() in per[pf]["choose"]:
+            continue
+        if not any((pf, x.lower()) in blocked_tu for x in u.get("tus") or []):   # 그 번역 단위는 통과했다: 컴파일러가 찾지 않는 include
+            continue
+        hn = norm_rel(u["header"])
+        tail = "/".join(x for x in hn.split("/") if x not in ("", ".", "..")).lower()
+        cands = []                                             # (폴더 또는 None, 헤더, 근거)
+        for p_, tier in zip(u["cands"], u.get("cand_tiers") or u["cands"]):
+            d = p_[:len(p_) - len(tail)].rstrip("/")
+            ok_ = posixpath.normpath(posixpath.join(d, hn)).lower() == p_.lower()
+            m_ = re.search(r"\(([^()]*)\)$", str(tier))        # 근거는 'path(근거)' 꼴로 적혀 있다
+            cands.append((d if ok_ else None, p_, m_.group(1) if m_ else "근거 없음"))
+        per[pf]["choose"][u["header"].lower()] = {"cls": "choose", "header": u["header"], "angle": False, "where": u.get("from") or "", "why": u.get("why") or "",
+                                                  "cands": cands, "tus": list(u.get("tus") or []), "confirmed": False}
+    blocks = {}                                                # 3) 설정 파일에 적을 것
+    for pf, p in per.items():
+        b = {"auto": [], "lines": []}
+        for a in p["auto"]:                                    # 자동 폴더: 쓰는 줄
+            b["auto"].append((a["dir"], "[vupdate 자동] %s: 후보 1곳(%s)%s" % (a["header"], a["evidence"], "" if a["confirmed"] else ". 컴파일 확인 전")))
+        for e in p["choose"].values():                         # 골라야 할 헤더: 후보를 모두 주석 줄로
+            same = len({shas.get(c[1]) for c in e["cands"]}) == 1 and len(e["cands"]) > 1   # 후보의 내용이 모두 같은가
+            b["lines"].append("[vupdate 선택] %s (%s의 include): 후보 %d곳. 쓸 폴더 한 줄만 맨 앞의 // 를 지운다%s%s" % (
+                e["header"], e["where"], len(e["cands"]), ". 후보의 내용은 모두 같다" if same else "",
+                "" if e["confirmed"] else ". 컴파일 확인 전(앞의 헤더가 풀린 뒤 다시 확인한다)"))
+            for d, f_, lb in e["cands"]:
+                if d is None:                                  # 폴더 하나로 가리킬 수 없는 후보
+                    b["lines"].append("[vupdate 후보 아님] %s: include 글에 ../ 가 있어 폴더 하나로 가리킬 수 없다" % f_)
+                else:
+                    b["lines"].append("%s,   // [vupdate 후보] %s: %s" % (json.dumps(d or ".", ensure_ascii=False), f_, lb))
+        for e in p["missing"].values():                        # 패키지에 없는 헤더: 폴더를 적을 자리
+            b["lines"].append("[vupdate 못 찾음] %s (%s의 include): %s. 이 헤더가 있는 폴더를 아래 예처럼 한 줄 적는다(패키지 밖이면 절대 경로, 구분자는 /)"
+                              % (e["header"], e["where"], e["why"]))
+            b["lines"].append("\"D:/헤더가/있는/폴더\",   // [vupdate 예] %s 가 있는 폴더로 고쳐 쓴다" % e["header"])
+        if not b["lines"]:                                     # 적을 주석이 없다
+            clean = not p["blocked"] and not p["failed"]       # 모두 통과했는가
+            b["lines"].append("[vupdate 확인] 못 찾은 헤더 없음" if clean else "[vupdate 확인] 여기에 적을 것은 없음(다른 문제는 실행 폴더의 out/compile_check.md)")
+        blocks[pf] = b
+        res["new_auto"] += len(p["auto"])
+        res["n_choose"] += len(p["choose"])
+        res["n_missing"] += len(p["missing"])
+        res["n_rule"] += len(p["rule"])
+        res["n_other"] += len(p["other"])
+        res["ok"] += p["ok"]
+        res["blocked"] += p["blocked"]
+        res["failed"] += p["failed"]
+        seen_all = set().union(*[j["seen"] for j in jobs if j["pf"] == pf])   # 이 프로젝트의 컴파일이 연 헤더
+        for kind_, d in [("rel", x) for x in p["have_rel"]] + [("abs", x) for x in p["have_abs"]]:   # 설정에 적힌 폴더가 실제로 쓰였는가
+            root_ = _cc_norm(os.path.join(ctx.package, *d.split("/")) if (kind_ == "rel" and d) else (ctx.package if kind_ == "rel" else d))
+            res["entries"].append((pf, d or ".", kind_, sum(1 for s in seen_all if s.startswith(root_ + "/"))))
+    if res["new_auto"] or res["n_choose"] or res["n_missing"] or ud["section"]:   # 적을 것이 있거나 이 패키지의 구역이 이미 있다(지난 주석을 지운다)
+        up = incdirs_update(ctx.pkg_name, sorted(projects), blocks)   # 설정 파일을 그 자리에서 고친다
+        res["file_changed"], res["file_created"] = up["changed"], up["created"]
+    if res["new_auto"] or res["n_choose"] or res["n_missing"]:  # 새로 적은 폴더가 있거나 사용자가 정할 것이 남았다
+        res["state"], res["code"] = "setup", EXIT_SETUP
+    elif res["failed"] or res["n_other"]:                      # 컴파일하지 못했거나 여기서 풀 수 없는 것
+        res["state"], res["code"] = "review", EXIT_REVIEW
+    return _cc_finish(ctx, res, per)
+
+
+def _cc_todo(res):
+    """(0.22.0) 컴파일 환경 점검 뒤에 할 일(위에서부터)"""
+    c, todo = res["compiler"], []
+    if res["state"] == "compiler":                             # 컴파일러를 쓸 수 없다
+        todo.append("컴파일러 동작 확인이 실패했다(%s). Visual Studio 의 C++ 도구와 Windows SDK 가 설치돼 있는지 확인한다" % (c["detail"] or "사유 없음"))
+        todo.append("설치돼 있는데 찾지 못하면 위치를 직접 준다: `--vs-path \"<Visual Studio 설치 폴더>\"`, `--sdk-path \"<Windows Kits\\\\10 폴더>\"`. "
+                    "또는 개발자 명령 프롬프트(Developer Command Prompt)에서 실행한다")
+        todo.append("찾은 것과 못 찾은 것은 `preflight.md` 4절에 있다. 고친 뒤 같은 명령을 다시 실행한다")
+        return todo
+    if res["state"] == "noproject":                            # 프로젝트 파일이 없다
+        todo.append("프로젝트 파일(.vcxproj, .vcproj)이 없어 헤더 점검을 하지 않았다(문자 집합, 정의, include 폴더를 알 수 없다). 제공처에 프로젝트 파일을 요청한다")
+        return todo
+    if res["n_choose"]:
+        todo.append("`config/include_dirs.json` 의 `[vupdate 선택]` %d건: 후보 가운데 쓸 폴더 한 줄만 맨 앞의 `//` 를 지운다" % res["n_choose"])
+    if res["n_missing"]:
+        todo.append("`config/include_dirs.json` 의 `[vupdate 못 찾음]` %d건: 그 헤더가 있는 폴더를 한 줄 적는다(패키지 밖이면 절대 경로). "
+                    "구할 수 없는 헤더면 그대로 둔다. 그러면 이 점검은 계속 5로 끝나므로 코드 수정은 --compile-check 없이 실행한다"
+                    "(그 헤더를 쓰는 소스의 수정은 컴파일로 검사하지 못한다)" % res["n_missing"])
+    if res["new_auto"]:
+        todo.append("`config/include_dirs.json` 에 새로 적은 `[vupdate 자동]` %d줄: 맞는 폴더인지 본다(틀리면 그 줄을 지우고 맞는 폴더를 적는다. 지우기만 하면 다음 실행이 다시 적는다)" % res["new_auto"])
+    if res["state"] == "setup":
+        todo.append("저장한 뒤 같은 명령을 다시 실행한다(종료 코드 5: 설정 검토 후 재실행 필요)")
+    if res["failed"]:
+        todo.append("컴파일하지 못한 번역 단위 %d건: `compile_check.md` 3절의 사유를 본다" % res["failed"])
+    if res["n_other"]:
+        todo.append("여기서 풀 수 없는 것 %d건(#import 의 형식 라이브러리 등): `compile_check.md` 3절" % res["n_other"])
+    unused = [e for e in res["entries"] if not e[3]]
+    if unused and res["state"] != "setup":
+        todo.append("설정 파일의 폴더 가운데 쓰이지 않은 것 %d개: 필요 없으면 그 줄을 지운다(`compile_check.md` 4절)" % len(unused))
+    return todo
+
+
+def _cc_summary_lines(res):
+    """(0.22.0) 요약 보고서(summary.md)에 넣는 컴파일 환경 점검의 줄"""
+    c = res["compiler"]
+    rows = [("판정", "**%s**%s" % (_CC_TITLE.get(res["state"], res["state"]), {EXIT_SETUP: " (종료 코드 5)", EXIT_FAIL: " (종료 코드 2)"}.get(res["code"], ""))),
+            ("컴파일러 동작", "%s%s" % (c["detail"] or ("정상" if c["ok"] else "확인 못함"), (" · %s" % c["cl"]) if c["cl"] else ""))]
+    if res["state"] not in ("compiler", "noproject"):
+        rows.append(("헤더 점검(원본 컴파일)", "번역 단위 %d개(프로젝트별 %d건): 헤더를 모두 찾음 %d, 헤더를 못 찾아 멈춤 %d, 컴파일하지 못함 %d"
+                     % (res["tus"], res["jobs"], res["ok"], res["blocked"], res["failed"])))
+        rows.append(("설정 파일(`config/include_dirs.json`)", "%s. 새로 적은 폴더 %d줄, 골라야 할 헤더 %d건, 패키지에 없는 헤더 %d건"
+                     % ("새로 만듦" if res["file_created"] else "고침" if res["file_changed"] else "그대로", res["new_auto"], res["n_choose"], res["n_missing"])))
+        used = sum(1 for e in res["entries"] if e[3])
+        rows.append(("설정 파일에 적혀 있던 폴더", "%d개 가운데 쓰인 것 %d개, 쓰이지 않은 것 %d개" % (len(res["entries"]), used, len(res["entries"]) - used)))
+        if res["n_rule"]:
+            rows.append(("코드 수정으로 풀리는 include", "%d건(없어진 헤더를 바꾸는 규칙이 고친다. 점검을 막지 않는다)" % res["n_rule"]))
+        if res["free"] or res["skipped"]:
+            rows.append(("점검하지 않은 소스", "프로젝트에 실리지 않은 것 %d개, 상한(limits.compile_check_files) 밖 %d개" % (res["free"], res["skipped"])))
+    todo = _cc_todo(res)
+    return (["## 컴파일 환경 점검(compile-check)", ""] + _table(["항목", "결과"], rows)
+            + ["", "- 이 점검은 컴파일러가 도는지와 헤더를 못 찾는지(C1083)만 본다. 대상 VS 에서 나는 코드 오류는 코드 수정 단계가 다룬다.",
+               "- 자세한 내용: `compile_check.md`"] + (["", "점검 뒤 할 일:", ""] + ["%d. %s" % (k, x) for k, x in enumerate(todo, 1)] if todo else []))
+
+
+def _cc_finish(ctx, res, per):
+    """(0.22.0) 컴파일 환경 점검의 끝: 결과를 저장소와 out/compile_check.md 에 적고 로그로 안내한다. 멈추는 실행이면 summary.md 도 쓴다"""
+    st, c = ctx.store, res["compiler"]
+    res["title"] = _CC_TITLE.get(res["state"], res["state"])
+    res["projects"] = [{"project": pf, "tus": p["tus"], "ok": p["ok"], "blocked": p["blocked"], "failed": p["failed"], "auto": len(p["auto"]),
+                        "choose": len(p["choose"]), "missing": len(p["missing"])} for pf, p in per.items()]
+    L = ["# 컴파일 환경 점검(compile-check, 0.22.0)", "",
+         "- 판정: **%s** (종료 코드 %d)" % (res["title"], res["code"]),
+         "- 보는 것: 컴파일러가 실제로 도는가, 원본을 컴파일할 때 헤더를 못 찾는가(C1083). 대상 VS 에서 나는 코드 오류는 보지 않는다(코드 수정 단계의 일)",
+         "- 설정 파일: `%s` (%s)" % (res["file"], "새로 만듦" if res["file_created"] else "고침" if res["file_changed"] else "그대로 둠"), "",
+         "## 1. 할 일(위에서부터)", ""] + (["%d. %s" % (k, x) for k, x in enumerate(_cc_todo(res), 1)] or ["- 없음"])
+    L += ["", "## 2. 컴파일러", ""] + _table(["항목", "값"], [
+        ("동작 확인(두 줄짜리 시험 소스)", c["detail"] or ("정상" if c["ok"] else "확인 못함")), ("컴파일러", c["cl"] or "찾지 못함"), ("판", c["version"] or "-"),
+        ("Windows SDK(math.h)", c["sdk"] or "찾지 못함"), ("--vs-path", c["vs_given"] or "(주지 않음)"), ("--sdk-path", c["sdk_given"] or "(주지 않음)")])
+    if per:
+        L += ["", "## 3. 헤더 점검(프로젝트별)", "",
+              "- 번역 단위 %d개를 프로젝트마다 그 구성으로 컴파일했다(%d건, 컴파일 %d회). 헤더를 모두 찾음 %d, 못 찾아 멈춤 %d, 컴파일하지 못함 %d"
+              % (res["tus"], res["jobs"], res["compiles"], res["ok"], res["blocked"], res["failed"]),
+              "- 컴파일러는 못 찾은 헤더를 번역 단위마다 하나만 알려 준다. 후보가 하나로 정해진 것은 그 폴더를 더해 다시 컴파일했다(%d차례)" % res["rounds"], ""]
+        L += _table(["프로젝트", "번역 단위", "통과", "멈춤", "못함", "새 자동 폴더", "골라야 할 헤더", "패키지에 없는 헤더"],
+                    [(pf, p["tus"], p["ok"], p["blocked"], p["failed"], len(p["auto"]), len(p["choose"]), len(p["missing"])) for pf, p in per.items()])
+        rows = []
+        for pf, p in per.items():
+            rows += [(pf, a["header"], "자동" + ("" if a["confirmed"] else "(확인 전)"), a["dir"] or ".", "%s → %s" % (a["evidence"], a["file"])) for a in p["auto"]]
+            rows += [(pf, e["header"], "선택" + ("" if e["confirmed"] else "(확인 전)"), ", ".join((d_ or ".") if d_ is not None else "(가리킬 수 없음)" for d_, _f, _l in e["cands"]),
+                      "%s. include 한 곳: %s" % (e["why"], e["where"])) for e in p["choose"].values()]
+            rows += [(pf, e["header"], "못 찾음", "-", "%s. include 한 곳: %s" % (e["why"], e["where"])) for e in p["missing"].values()]
+            rows += [(pf, e["header"], "규칙이 고침", "-", "%s. include 한 곳: %s" % (e["why"], e["where"])) for e in p["rule"]]
+            rows += [(pf, e["header"], "풀 수 없음", "-", "%s. 자리: %s" % (e["why"], e["where"])) for e in p["other"]]
+        if rows:
+            L += ["", "못 찾은 헤더와 처리:", ""] + _table(["프로젝트", "헤더", "처리", "폴더(후보)", "근거·까닭"], rows)
+        if res["failed_list"]:
+            L += ["", "컴파일하지 못한 번역 단위:", ""] + _table(["번역 단위", "프로젝트", "사유"], res["failed_list"][:50])
+        if res["dropped"]:
+            L += ["", "근거로 찾았지만 적지 않은 폴더(컴파일은 통과했고 컴파일러가 그 헤더를 열지 않았다. 전처리 조건으로 가려진 include 등):", ""]
+            L += _table(["프로젝트", "폴더", "헤더"], [(a, b or ".", c_) for a, b, c_ in res["dropped"][:50]])
+        L += ["", "## 4. 설정 파일에 적혀 있던 폴더가 쓰였는가", ""]
+        L += (_table(["프로젝트", "폴더", "종류", "이 폴더에서 연 헤더"], [(a, b, "패키지 안" if k == "rel" else "패키지 밖", ("%d개" % n) if n else "쓰이지 않음") for a, b, k, n in res["entries"]])
+              if res["entries"] else ["- 적혀 있던 폴더 없음"])
+        if res["entries"] and res["blocked"]:                  # 멈춘 번역 단위는 그 뒤의 include 를 열지 못했다
+            L += ["", "- 헤더를 못 찾아 멈춘 번역 단위가 있으면 그 뒤의 include 는 세지 못한다. '쓰이지 않음'은 모두 통과한 뒤의 결과로 판단한다"]
+        if res["free"] or res["skipped"]:
+            L += ["", "- 점검하지 않은 소스: 프로젝트에 실리지 않은 것 %d개, 상한(limits.compile_check_files) 밖 %d개" % (res["free"], res["skipped"])]
+    write_text(ctx.p("out", "compile_check.md"), "\n".join(L) + "\n")
+    st.set_meta("compile_check", {k: v for k, v in res.items()})   # 요약 보고서가 읽는다
+    stop = res["standalone"] or res["code"] in (EXIT_SETUP, EXIT_FAIL)   # 여기서 끝나는 실행인가
+    if stop:                                                   # 단계를 더 돌지 않는다: 요약 보고서를 여기서 쓴다
+        S = ["# 실행 요약(컴파일 환경 점검)", "", "- 패키지: `%s` / 도구 %s %s / %s" % (os.path.basename(str(ctx.package).rstrip("/\\")), APP, VERSION, time.strftime("%Y-%m-%d %H:%M")),
+             "- %s" % ("점검만 하는 명령(compile-check)이다. 코드는 고치지 않았다" if res["standalone"] else "점검을 통과하지 못해 코드 수정 단계를 시작하지 않았다"), ""]
+        write_text(ctx.p("out", "summary.md"), "\n".join(S + _cc_summary_lines(res)) + "\n")
+    LOGK.info("컴파일 환경 점검 결과: %s (종료 코드 %d)" % (res["title"], res["code"]))
+    for k, x in enumerate(_cc_todo(res), 1):                   # 할 일을 로그에도 적는다
+        (LOGK.warn if res["code"] in (EXIT_SETUP, EXIT_FAIL) else LOGK.info)("할 일 %d: %s" % (k, x.replace("`", "")))
+    if res["state"] not in ("compiler", "noproject"):
+        LOGK.info("설정 파일: %s (%s). 결과 문서: %s" % (res["file"], "새로 만듦" if res["file_created"] else "고침" if res["file_changed"] else "그대로 둠",
+                                              ctx.p("out", "compile_check.md")))
+    return res
+
+
+def cmd_compile_check(args):
+    """(0.22.0) 명령 compile-check: 코드를 고치지 않고 컴파일 환경 점검만 한다(S0, S1, 점검). sLLM 을 쓰지 않는다.
+    종료 코드: 0 통과 / 5 설정(config/include_dirs.json) 검토 후 재실행 / 2 컴파일러를 쓸 수 없음 / 1 확인 필요(프로젝트 파일 없음 등) / 3 입력 오류"""
+    args.no_llm, args.compile_check = True, "true"             # sLLM 을 쓰지 않고, 점검은 켠다
+    ctx = _make_ctx(args)
+    ctx._cc_only = True                                        # 점검만 하고 끝낸다
+    try:
+        code = run_pipeline(ctx, ["S0", "S1"])
+        path = ctx.p("out", "compile_check.md")
+        if os.path.isfile(path):                               # 결과 문서를 화면에도 낸다(preflight 와 같게)
+            with open(path, "r", encoding="utf-8") as f:
+                print("\n" + f.read())
+            LOGA.info("컴파일 환경 점검 결과 파일: %s" % path)
+        return code
+    finally:
+        ctx.store.close()
 
 
 # ============================================================================
@@ -34065,7 +34830,7 @@ def cmd_llmcheck(args):
 
 
 # ============================================================================
-# [M11 명령줄]  run / preflight / status / rules / selftest (llmcheck 는 M12)
+# [M11 명령줄]  run / preflight / status / rules / selftest (llmcheck, compile-check 는 M12)
 # 목적: 사용자가 부르는 진입점. 인자를 검증해 실행 문맥(ctx)을 만들고 실행기를 부른다.
 # 종료 코드: 0 완료(수동 검토 없음) / 1 완료(수동 검토 있음) / 2 단계 실패 / 3 입력 오류
 #            4 sLLM 에 보내지 못한 작업이 대기로 남음(호출 예산, 서버 한도). retry_list.md 에서 골라 run --retry 로 보낸다
@@ -35010,6 +35775,9 @@ USAGE = [
     ]),
     ("컴파일 검사", [
         ("--no-compile", "검사하지 않음", "--no-compile", "컴파일러가 있어도 파일 단위 컴파일 검사(L3)를 하지 않는다"),
+        ("--compile-check", "고치기 전에 환경 점검", "--compile-check true",
+         "(0.22.0) S1 뒤에 컴파일러가 도는지와 원본의 헤더를 못 찾는지(C1083)만 본다. 못 찾은 헤더의 후보는 config/include_dirs.json 에 적고, "
+         "새로 적은 것이나 골라야 할 것이 있으면 작업을 시작하지 않고 종료 코드 5 로 멈춘다. 파일을 검토한 뒤 같은 명령을 다시 실행한다"),
         ("--vs-path", "Visual Studio 위치", "--vs-path \"C:\\Program Files\\Microsoft Visual Studio\\2022\\Professional\"", "자동 탐지가 틀릴 때. 환경변수 VUPDATE_VS_PATH 도 된다"),
         ("--sdk-path", "Windows SDK 위치", "--sdk-path \"C:\\Program Files (x86)\\Windows Kits\\10\"", "환경변수 VUPDATE_SDK_PATH 도 된다"),
     ]),
@@ -35019,6 +35787,9 @@ USAGE = [
         ("rules", "변경 항목과 처리 방식의 표", "vupdate rules --coverage", ""),
         ("rules", "규칙의 시험 예 실행", "vupdate rules --test", ""),
         ("preflight", "환경 점검만", "vupdate preflight --package {PKG}", "컴파일러, SDK, 인코딩, 서버 연결을 본다"),
+        ("compile-check", "컴파일 환경 점검만", "vupdate compile-check --package {PKG} --from-vs 2008 --to-vs 2022",
+         "(0.22.0) 코드를 고치지 않는다. 컴파일러 동작과 원본의 헤더 못 찾음(C1083)을 보고 config/include_dirs.json 에 후보를 적는다. "
+         "종료 코드 0 통과, 5 설정 검토 후 재실행, 2 컴파일러를 쓸 수 없음, 1 확인 필요"),
         ("status", "진행 상태", "vupdate status --run {RUN}", ""),
         ("llmcheck", "서버 점검", "vupdate llmcheck --llm-endpoint http://10.0.0.5:8000/v1", "실제 서버가 이 도구가 기대하는 대로 답하는지 본다"),
         ("selftest", "설치 확인", "vupdate selftest", "샘플 패키지와 모의 sLLM 으로 전 단계를 돌린다"),
@@ -35056,7 +35827,7 @@ def usage_text(md=False):
             L += ["### %s" % title, "", "| 옵션 | 경우 | 명령 | 뜻 |", "|---|---|---|---|"]
             for opt, case, cmd, note in rows:
                 shown = _ex_show(cmd) if cmd.startswith("vupdate") else ("기본" + (" " + _ex_show(cmd) if cmd else ""))
-                L.append("| %s | %s | `%s` | %s |" % ("`%s`" % opt if (opt.startswith("-") or re.match(r"^[a-z]+$", opt)) else opt, case,
+                L.append("| %s | %s | `%s` | %s |" % ("`%s`" % opt if (opt.startswith("-") or re.match(r"^[a-z][a-z-]*$", opt)) else opt, case,
                                                     shown.replace("|", "\\|"), note.replace("|", "\\|")))
             L.append("")
         return "\n".join(L)
@@ -35261,6 +36032,12 @@ def build_parser():
     r.add_argument("--no-compile", dest="no_compile", action="store_true",
                    help="컴파일 검사를 하지 않음(검증 수준 L2). (0.16.17) 컴파일 검사를 하는 실행에서 변경 파일의 검사를 다 하지 못하면(헤더는 include 하는 "
                         "소스를 하나라도 못 하면) 그 파일은 L2 로 두고 종료 코드 1(확인 필요)로 끝낸다")
+    r.add_argument("--compile-check", dest="compile_check", choices=["false", "true"], default=None,
+                   help="(0.22.0) true 면 코드를 고치기 전에(S1 뒤) 컴파일 환경 점검을 한다. 두 가지만 본다: 컴파일러가 실제로 도는가, 원본을 컴파일할 때 "
+                        "헤더를 못 찾는가(C1083). 대상 VS 에서 나는 코드 오류는 보지 않는다. 못 찾은 헤더의 후보 폴더는 config/include_dirs.json 에 적는다"
+                        "(후보 1곳은 쓰는 줄로, 여럿이면 주석 줄로: 쓸 줄의 // 를 지운다). 새로 적은 것이 있거나 골라야 할 것이 남으면 작업을 시작하지 않고 "
+                        "종료 코드 5(설정 검토 후 재실행)로 멈춘다. 컴파일러를 쓸 수 없으면 종료 코드 2. 통과하면 이어서 진행하고 결과를 summary.md 에 싣는다. "
+                        "점검만 하려면 명령 'vupdate compile-check'. --no-compile 과 같이 줄 수 없다. 주지 않으면 설정 limits.compile_check(기본 false)")
     r.add_argument("--no-llm", dest="no_llm", action="store_true",
                    help="sLLM 을 쓰지 않는다. 규칙 수정만 하고 sLLM 대상은 수동 검토로 보낸다(요청문도 분석하지 못한다)")
     r.add_argument("--compat-llm", dest="compat_llm", nargs="?", const="(값 없음)", default=None, metavar="1|2|3",
@@ -35286,6 +36063,22 @@ def build_parser():
     f.add_argument("--vs-path", dest="vs_path", help="Visual Studio 설치 폴더 직접 지정(환경변수 VUPDATE_VS_PATH 도 된다)")
     f.add_argument("--sdk-path", dest="sdk_path", help="Windows SDK 폴더 직접 지정(환경변수 VUPDATE_SDK_PATH 도 된다)")
     f.set_defaults(func=cmd_preflight)
+
+    k = sub.add_parser("compile-check", help="(0.22.0) 코드를 고치기 전에 컴파일 환경을 점검한다(컴파일러 동작, 원본의 헤더 못 찾음). sLLM 을 쓰지 않는다",
+                       epilog="종료 코드: 0 통과 / 5 설정(config/include_dirs.json) 검토 후 재실행 / 2 컴파일러를 쓸 수 없음 / 1 확인 필요 / 3 입력 오류")
+    k.add_argument("--package", required=True, help="대상 패키지 폴더")
+    k.add_argument("--from-vs", dest="from_vs", help="원본 VS 제품 연도(예: 2008)")
+    k.add_argument("--to-vs", dest="to_vs", help="대상 VS 제품 연도(예: 2022). 이 판의 컴파일러와 설정으로 원본을 컴파일해 본다")
+    k.add_argument("--to-cpp", dest="to_cpp", help="대상 C++ 언어 표준(run 과 같다)")
+    k.add_argument("--from-cpp", dest="from_cpp", help="원본 C++ 언어 표준(run 과 같다)")
+    k.add_argument("--platform", help="대상 플랫폼(run 과 같다). 이 플랫폼의 프로젝트 구성으로 컴파일해 본다")
+    k.add_argument("--conformance", help="준수 모드(run 과 같다)")
+    k.add_argument("--to-msvc", dest="to_msvc", help="대상 MSVC 툴셋 판(run 과 같다)")
+    k.add_argument("--from-msvc", dest="from_msvc", help="원본 MSVC 툴셋 판(run 과 같다)")
+    k.add_argument("--server-config", dest="server_config", help="서버 설정 파일. 기본 config/server.json(limits.compile_check_files, compile_check_rounds 를 읽는다)")
+    k.add_argument("--vs-path", dest="vs_path", help="Visual Studio 설치 폴더 직접 지정(환경변수 VUPDATE_VS_PATH 도 된다)")
+    k.add_argument("--sdk-path", dest="sdk_path", help="Windows SDK 폴더 직접 지정(환경변수 VUPDATE_SDK_PATH 도 된다)")
+    k.set_defaults(func=cmd_compile_check)
 
     s = sub.add_parser("status", help="실행 폴더의 진행 상태를 본다")
     s.add_argument("--run", required=True, help="실행 폴더")
