@@ -19,6 +19,7 @@ sys.path.insert(0, vdir)
 import vupdate as V
 import vtest_shim  # noqa: F401  (0.15.0) --out 을 시험 전용 환경변수로
 os.environ["VUPDATE_PREJUDGE"] = "0"   # (0.14.6) 이 시험은 sLLM 에 보낸 보안 함수 줄을 받는 쪽 검사가 판정하는 것을 본다(미리 판정은 test_v144·v146)
+NEW221 = tuple(int(x) for x in V.VERSION.split(".")[:3]) >= (0, 22, 1)   # (0.22.1) 종료 코드 1 의 뜻이 넓어지고(확인할 수정, 쓰이는 백업 이름 파일), 요청 대상의 미수정은 수동 검토, gets 는 지침의 꼴만 받는다
 
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
@@ -242,7 +243,7 @@ log5 = open(os.path.join(run5, "logs", "run.log"), encoding="utf-8").read()
 prog = re.findall(r"(\d+)차 요청 진행: (\d+)/(\d+)건 응답\(실패 (\d+)건\), 경과 \d+분 \d+초", log5)
 check("sLLM 단계: 응답을 받는 대로 진행 상황을 적음(몇 건 가운데 몇 건, 실패 수, 경과 시간, 남은 예상)",
       len(prog) >= 2 and prog[-1][1] == prog[-1][2] and "남은 예상 약" in log5 and "받은 답을 검사합니다" in log5)
-check("sLLM 단계: 받은 답이 캐시에 들어가고 결과는 예전과 같음(gets 6곳이 모두 고쳐짐)", n_cache >= 6 and code5 == 0
+check("sLLM 단계: 받은 답이 캐시에 들어가고 결과는 예전과 같음(gets 6곳이 모두 고쳐짐)", n_cache >= 6 and code5 == (1 if NEW221 else 0)   # (0.22.1) sLLM 수정은 확인할 수정이라 1
       and all("fgets(buf, sizeof(buf), stdin);" in open(os.path.join(run5, "out", "changed", "Src", "F%d.cpp" % k), "rb").read().decode("cp949") for k in range(6)))
 
 # ------------------------------------------------------------------ 6. 남은 경고 줄만 든 작업은 답이 걸러져도 다시 묻지 않는다

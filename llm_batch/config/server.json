@@ -43,6 +43,7 @@
     "unused_decl_check": true,
     "revert_ineffective": true,
     "dup_inline_def": "remove",
+    "gets_form": true,
     "size_arg_check": true,
     "ask_check_over": 8,
     "conflict_rejudge": true,

@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+NEW221 = tuple(int(x) for x in V.VERSION.split(".")[:3]) >= (0, 22, 1)   # (0.22.1) 종료 코드 1 의 뜻이 넓어지고(확인할 수정, 쓰이는 백업 이름 파일), 요청 대상의 미수정은 수동 검토, gets 는 지침의 꼴만 받는다
 
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
@@ -167,7 +168,7 @@ errs = [l for l in log if "R-X-NODET" in l and " ERROR " in l]
 check("B. 검출기가 없는 규칙은 시작할 때 한 번만 오류 로그(파일 3개에서 파일마다 실패하지 않음)",
       len(errs) == 1 and "검출기(detector) 'no_such_det' 가 없습니다" in errs[0] and not any("에서 실패" in l for l in log if "R-X-NODET" in l))
 check("B. report.md 에 설정 오류와 '없음' 표기", "규칙 설정 오류 1건" in rb["report"] and re.search(r"\| R-X-NODET \| [^|]+ \| `no_such_det` \| 없음 \|", rb["report"]) is not None)
-check("B. 나머지 규칙으로 진행(R-T2-WINABLE-H 가 3곳 탐지, 실행 끝까지)", rb["code"] in (0, None) and rb["report"].count("R-T2-WINABLE-H") >= 1
+check("B. 나머지 규칙으로 진행(R-T2-WINABLE-H 가 3곳 탐지, 실행 끝까지)", rb["code"] in ((1,) if NEW221 else (0, None)) and rb["report"].count("R-T2-WINABLE-H") >= 1   # (0.22.1) 확인 표시가 붙은 규칙 수정이 있어 1
       and len([e for e in rb["edits"] if "winuser.h" in (e["after"] or "")]) == 3)
 try:
     tr = V.run_rule_tests([{"id": "R-X-NODET", "tier": "T3", "title": "x", "detector": "no_such_det", "tests": [{"code": "int a;", "hits": 0}, {"code": "int b;", "hits": 0}]}])

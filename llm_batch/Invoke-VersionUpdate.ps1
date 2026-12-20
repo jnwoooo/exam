@@ -4,8 +4,10 @@
 .DESCRIPTION
   같은 폴더의 vupdate.exe (없으면 python vupdate.py) 를 호출한다.
   처리는 전부 vupdate 가 한다. 이 스크립트는 인자를 넘기고 종료 코드를 돌려줄 뿐이다.
-  종료 코드: 0 완료 / 1 완료(수동 검토 있음) / 2 단계 실패 / 3 입력 오류
-             4 sLLM 에 보내지 못한 작업이 대기로 남음(서버가 계속 바쁨). out\retry_list.md 의 F1 에서 골라 -Retry 로 보낸다
+  종료 코드: 0 완료(사람이 확인할 것 없음) / 1 완료(확인 필요: 수동 검토, 적용했지만 확인할 수정, 컴파일 검사 미수행, 고치지 않은 쓰이는 백업 이름 파일)
+             2 단계 실패 / 3 입력 오류
+             4 sLLM 의 답을 받지 못한 작업이 남음(서버가 계속 바쁨, 0.22.1 부터 호출 실패: 서버 오류·연결 끊김). 서버를 확인하고 out\retry_list.md 에서 골라 -Retry 로 보낸다
+             5 설정(config\include_dirs.json) 검토 후 재실행(0.22.0 의 --compile-check. 이 스크립트에는 그 매개변수가 없다: Invoke-VupdateJson.ps1 이나 vupdate 를 직접 쓴다)
 
   sLLM(또는 중계 서버) 주소는 이 스크립트에 적지 않는다. 다음 순서로 정해진다.
     1) -LlmEndpoint  2) 환경변수 VUPDATE_LLM_ENDPOINT  3) config\server.json 의 llm.endpoint

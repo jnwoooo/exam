@@ -17,6 +17,7 @@ import os, shutil, sqlite3, subprocess, sys
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+NEW221 = tuple(int(x) for x in V.VERSION.split(".")[:3]) >= (0, 22, 1)   # (0.22.1) 종료 코드 1 의 뜻이 넓어지고(확인할 수정, 쓰이는 백업 이름 파일), 요청 대상의 미수정은 수동 검토, gets 는 지침의 꼴만 받는다
 import vtest_shim  # noqa: F401  --out 을 시험 전용 환경변수로
 
 shutil.rmtree(work, ignore_errors=True)
@@ -99,7 +100,7 @@ if rd:
     con.row_factory = sqlite3.Row
     fA = {r["path"]: dict(r) for r in con.execute("SELECT path, kind, status, note FROM files")}
     con.close()
-check("B1. 실행이 끝남(풀리지 않는 바이트 이름이 있어도)", code == 0 and bool(fA))
+check("B1. 실행이 끝남(풀리지 않는 바이트 이름이 있어도)", code == (1 if NEW221 else 0) and bool(fA))   # (0.22.1) 이름이 백업 같아 고치지 않았지만 프로젝트가 참조하는 파일(Calc_수정.cpp)이 있어 1
 check("B2. 위 이름의 파일과 폴더 아래 파일이 모두 백업제외", all(fA.get(r, {}).get("status") == "백업제외" for r in BACKUP))
 check("B3. 원래 이름이 없는 것·번호·new 는 처리, 이름이 백업 같아도 프로젝트가 참조하는 Calc_수정.cpp 는 되살림",
       all(fA.get(r, {}).get("status") not in ("백업제외", None) for r in LIVE))

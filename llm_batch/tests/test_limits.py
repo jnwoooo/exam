@@ -22,6 +22,7 @@ vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
 import vtest_shim  # noqa: F401  (0.15.0) --out 을 시험 전용 환경변수로
+NEW221 = tuple(int(x) for x in V.VERSION.split(".")[:3]) >= (0, 22, 1)   # (0.22.1) 종료 코드 1 의 뜻이 넓어지고(확인할 수정, 쓰이는 백업 이름 파일), 요청 대상의 미수정은 수동 검토, gets 는 지침의 꼴만 받는다
 
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
@@ -292,7 +293,7 @@ check("F: --only 로 정한 범위 밖의 파일은 탐지하지 않음",
       and scope.get("Src/A_main.cpp") in ("변경됨", "부분수정") and n_issue_out == 0)
 check("G: --max-parallel 8 을 줘도 서버 설정의 허용 동시 수(2)를 넘지 않음",
       1 <= stat["max"] <= 2 and "허용 동시 수 2" in log)
-check("J: 환경변수 VUPDATE_LLM_ENDPOINT 의 주소로 호출함", stat["n"] >= N // 2 and code == 0 and "환경변수 VUPDATE_LLM_ENDPOINT" in log)
+check("J: 환경변수 VUPDATE_LLM_ENDPOINT 의 주소로 호출함", stat["n"] >= N // 2 and code == (1 if NEW221 else 0) and "환경변수 VUPDATE_LLM_ENDPOINT" in log)   # (0.22.1) sLLM 수정은 확인할 수정이라 1
 rep_txt = open(os.path.join(rd, "out", "report.md"), encoding="utf-8").read()
 check("F: 보고서에 처리 범위와 호출자가 적힘", "처리 범위: only=src/a_main.cpp" in rep_txt and "호출자: " in rep_txt)
 

@@ -20,6 +20,7 @@ sys.path.insert(0, vdir)
 import vupdate as V
 import vtest_shim  # noqa: F401  (0.15.0) --out 을 시험 전용 환경변수로
 os.environ["VUPDATE_PREJUDGE"] = "0"   # (0.14.6) 이 시험은 sLLM 에 보낸 보안 함수 줄을 받는 쪽 검사가 판정하는 것을 본다(미리 판정은 test_v144·v146)
+NEW221 = tuple(int(x) for x in V.VERSION.split(".")[:3]) >= (0, 22, 1)   # (0.22.1) 종료 코드 1 의 뜻이 넓어지고(확인할 수정, 쓰이는 백업 이름 파일), 요청 대상의 미수정은 수동 검토, gets 는 지침의 꼴만 받는다
 
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
@@ -242,7 +243,7 @@ f1, f1r = out_of(os.path.join(work, "f1"), "changed", "Src", "Form.c"), out_of(o
 check("변환의 꼴: 이름 뒤에 _s, 첫 인자 뒤에 sizeof(첫 인자)만 넣고 공백·줄바꿈·주석·나머지 인자는 그대로 둠. 이미 보안 함수인 줄은 건드리지 않음",
       "    strcpy_s( buf, sizeof(buf) , \"abc\" );" in f1 and "    sprintf_s(buf, sizeof(buf),\r\n            \"%.8s/%03d\",\r\n            src, n);  /* 여러 줄 */" in f1
       and "    if (n) strcpy_s(buf, sizeof(buf), \"x\"); else strcpy_s(buf, sizeof(buf), \"\");" in f1
-      and f1.count("strcpy_s(buf, sizeof(buf), src);") == 1 and code == 0)
+      and f1.count("strcpy_s(buf, sizeof(buf), src);") == 1 and code == (1 if NEW221 else 0))   # (0.22.1) 확인 표시가 붙은 규칙 수정(보안 CRT 변환)이 있어 1
 check("변환의 표시: 바꾼 곳은 보고서의 사람이 확인해야 하는 수정 목록과 규칙별 표(R-T2-CRT-SECURE-LOCAL)에 나옴",
       "R-T2-CRT-SECURE-LOCAL" in f1r and "적용했지만 사람이 확인해야 하는 수정" in f1r and "strcpy_s( buf, sizeof(buf)" in f1r)
 code, _t = cli(*BASE, "--compat-llm", "3", "--disable-rule", "R-T2-CRT-SECURE-LOCAL", "--package", pkg, "--out", os.path.join(work, "f2"))

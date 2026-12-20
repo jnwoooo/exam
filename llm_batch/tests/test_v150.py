@@ -12,6 +12,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+NEW221 = tuple(int(x) for x in V.VERSION.split(".")[:3]) >= (0, 22, 1)   # (0.22.1) 종료 코드 1 의 뜻이 넓어지고(확인할 수정, 쓰이는 백업 이름 파일), 요청 대상의 미수정은 수동 검토, gets 는 지침의 꼴만 받는다
+GETS_FIX = "gets_s(%s, _countof(%s));" if NEW221 else "fgets(%s, sizeof(%s), stdin);"   # (0.22.1) gets 규칙의 대상은 지침의 꼴만 받는다(모의 답의 꼴)
 
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
@@ -41,7 +43,7 @@ def cli(*args, out=None):
 
 
 class Mock:
-    """모의 sLLM. busy 가 켜져 있으면 수정 요청에 503 을 낸다. 켜져 있지 않으면 gets(x) 를 fgets 로 고친다"""
+    """모의 sLLM. busy 가 켜져 있으면 수정 요청에 503 을 낸다. 켜져 있지 않으면 gets(x) 를 고친다(0.22.1 부터 gets_s 꼴, 그 앞은 fgets)"""
 
     def __init__(self):
         self.busy, self.prompts, outer = True, [], self
@@ -74,7 +76,7 @@ class Mock:
                 for ln in code.split("\n"):
                     m = re.match(r"^(\s*)gets\((\w+)\);\s*$", ln)
                     if m:
-                        out.append("<<<<<<< SEARCH\n%s\n=======\n%sfgets(%s, sizeof(%s), stdin);\n>>>>>>> REPLACE" % (ln, m.group(1), m.group(2), m.group(2)))
+                        out.append("<<<<<<< SEARCH\n%s\n=======\n%s%s\n>>>>>>> REPLACE" % (ln, m.group(1), GETS_FIX % (m.group(2), m.group(2))))
                 body = "\n".join(out) or "NO_CHANGE"
                 self._send(200, {"choices": [{"message": {"content": body}, "finish_reason": "stop"}],
                                  "usage": {"prompt_tokens": 100, "completion_tokens": 20}})
@@ -208,8 +210,8 @@ o2_ = info2.get("options") or {}
 ch = os.path.join(r_dir, "out", "changed", "Src", "A.cpp")
 fixed = open(ch, "rb").read().decode("cp949") if os.path.isfile(ch) else ""
 check("재처리: 넘긴 실행 폴더의 run.json 에서 패키지와 옵션을 읽고(--package 는 쓰지 않는다고 알림), 다시 준 --fix-level 은 바뀜",
-      code2 in (0, 1) and info2.get("package") == pkg and (info2.get("opts") or {}).get("fix_level") == 1
-      and (info2.get("opts") or {}).get("impact") == "limit" and "--package 를 쓰지 않습니다" in t2 and "fgets(a, sizeof(a), stdin);" in fixed)
+      code2 in ((1, 4) if NEW221 else (0, 1)) and info2.get("package") == pkg and (info2.get("opts") or {}).get("fix_level") == 1   # (0.22.1) 분석 호출이 실패한 요청이 남아 있으면 4
+      and (info2.get("opts") or {}).get("impact") == "limit" and "--package 를 쓰지 않습니다" in t2 and (GETS_FIX % ("a", "a")) in fixed)
 check("재처리의 run.json options: 기준 실행의 옵션에 이번에 준 값을 덮어씀(다시 돌릴 수 있는 꼴)",
       o2_.get("from-vs") == "2008" and o2_.get("ask") == ["gets 를 fgets 로 바꾼다"] and o2_.get("fix-level") == "1" and o2_.get("retry") == base)
 m.srv.shutdown()

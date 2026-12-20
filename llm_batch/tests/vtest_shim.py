@@ -6,6 +6,11 @@ import subprocess
 _RUN = subprocess.run
 _CMDS = ("run", "preflight", "llmcheck")
 
+# (0.22.1) gets 계열을 고친 sLLM 수정은 지침의 꼴 gets_s(이름, _countof(이름))만 받는다(_gets_form_check).
+# 그 앞에 만든 시험은 gets 를 fgets(이름, sizeof(이름), stdin) 로 바꾸는 답을 '정상 수정'으로 쓰고, 그 변형(포인터의 sizeof, 새 이름, 다시 선언)으로
+# 다른 받는 쪽 검사를 본다. 그 시험들은 꼴 검사를 끄고 돈다(같은 프로세스와 subprocess 모두 이 환경변수를 본다). 꼴 검사 자체는 test_v221 이 본다.
+os.environ.setdefault("VUPDATE_GETS_FORM", "0")
+
 
 def _run(cmd, *a, **k):
     # (0.16.2) --compat-llm 의 기본이 1 에서 3 으로 바뀌었다. 그 앞에 만든 시험은 옛 기본(1)으로 돌린다(run, rules 에 값을 주지 않았을 때)

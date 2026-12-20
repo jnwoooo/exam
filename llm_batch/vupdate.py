@@ -141,15 +141,18 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.22.0"
+VERSION = "0.22.1"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
           ("S8", "검증"), ("S9", "산출")]
 
 EXIT_OK, EXIT_REVIEW, EXIT_FAIL, EXIT_INPUT = 0, 1, 2, 3
+# (0.22.1) 0 은 '사람이 확인할 것이 없다'일 때만 낸다. 1 은 수동 검토뿐 아니라 '적용했지만 확인할 수정'(sLLM 수정, 확인 표시가 붙은 규칙 수정),
+#          컴파일 검사를 다 하지 못한 변경 파일, 이름이 백업 같아 고치지 않았지만 쓰이는 파일이 있을 때도 낸다(run_pipeline 의 끝)
 EXIT_SETUP = 5                                    # (0.22.0) 설정(config/include_dirs.json)을 검토한 뒤 다시 실행해야 한다(컴파일 환경 점검이 냄)
-EXIT_PENDING = 4                                  # sLLM 에 보내지 못한 작업이 남았다(호출 예산, 서버 한도). out/retry_list.md 에서 골라 --retry 로 보낸다
+EXIT_PENDING = 4                                  # sLLM 의 답을 받지 못한 작업이 남았다(보내지 못함: 호출 예산·서버 한도 / (0.22.1) 호출 실패: 서버 오류·연결 끊김·형식이 아닌 응답).
+                                                  # 서버를 확인한 뒤 out/retry_list.md 에서 골라 --retry 로 보낸다
 
 
 class UserInputError(Exception):
@@ -496,6 +499,8 @@ DEFAULT_SERVER = {
         "decl_change_check": True,   # 선언을 없앴는데 다른 줄에서 쓰이거나, 이미 있는 이름을 다시 선언한 수정을 기각한다
         "unused_decl_check": True,   # (0.17.5) 새로 선언하고 어디에서도 쓰지 않는 변수(기본 타입·포인터·구조체)를 넣은 수정을 기각한다
         "revert_ineffective": True,  # (0.17.6) 빌드 오류를 고친 수정이 효과가 없으면(같은 오류가 같은 자리에 남음) 되돌린다. 되돌려 새 오류가 생기면 둔다
+        "gets_form": True,           # (0.22.1) gets 계열(gets, _getws, _getts)을 고친 sLLM 수정은 지침의 꼴 gets_s(이름, _countof(이름))만 받는다(_gets_form_check).
+                                     # false 면 0.22.0 까지처럼 구문과 위치만 본다(fgets·틀린 크기도 받는다. 권장하지 않는다). 환경변수 VUPDATE_GETS_FORM=0 도 같다
         "dup_inline_def": "remove",  # (0.21.2) 같은 함수 중복 정의(C2084: 헤더 인라인 정의 + .cpp 정의)의 정책. remove: 본문까지 같고 확실할 때 .cpp 의 정의를 지운다 / manual: 늘 수동 검토
         "size_arg_check": True,      # 새로 쓴 sizeof(이름) 의 이름이 포인터로 확정되면 기각한다
         "rule_candidate_min": 3,     # 보고서의 규칙 후보: sLLM 이 같은 수정을 이 횟수 이상 했을 때 알린다
@@ -20240,14 +20245,20 @@ def _soft_issue(ctx, issue):
     return bool((ctx.rule_by_id.get(issue["rule_id"]) or {}).get("soft"))
 
 
+_REQ_NOCHG_NOTE = ("sLLM 이 고치지 않음(NO_CHANGE. 모델의 까닭: %s). 요청문의 대상인데 요청이 이 줄에 이미 이뤄져 있는지를 도구가 확인하지 못했다. "
+                   "맞는지 사람이 확인해야 함")                  # (0.22.1) 요청 대상에 까닭을 붙인 NO_CHANGE
+
+
 def _mark_unchanged(ctx, issue_ids, note, failed=False):
     """sLLM 이 고치지 않았거나(failed=False) 고치려다 실패한(failed=True) 지점의 처리.
-      요청문의 의도로 찾은 줄: 모델이 고칠 필요가 없다고 본 것은 '건너뜀', 고치려다 실패한 것은 수동 검토
-      그 밖(규칙의 sLLM 대상, 배열 요청의 사용처): 수동 검토"""
+      설정으로도 해결되는 규칙의 줄(soft): 모델이 고칠 필요가 없다고 본 것은 '건너뜀'(경고는 설정이 끈다), 고치려다 실패한 것은 수동 검토
+      그 밖(요청문의 의도로 찾은 줄, 규칙의 sLLM 대상, 배열 요청의 사용처): 수동 검토
+    (0.22.1) 요청문의 의도로 찾은 줄도 수동 검토로 둔다. 전에는 '건너뜀'이어서, 모델이 요청 대상을 고치지 않고 답하면(NO_CHANGE, 답에 그 대상이 없음)
+    요청이 이뤄지지 않은 채 수동 검토에도 미수정 목록에도 남지 않고 종료 코드 0 으로 끝났다. 모델의 '고칠 필요 없음'은 도구가 확인하지 못한 판단이다"""
     st = ctx.store
     for iid in issue_ids:
         row = st.q("SELECT source, rule_id, note FROM issues WHERE id=?", (iid,))
-        if row and not failed and _soft_issue(ctx, row[0]):
+        if row and not failed and row[0]["source"] != "request" and _soft_issue(ctx, row[0]):
             st.x("UPDATE issues SET status='skipped', note=? WHERE id=?", ("sLLM 이 고치지 않음(수정 불필요로 판단)", iid))
         else:
             old = (row[0]["note"] or "") if row else ""
@@ -20745,8 +20756,8 @@ def _trim_same_lines(ts, te, before, after):
 def _alt_bad(ctx, t, e):
     """(0.15.5) 겹친 수정 후보로 남길 블록의 검사(받는 블록과 같은 검사). 걸리면 사유를 로그에 남기고 후보로 두지 않는다"""
     try:
-        why = _api_arg_check(t, [e], ctx.env) or (_sizeof_pointer_check(ctx, t, [e]) + _secure_convert_check(ctx, t, [e])) or _fail_check(t, e) \
-            or _scope_check(ctx, t, e) or _stub_delete_check(ctx, t, e)   # (0.21.0), (0.21.2)
+        why = _api_arg_check(t, [e], ctx.env) or (_sizeof_pointer_check(ctx, t, [e]) + _secure_convert_check(ctx, t, [e]) + _gets_form_check(ctx, t, e) + _buf_size_check(ctx, t, e)) \
+            or _fail_check(t, e) or _scope_check(ctx, t, e) or _stub_delete_check(ctx, t, e)   # (0.21.0), (0.21.2), (0.22.1) gets 계열의 꼴, 버퍼보다 큰 크기
     except Exception as ex:
         why = ["검사를 하지 못함(%s)" % type(ex).__name__]
     if why:
@@ -24257,6 +24268,242 @@ def _secure_convert_check(ctx, t, edits):
             "들어간다고 확인되는 호출만 고치고, 나머지는 고치지 않고 HOLD: 사유 를 쓴다(근거 부족)" % "; ".join(why[:4])]
 
 
+_GETS_RULE = "R-T3-GETS-REMOVED"
+_GETS_PAIR = {"gets": "gets_s", "_getws": "_getws_s", "_getts": "_getts_s"}   # (0.22.1) gets 규칙의 지침이 정한 바꿈
+_GETS_OLD_RE = re.compile(r"(?<![\w.>:])(gets|_getws|_getts)\s*\(")
+_GETS_NEW_RE = re.compile(r"(?<![\w.>:])(gets_s|_getws_s|_getts_s)\s*\(")
+
+
+def _gets_calls(text, rx):
+    """(0.22.1) 글 안의 gets 계열 호출 목록 [(함수 이름, 인자 글 목록 또는 None)]. 주석과 문자열은 가리고 읽는다. 인자의 공백은 한 칸으로 줄인다"""
+    code = mask_code(text or "")[0]
+    out = []
+    for m in rx.finditer(code):
+        cl = _paren_close(code, m.end() - 1)
+        out.append((m.group(1), [" ".join(code[a:b].split()) for a, b in _split_top(code, m.end(), cl)] if cl > 0 else None))
+    return out
+
+
+_BUFSIZE_EXTRA = {"fgets": (0, 1), "fgetws": (0, 1), "_fgetts": (0, 1)}   # (0.22.1) 명세 표(API_SPECS)에 없는 (버퍼 인자, 크기 인자) 짝
+_CHARLIKE_RE = re.compile(r"(?<![\w])(?:(?:unsigned|signed)\s+)?char(?![\w])|(?<![\w])(?:CHAR|UCHAR|BYTE|byte|uint8_t|int8_t)(?![\w])")   # 요소가 1바이트인 배열
+
+
+def _char_array_len(ctx, t, e, name):
+    """(0.22.1) name 의 선언이 요소 1바이트·차원 하나짜리 배열로 확인되면 그 요소 수, 아니면 None(포인터, 함수 인자, 넓은 글자, 2차원, 값을 정하지 못한 차원).
+    지역·파일 범위·멤버 배열만 본다. 차원의 매크로는 그 파일에서 보이는 정의로 계산한다(_const_eval)"""
+    P = t.get("plan") or {}
+    aux = P.get("aux")
+    if not aux or not re.match(r"^[A-Za-z_]\w*$", name or ""):
+        return None
+    r = lookup_decl(ctx, t["path"], aux["struct1"], e["start"], name, P.get("big") or ())
+    if not r or not r.get("is_array") or r.get("is_pointer") or r.get("certain") is False or r.get("kind") not in ("local", "global", "member"):
+        return None
+    text = str(r.get("text") or "").split(" (")[0]            # 붙임 설명('(클래스 X 의 멤버)', '(… 의 파일 범위 선언)')은 뺀다
+    m = re.search(r"(?<![\w$])%s(?![\w$])\s*((?:\[[^\[\]]*\]\s*)+)" % re.escape(name), text)   # 이 이름 바로 뒤의 차원(한 문장에 선언자가 여럿이어도 이 이름의 것만)
+    dims = re.findall(r"\[([^\[\]]*)\]", m.group(1)) if m else []
+    if len(dims) != 1 or not dims[0].strip() or not _CHARLIKE_RE.search(_decl_before(text, name)):
+        return None
+    v = _const_eval(ctx, r.get("rel") or t["path"], dims[0])
+    return v["value"] if v.get("value") is not None and v["value"] > 0 else None
+
+
+def _buf_size_check(ctx, t, e):
+    """(0.22.1) 새로 쓴 호출의 크기 인자가 버퍼 인자의 선언 크기보다 큰 것(증명되는 넘침)을 받지 않는다. 걸리면 사유 목록, 아니면 [].
+    보는 호출: 명세 표(API_SPECS)에 버퍼·크기 인자의 자리가 있는 함수와 fgets 계열. 도구가 따로 증명하는 보안 CRT 함수(_SCRT_LLM_OK)와 gets 계열은 그쪽 검사가 맡는다.
+    걸리는 꼴: 버퍼 인자가 요소 1바이트·차원 하나짜리 배열 이름(_char_array_len)이고, 크기 인자가
+      - 그 배열의 요소 수보다 큰 숫자(예: char buf[80] 에 fgets(buf, 4096, stdin))
+      - 그 배열보다 큰 다른 1바이트 배열의 sizeof·_countof(예: fgets(buf, sizeof(big), stdin))
+    그 밖(크기를 변수·식으로 준 것, 포인터 버퍼, 넓은 글자 배열)은 판정하지 못하므로 막지 않는다. 그런 수정은 전과 같이 '확인할 수정'으로 남는다.
+    전에는 보안 CRT 계열 밖의 새 호출은 인자의 수와 자리만 봐서(_api_arg_check) 버퍼보다 큰 크기를 준 답을 받았다"""
+    pairs = {k: (v[2], v[3]) for k, v in API_SPECS.items() if v[2] is not None and v[3] is not None}
+    pairs.update(_BUFSIZE_EXTRA)
+    after, before = mask_code(e["after"])[0], mask_code(e["before"])[0]
+
+    def calls(code):
+        """글 안의 대상 호출 [(이름, 인자 글 목록)]"""
+        out = []
+        for m in re.finditer(r"(?<![\w.>:])([A-Za-z_]\w*)\s*\(", code):
+            if m.group(1) not in pairs or m.group(1) in _SCRT_LLM_OK or m.group(1) in _GETS_PAIR.values():
+                continue
+            cl = _paren_close(code, m.end() - 1)
+            if cl > 0:
+                out.append((m.group(1), [" ".join(code[a:b].split()) for a, b in _split_top(code, m.end(), cl)]))
+        return out
+
+    new = calls(after)
+    for c in calls(before):                                    # 원래 있던 호출(글이 같은 것)은 뺀다
+        if c in new:
+            new.remove(c)
+    why = []
+    for name, args in new:
+        bi, si = pairs[name]
+        if max(bi, si) >= len(args):
+            continue
+        buf, size = args[bi], args[si]
+        try:
+            n_buf = _char_array_len(ctx, t, e, buf)
+        except Exception:
+            n_buf = None                                       # 판정하지 못한 것은 막지 않는다
+        if n_buf is None:
+            continue
+        mn = re.match(r"^(0[xX][0-9a-fA-F]+|\d+)[uUlL]*$", size)
+        ms = re.match(r"^(?:sizeof|_countof)\s*\(\s*([A-Za-z_]\w*)\s*\)$", size)
+        if mn:
+            n_size = int(mn.group(1), 0)
+        elif ms and ms.group(1) != buf:
+            try:
+                n_size = _char_array_len(ctx, t, e, ms.group(1))
+            except Exception:
+                n_size = None
+        else:
+            n_size = None
+        if n_size is not None and n_size > n_buf:
+            why.append("%s: 크기 인자(%s)가 버퍼 %s 의 선언 크기(%d)보다 크다"
+                       % (name, size[:30] if mn else "%s = %d" % (size[:30], n_size), buf, n_buf))
+    if not why:
+        return []
+    return ["버퍼보다 큰 크기를 준 호출을 받을 수 없다: %s. 크기 인자는 그 버퍼의 sizeof(버퍼) 또는 _countof(버퍼)로 쓴다"
+            % "; ".join(list(OrderedDict.fromkeys(why))[:3])]
+
+
+def _head_fn_name(head):
+    """(0.22.1) 함수 머리 글에서 함수 이름(인자 목록의 여는 괄호 바로 앞 이름. Class::f 면 f). 읽지 못하면 빈 글"""
+    h = (head or "").rstrip()
+    depth = 0
+    for i in range(h.rfind(")"), -1, -1):                      # 마지막 닫는 괄호의 짝을 거꾸로 찾는다
+        if h[i] == ")":
+            depth += 1
+        elif h[i] == "(":
+            depth -= 1
+            if depth == 0:
+                m = re.search(r"(~?[A-Za-z_]\w*)\s*$", h[:i])
+                return m.group(1) if m else ""
+    return ""
+
+
+def _caller_buf_min(prompt, name, fn):
+    """(0.22.1) 물음에 실린 '부르는 곳 근거'(_caller_rows 의 줄)에서 함수 fn 의 인자 name 에 넘긴 버퍼의 가장 작은 크기.
+    줄의 꼴: '// 이 함수(F)를 부르는 곳 파일:줄: 글' 아래에 '//   인자 p <- 넘긴 식 : 선언 … : 배열 크기 …'.
+    근거 줄이 없거나, 크기를 알 수 없는 부르는 곳(선언을 찾지 못함, 값을 정하지 못함, 차원이 둘 이상, 넘긴 식이 배열 이름 하나가 아님)이
+    하나라도 있으면 None. 같은 이름의 인자를 가진 다른 함수의 근거는 쓰지 않는다(fn 을 읽지 못했으면 None)"""
+    if not fn:
+        return None
+    sizes, cur = [], ""
+    for line in (prompt or "").split("\n"):
+        mh = re.match(r"[ \t]*//[ \t]*이 함수\(([^)]*)\)를 부르는 곳", line)
+        if mh:
+            cur = mh.group(1).split("::")[-1].strip()           # 지금 읽는 근거가 어느 함수의 것인가
+            continue
+        m = re.match(r"[ \t]*//[ \t]+인자 %s <- (.*)$" % re.escape(name), line)
+        if not m or cur != fn:
+            continue
+        rest = m.group(1)
+        if " : 선언 " not in rest:
+            return None                                        # 넘긴 식의 선언을 찾지 못한 부르는 곳
+        if not re.match(r"^[A-Za-z_]\w*$", rest.split(" : 선언 ", 1)[0].strip()):
+            return None                                        # 넘긴 식이 배열 이름 하나가 아니다(buf + 4, &rec.name[2] 등): 남은 칸을 알 수 없다
+        decl, _sep, size_txt = rest.split(" : 선언 ", 1)[1].partition(" : 배열 크기 ")
+        dims = re.findall(r"\[([^\[\]]*)\]", decl)
+        if len(dims) != 1:
+            return None                                        # 배열이 아니거나 차원이 여럿: 넘긴 버퍼의 크기를 하나로 정하지 못한다
+        d0 = dims[0].strip()
+        mv = re.search(r"\[%s\] = (\d+)" % re.escape(dims[0]), size_txt) if not d0.isdigit() else None
+        if not d0.isdigit() and not mv:
+            return None
+        sizes.append(int(d0) if d0.isdigit() else int(mv.group(1)))
+    return min(sizes) if sizes else None
+
+
+def _gets_form_check(ctx, t, e):
+    """(0.22.1) gets 계열(gets, _getws, _getts)을 고친 블록이 그 규칙(R-T3-GETS-REMOVED)의 지침이 정한 꼴인지 본다. 걸리면 사유 목록, 아니면 [].
+    받는 꼴: 같은 인자의 X_s(이름, 크기). 이름은 이름 하나, 크기는 아래 둘 가운데 하나다.
+      - _countof(이름)(gets_s 는 sizeof(이름)도. char 배열에서는 값이 같다): 이름의 선언이 배열로 확인될 때(지역·파일 범위·멤버 배열.
+        함수 인자는 배열로 적혀 있어도 포인터라 받지 않는다)
+      - 숫자 N: 이름이 이 함수의 인자이고, 물음에 실린 부르는 곳 근거(0.19.1, 0.21.0)의 버퍼 크기가 모두 N 이상일 때.
+        이 수정에는 받는 쪽이 '부르는 곳이 그것뿐인지 확인한다'는 메모를 붙인다(전과 같다)
+      (가) 새로 쓴 gets_s·_getws_s·_getts_s 호출: 위 꼴이어야 한다. 보안 CRT 작업(R-T3-CRT-SECURE-REST 가 든 작업)의 gets_s 는
+           _secure_convert_check 가 근거와 함께 보므로 여기서는 그 밖의 작업만 본다.
+           전에는 그 밖의 작업에서 gets_s 를 검사에서 빼 두어 gets_s(buf, 4096), gets_s(buf, sizeof(다른 배열)) 같은 답을 받았다
+      (나) gets 규칙의 대상 줄을 덮은 블록: 없어진 gets 호출마다 같은 인자의 X_s 호출이 새로 있어야 한다.
+           fgets·scanf 같은 다른 함수로 바꾸거나 호출을 지운 답은 받지 않는다(크기와 동작이 같은지를 도구가 확인하지 못한다. fgets 는 줄바꿈을 남긴다).
+           사람이 방법을 정한 블록은 꼴을 따지지 않는다: 요청문 대상이 함께 걸린 블록, 재처리에서 사람의 코멘트를 붙여 다시 물은 작업
+    돌려준 사유는 다시 물을 때 모델에 그대로 준다. 한도까지 고쳐지지 않으면 그 대상은 수동 검토로 간다.
+    끄기: 설정 limits.gets_form=false 또는 환경변수 VUPDATE_GETS_FORM=0(0.22.0 까지의 동작. 권장하지 않는다. 옛 시험이 쓴다)"""
+    if os.environ.get("VUPDATE_GETS_FORM") == "0" or not ((getattr(ctx, "cfg", None) or {}).get("limits") or {}).get("gets_form", True):
+        return []
+    P = t.get("plan") or {}
+    aux, big = P.get("aux"), (P.get("big") or ())
+    old_b, old_a = _gets_calls(e["before"], _GETS_OLD_RE), _gets_calls(e["after"], _GETS_OLD_RE)
+    added = _gets_calls(e["after"], _GETS_NEW_RE)
+    for c in _gets_calls(e["before"], _GETS_NEW_RE):           # 원래 있던 보안 꼴 호출은 뺀다(새로 쓴 것만 본다)
+        if c in added:
+            added.remove(c)
+    if not added and not old_b:
+        return []                                              # gets 계열과 관계없는 블록
+    why = []
+    rest = any(str(g).startswith("- [R-T3-CRT-SECURE-REST]") for g in P.get("guidance") or [])   # 보안 CRT 작업: 그쪽 검사가 맡는다
+    for name, args in ([] if rest else added):                 # (가) 새로 쓴 보안 꼴 호출
+        if args is None or len(args) != 2:
+            why.append("%s: 인자는 (이름, 크기) 둘이어야 한다" % name)
+            continue
+        dest, size = args
+        if not re.match(r"^[A-Za-z_]\w*$", dest):
+            why.append("%s: 대상(%s)이 이름 하나가 아니다. 구조체의 필드나 포인터 식은 버퍼의 크기를 도구가 확인하지 못한다" % (name, dest[:30]))
+            continue
+        forms = [r"_countof\s*\(\s*%s\s*\)"] + ([r"sizeof\s*\(\s*%s\s*\)"] if name == "gets_s" else [])   # 넓은 글자·TCHAR 는 글자 수(_countof)만
+        by_name = any(re.match("^" + f % re.escape(dest) + "$", size) for f in forms)
+        if not by_name and not re.match(r"^\d+$", size):
+            why.append("%s: 크기 인자는 _countof(%s) 여야 한다(쓴 값: %s)" % (name, dest, size[:30]))
+            continue
+        if not aux:
+            why.append("보류(검사를 하지 못함): %s 의 선언을 찾을 재료가 없다" % dest)
+            continue
+        try:
+            r = lookup_decl(ctx, t["path"], aux["struct1"], e["start"], dest, big)
+        except Exception as ex:
+            why.append("보류(검사를 하지 못함): %s 의 선언을 찾다 실패(%s)" % (dest, type(ex).__name__))
+            continue
+        if by_name:                                            # _countof(이름): 이름이 배열이어야 한다
+            if not r or not r.get("is_array") or r.get("is_pointer") or r.get("certain") is False or r.get("kind") not in ("local", "global", "member"):
+                why.append("%s: 대상 %s 의 선언이 배열임을 확인하지 못했다(포인터나 함수 인자면 버퍼 크기의 근거가 없다)" % (name, dest))
+            continue
+        lim = _caller_buf_min(t.get("prompt"), dest, _head_fn_name(r.get("head"))) if (r and r.get("kind") == "param") else None   # 숫자 크기: 이 함수의 인자 + 부르는 곳 근거
+        if lim is None:
+            why.append("%s: 크기 인자(%s)가 버퍼의 크기 안이라는 근거가 없다. 대상(%s)이 배열이면 _countof(%s) 를 쓰고, 함수 인자(포인터)면 "
+                       "[참고]의 부르는 곳 근거에 버퍼 크기가 모두 있을 때만 그 크기 이하의 숫자를 쓴다" % (name, size, dest, dest))
+        elif int(size) > lim:
+            why.append("%s: 크기 인자(%s)가 부르는 곳이 넘긴 버퍼의 크기(%d)보다 크다" % (name, size, lim))
+    mem = P.get("members") or []
+    human = "[재처리: 사람의 코멘트]" in str(t.get("prompt") or "")   # 사람이 방법을 적어 다시 물은 작업: 꼴은 그 코멘트를 따른다
+    if mem and t.get("ls1") and not human:                     # (나) gets 규칙의 대상 줄을 덮은 블록
+        te = _trim_edit(e) or e
+        ls1 = t["ls1"]
+        l1, l2 = bisect.bisect_right(ls1, te["start"]), bisect.bisect_right(ls1, max(te["start"], te["end"] - 1))
+        cov = [i for l, i in mem if l1 <= l <= l2]
+        is_req = lambda i: str(i["rule_id"] or "").startswith("ASK-") or (hasattr(i, "keys") and "source" in i.keys() and i["source"] == "request")
+        if any(str(i["rule_id"] or "") == _GETS_RULE for i in cov) and not any(is_req(i) for i in cov):
+            gone = list(old_b)
+            for c in old_a:                                    # 그대로 남은 호출은 '없어진 것'이 아니다
+                if c in gone:
+                    gone.remove(c)
+            pool = list(added)
+            for name, args in gone:
+                a0 = (args or [""])[0]
+                hit = next((c for c in pool if c[0] == _GETS_PAIR[name] and c[1] and c[1][0] == a0), None)
+                if hit is None:
+                    why.append("%s(%s) 호출을 지침의 꼴이 아닌 것으로 바꿨거나 지웠다. %s(%s, _countof(%s)) 로만 바꾼다(fgets·scanf 같은 다른 함수로 바꾸지 않는다)"
+                               % (name, a0[:30], _GETS_PAIR[name], a0[:30], a0[:30]))
+                else:
+                    pool.remove(hit)
+    if not why:
+        return []
+    why = list(OrderedDict.fromkeys(why))                      # 같은 사유는 한 번만
+    if all(w.startswith("보류(") for w in why):                 # 검사를 하지 못한 것뿐: 보류(다시 묻지 않는다)
+        return ["; ".join(why[:4])]
+    return ["gets 계열을 고친 꼴을 받을 수 없다: %s. 인자가 이 조각에 선언이 보이는 배열 이름 하나일 때만 gets_s(이름, _countof(이름)) 꼴로 바꾸고, "
+            "그 꼴로 쓸 수 없으면 고치지 않고 HOLD: 사유 를 쓴다" % "; ".join(why[:4])]
+
+
 def _code_norm(x):
     """(0.21.0) 견주기용 코드 글: 주석과 줄 이음을 지우고, 문자열·글자 상수 밖의 공백을 없앤다(상수 안의 글은 그대로)"""
     parts = re.split(r'("(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\')', _arg_clean(x or ""))
@@ -24284,6 +24531,26 @@ def _scrt_unconvert(text):
 
 
 _DEL_OK_RE = re.compile(r"지운다|지우고|지움|지워|삭제|제거|없앤다|없애|뺀다|빼고|remove|delete", re.I)
+
+
+def _del_ok_text(t, cov):
+    """(0.22.1) '지우라는 지침인가'를 볼 글. 덮인 대상(cov)의 규칙 지침 본문, 공통 지침, 덮인 컴파일 오류의 안내.
+    지침 줄은 '- [규칙 ID] 제목: 본문' 꼴이다. 전에는 줄 전체에서 삭제 낱말을 찾아 규칙 ID R-T3-GETS-REMOVED 의 REMOVE 가 걸렸고,
+    그 규칙의 대상 줄(gets 호출)을 지우기만 한 답이 받아들여졌다. 규칙 ID 와 제목은 빼고, 덮이지 않은 다른 대상의 지침도 뺀다"""
+    P = t.get("plan") or {}
+    head = lambda i: "- [%s] %s: " % (i["rule_id"], i["title"])  # 지침 줄의 머리(plan_tasks 가 붙인 꼴)
+    all_heads = {head(i) for _l, i in P.get("members") or []}   # 이 작업의 대상들이 가진 지침 줄의 머리
+    cov_heads = {head(i) for i in cov}                          # 이 블록이 덮은 대상의 머리
+    parts = []
+    for g in P.get("guidance") or []:
+        g = str(g)
+        h = next((x for x in all_heads if g.startswith(x)), None)
+        if h is None:
+            parts.append(re.sub(r"^- \[[^\]]*\]\s*", "- ", g))  # 공통 지침(가까운 줄 안내, 요청 파일의 공통 조건). 머리가 맞지 않는 줄도 [규칙 ID] 표지는 뺀다
+        elif h in cov_heads:
+            parts.append(g[len(h):])                           # 덮인 대상의 지침: 본문만
+    parts += [str(i["detail"] or "") for i in cov if str(i["rule_id"] or "") == "R-T3-BUILD-ERR"]   # 컴파일 오류의 안내(고치는 방법)
+    return " ".join(parts)
 
 
 def _be_same_fn(t, edits, missed):
@@ -24334,8 +24601,7 @@ def _scope_check(ctx, t, e):
         return []
     if cov and not any(is_req(i) for i in cov) \
             and not mask_preprocessor(mask_code(te["after"])[0]).strip() and mask_preprocessor(mask_code(te["before"])[0]).strip():
-        txt = " ".join(str(g) for g in P.get("guidance") or []) + " " + " ".join(str(i["detail"] or "") for i in cov if rid(i) == "R-T3-BUILD-ERR")
-        if not _DEL_OK_RE.search(txt):
+        if not _DEL_OK_RE.search(_del_ok_text(t, cov)):        # (0.22.1) 규칙 ID·제목이 아니라 덮인 대상의 지침 본문에서만 찾는다
             return ["대상 줄의 코드를 지우기만 했다(주석 처리 포함). 지침은 고쳐 쓰는 것이다: 같은 동작의 새 꼴로 바꾸고, 지워야만 풀리면 지우지 말고 HOLD: 사유 를 쓴다"]
     def side_rule(i):                                          # (다)를 볼 이슈인가: 규칙 이슈(컴파일 오류 제외)와, 이름·호출을 바꾸는 단순한 요청문 이슈
         if rid(i) == "R-T3-BUILD-ERR":
@@ -30283,8 +30549,8 @@ def _handle_response_core(ctx, t, ok, content, kind=""):
                                      "'NO_CHANGE: 이미 요청대로인 까닭' 한 줄을, 근거가 없어 고칠 수 없으면 'HOLD: 사유' 한 줄을 쓴다.")
                     return "재요청", "요청 대상에 사유 없는 NO_CHANGE: 요청을 이뤘는지 다시 물음"
                 for i in req:
-                    if why:
-                        st.x("UPDATE issues SET status='skipped', note=? WHERE id=?", (("sLLM 이 고치지 않음(이미 요청대로: %s)" % why)[:600], i["id"]))
+                    if why:                                    # (0.22.1) 까닭이 있어도 건너뜀으로 두지 않는다: 요청이 이뤄졌는지 도구가 확인하지 못했다(수동 검토)
+                        st.x("UPDATE issues SET status='manual', note=? WHERE id=?", ((_REQ_NOCHG_NOTE % why)[:600], i["id"]))
                     else:
                         st.x("UPDATE issues SET status='manual', note=? WHERE id=?",
                              ("요청 미충족: sLLM 이 두 번 모두 사유 없이 고치지 않음(NO_CHANGE). 요청이 이 줄에 맞는지 사람이 확인해야 함", i["id"]))
@@ -30362,8 +30628,8 @@ def _handle_response_core(ctx, t, ok, content, kind=""):
     dropped, kept, ovl = [], [], []
     for e in edits:                               # (0.10.3) 보안 함수의 크기 인자와 바꾼 꼴: 걸린 블록만 뺀다
         try:
-            why = _api_arg_check(t, [e], ctx.env) or (_sizeof_pointer_check(ctx, t, [e]) + _secure_convert_check(ctx, t, [e])) \
-                or _fail_check(t, e) or _scope_check(ctx, t, e) or _stub_delete_check(ctx, t, e)   # (0.15.3) 명세 먼저, (0.15.5) 요청 작업의 실패 처리, (0.21.0) 지침의 범위, (0.21.2) 로컬 삭제 후보
+            why = _api_arg_check(t, [e], ctx.env) or (_sizeof_pointer_check(ctx, t, [e]) + _secure_convert_check(ctx, t, [e]) + _gets_form_check(ctx, t, e) + _buf_size_check(ctx, t, e)) \
+                or _fail_check(t, e) or _scope_check(ctx, t, e) or _stub_delete_check(ctx, t, e)   # (0.15.3) 명세 먼저, (0.15.5) 요청 작업의 실패 처리, (0.21.0) 지침의 범위, (0.21.2) 로컬 삭제 후보, (0.22.1) gets 계열의 꼴·버퍼보다 큰 크기
         except Exception as ex:                   # (0.14.3) 검사를 하지 못한 것은 '사유 없음'이 아니라 보류다
             LOG6.warn("%s: 보안 함수 검사를 하지 못함(%s: %s). 이 수정은 받지 않습니다" % (t["path"], type(ex).__name__, ex))
             why = ["보류(검사를 하지 못함): 보안 함수 검사에서 %s" % type(ex).__name__]
@@ -32340,6 +32606,7 @@ _HOLD_GROUPS = (                                               # (갈래, 뜻, �
     ("도구 판정 보류(안전성 미입증)", "바꿔도 동작이 같다는 것을 도구가 증명하지 못함(버퍼·입력 길이 미확인 등)", "그대로 둔다. 바꾸려면 메모의 근거를 보고 사람이 판단"),
     ("모델 보류: 근거 부족", "sLLM 이 크기·정의 등 근거가 모자라 고치지 않음(근거 찾기 결과는 메모에)", "메모를 보고 사람이 판단"),
     ("모델 보류: 작업 범위 밖 수정 필요", "sLLM 이 헤더·선언 등 조각 밖을 고쳐야 풀린다고 봄", "해당 선언을 사람이 고침"),
+    ("sLLM 호출 실패(답을 받지 못함)", "서버 오류·연결 끊김·형식이 아닌 응답으로 sLLM 의 답을 받지 못함(수정을 받아 기각한 것이 아니다)", "서버를 확인한 뒤 retry_list.md 로 다시 처리(종료 코드 4)"),   # (0.22.1)
     ("sLLM 응답에 수정 블록 없음(형식 오류)", "sLLM 이 수정 블록·NO_CHANGE·HOLD 없이 답해 재시도 한도를 넘음(블록을 받지 못함)", "retry_list.md 로 다시 처리하거나 직접 고침"),   # (0.20.4)
     ("sLLM 수정을 받았으나 기각(검사 기각·실패)", "sLLM 이 수정을 냈으나 받는 쪽 검사가 기각했거나 재시도 한도를 넘음", "retry_list.md 로 다시 처리하거나 직접 고침"),
     ("sLLM 이 고치지 않음(NO_CHANGE·답에 없음)", "sLLM 이 고칠 필요가 없다고 답했거나, 답에 이 대상의 수정·사유가 없었다(다른 대상만 답함, 줄의 다른 곳만 고침)", "맞는지 확인"),   # (0.21.0)
@@ -32348,6 +32615,40 @@ _HOLD_GROUPS = (                                               # (갈래, 뜻, �
     ("토큰 한도로 보내지 못함", "한 요청에 담을 수 없었다", "범위를 좁혀 다시 실행"),
     ("그 밖", "위 갈래에 들지 않음", "manual_review.md 의 사유를 본다"),
 )
+
+
+_CALL_FAIL_SQL = "(note LIKE '%호출 실패:%' OR note LIKE 'sLLM 서버 호출 실패%')"   # (0.22.1) 호출 실패로 남은 이슈의 메모(_call_fail_note 와 같은 조건)
+
+
+def _call_fail_note(note):
+    """(0.22.1) 메모가 'sLLM 호출 실패로 답을 받지 못함'인가. 수정 작업의 마지막 시도가 호출 실패(서버 오류, 연결 끊김, 형식이 아닌 응답)였거나,
+    연속 실패로 보내지 않은 남은 작업, 요청문의 의미 분석 호출이 실패한 것이다. 서버가 요청을 거절한 것(400 등, 다시 보내도 같다)은 아니다"""
+    n = note or ""
+    return "호출 실패:" in n or n.startswith("sLLM 서버 호출 실패")
+
+
+def _call_fail_count(ctx):
+    """(0.22.1) sLLM 호출 실패로 답을 받지 못해 수동 검토에 남은 이슈의 수. 종료 코드 4 와 요약의 할 일이 이 수를 쓴다.
+    재처리 목록에서 사람이 '확인함'으로 둔 주제의 이슈는 세지 않는다(다시 보내지 않기로 한 것이다. 세면 종료 코드가 계속 4 로 남는다)"""
+    st = ctx.store
+    confirmed = set(st.get_meta("retry_confirmed", []) or [])
+    n = 0
+    for r in st.q("SELECT id, source, rule_id, path, line, llm, title, status, note FROM issues WHERE status='manual' AND tier!='T0' AND " + _CALL_FAIL_SQL):
+        cat = _retry_classify(r) if confirmed else None        # 재처리 목록의 주제 키(_retry_topics 와 같은 방식)
+        if cat and json.dumps(_retry_topic_key(r, cat), ensure_ascii=False) in confirmed:
+            continue
+        n += 1
+    return n
+
+
+def _bk_used_unfixed(ctx):
+    """(0.22.1) 이름이 백업 같아 탐지·수정하지 않았지만 쓰이고 있는 소스 [(경로, 쓰이는 까닭)]. 프로젝트 파일이 참조하거나 소스가 include 하는 파일이다.
+    0.15.2 의 정책(읽기 전용 의존성: 컴파일과 분석에만 쓰고 고치지 않는다)은 그대로다. 고치지 않았다는 사실을 요약의 할 일과 종료 코드 1 로 알린다
+    (전에는 manifest.csv 와 backup_excluded.md 에만 있고 종료 코드 0 이었다)"""
+    st = ctx.store
+    why = {k[0]: k[2] for k in ((st.get_meta("backup_stat", None) or {}).get("kept") or []) if len(k) >= 3}
+    return [(r["path"], why.get(r["path"], "")) for r in
+            st.q("SELECT path FROM files WHERE kind='source' AND status='범위제외' AND note LIKE '의존성(읽기 전용)%' ORDER BY path")]
 
 
 def _hold_group(row):
@@ -32362,6 +32663,7 @@ def _hold_group(row):
         n.startswith(("보류(안전성 미입증)", "보류(검사를 하지 못함)", "sLLM 수정 실패: 보류(")) and "모델 판단" not in n,
         "보류(근거 부족, 모델 판단)" in n,
         "작업 범위 밖 수정 필요" in n,
+        _call_fail_note(n),                                     # (0.22.1) 호출 실패(전에는 '수정을 받았으나 기각'에 섞였다)
         _BLK_NONE in n or ("형식 오류" in n and "sLLM 수정 실패" in n),   # (0.20.4) 블록을 처음부터 받지 못함
         any(x in n for x in ("sLLM 수정 실패", "sLLM 의 수정을 받지 않음", "수정 블록", "제안을 받지 않았다", "재요청 한도")),
         "sLLM 이 고치지 않음" in n or "NO_CHANGE" in n or "요청 미충족" in n or "이 대상의 수정·사유 없음" in n or "이 지점은 고쳐지지 않았다" in n,   # (0.21.0) 답에 이 대상이 빠진 것, 고침으로 적혔으나 그대로인 것
@@ -32396,6 +32698,7 @@ def _summary_data(ctx):
             "settled": one("SELECT COUNT(*) FROM issues WHERE status='absorbed' OR (status='skipped' AND note LIKE '설정으로 해결%')"),
             "holds": rows, "groups": groups, "build_err": be, "wait": one("SELECT COUNT(*) FROM issues WHERE status='pending'"),
             "rej": one("SELECT COUNT(*) FROM issues WHERE source='request' AND note LIKE '요청 기각(%'"),
+            "callfail": _call_fail_count(ctx), "bk_used": _bk_used_unfixed(ctx),   # (0.22.1) 호출 실패로 남은 곳, 쓰이는데 고치지 않은 백업 이름 파일
             "done": st.get_meta("stages_done", []) or [], "grade": getattr(ctx, "grade", "")}
 
 
@@ -32410,6 +32713,8 @@ def _summary_glance(ctx, D):
         prog += " (탐지만)"
     if D["wait"]:
         prog += " — **대기 %d곳 남음(끝나지 않은 실행)**" % D["wait"]
+    if D["callfail"]:                                          # (0.22.1)
+        prog += " — **sLLM 호출 실패 %d곳(답을 받지 못함)**" % D["callfail"]
     comp = ("컴파일 검사 불가 환경(정적 검사만)" if D["grade"] != "나" else
             "통과 %d / **새 오류 남음 %d** / 미수행 %d / 검사 안 함 %d" % (v["ok"], len(v["bad"]), v["skip"], v["none"]))
     rows = [("진행", prog),
@@ -32423,9 +32728,13 @@ def _summary_glance(ctx, D):
              ("설정으로 해결(코드 그대로)", "%d곳 — project_settings.md 적용 필요" % D["settled"])]
     if D["rej"]:
         rows.append(("사용자 요청 기각", "%d곳" % D["rej"]))
+    if D["bk_used"]:                                           # (0.22.1) 빌드에 쓰이는데 도구가 보지 않은 파일
+        rows.append(("쓰이는데 고치지 않은 파일(백업 이름)", "%d개 — 탐지·수정하지 않음" % len(D["bk_used"])))
     todo = []
     if D["wait"]:
         todo.append("끝나지 않은 실행: 대기 %d곳 → `retry_list.md` 의 F1 로 다시 보냄" % D["wait"])
+    if D["callfail"]:                                          # (0.22.1) 서버 문제로 답을 받지 못한 곳: 수동 검토가 아니라 다시 보낼 것
+        todo.append("sLLM 호출 실패로 답을 받지 못한 곳 %d곳 → 서버를 확인한 뒤 `retry_list.md` 에서 골라 `--retry` 로 다시 보냄" % D["callfail"])
     if v["bad"]:
         todo.append("새 컴파일 오류가 남은 파일 %d개: %s → `build_errors.md`" % (len(v["bad"]), ", ".join(v["bad"][:5])))
     if be and sum(n for k, n in be.items() if k != "fixed"):
@@ -32437,6 +32746,10 @@ def _summary_glance(ctx, D):
         todo.append("적용했지만 확인할 수정 %d건 → `report.md` 7절, `diff/`" % D["review"])
     if D["settled"]:
         todo.append("프로젝트 설정 적용 → `project_settings.md`")
+    if D["bk_used"]:                                           # (0.22.1)
+        todo.append("이름이 백업 같아 탐지·수정하지 않았지만 프로젝트가 참조하거나 소스가 include 하는 파일 %d개: %s%s → `backup_excluded.md`. "
+                    "도구가 보지 않은 파일이므로 새 환경에서 사람이 확인한다(도구로 처리하려면 이름에서 백업 표시를 떼고 다시 실행)"
+                    % (len(D["bk_used"]), ", ".join(x[0] for x in D["bk_used"][:5]), " 외" if len(D["bk_used"]) > 5 else ""))
     if D["holds"]:
         todo.append("보류·수동 검토 %d곳을 갈래별로 확인 → `summary.md` 의 갈래 표, `manual_review.md`" % len(D["holds"]))
     return rows, todo
@@ -32618,7 +32931,8 @@ def s9_report(ctx):
         opt_lines.append("백업으로 보이는 파일 %d개(소스 %d개)도 그대로 처리했다" % (bks["seen"], bks.get("seen_source", 0)))
     elif bks.get("files") or bks.get("kept"):
         opt_lines.append("백업으로 보이는 파일 %d개(소스 %d개, 폴더 %d곳 포함)를 처리 대상에서 뺐다(기본). 읽지 않았으므로 탐지와 수정, 구조 분석에 "
-                         "들지 않는다. 이름은 백업 같지만 쓰이고 있어 처리한 파일 %d개. 목록과 까닭: `backup_excluded.md`. 잘못 뺐으면 그 파일·폴더의 이름을 바꾼다"
+                         "들지 않는다. 이름은 백업 같지만 쓰이고 있어 읽기 전용 의존성으로 둔 파일 %d개(컴파일과 분석에만 쓰고 탐지·수정하지 않음. 사람이 확인). "
+                         "목록과 까닭: `backup_excluded.md`. 잘못 뺐으면 그 파일·폴더의 이름을 바꾼다"
                          % (bks["files"], bks["source"], len(bks.get("dirs") or []), len(bks.get("kept") or [])))
     opt_lines.append("환경 호환성 항목의 처리 깊이(--compat-llm): %d단계. %s" % (compat_level(ctx), {
         1: "기계적 변경만 했다(기본). 규칙의 수정과 설정 처리까지다",
@@ -32960,7 +33274,8 @@ def _retry_list_text(ctx, topics):
          "- 실행: `%s`" % ctx.run_dir,
          "- 쓰는 법: 다시 할 주제의 `- 다시:` 뒤에 `예` 를 적는다. 사람이 확인을 마쳐 다음 목록에서 뺄 주제는 `확인함`. 비워 두면 하지 않는다.",
          "- 코멘트는 자연어로 %d자까지 적는다. 그 주제의 실패한 곳을 다시 물을 때 sLLM 에 그대로 전한다(지난번 실패 사유도 함께 간다)." % RETRY_COMMENT_MAX,
-         "- F5(요청을 이해하지 못함)는 코멘트가 곧 바꾼 요청문이다. 코멘트가 없으면 다시 하지 않는다.",
+         "- F5(요청을 이해하지 못함)는 코멘트가 곧 바꾼 요청문이다. 코멘트가 없으면 다시 하지 않는다"
+         "(사유가 '의미 분석 호출 실패'인 주제는 서버 문제였으므로 코멘트 없이 `예` 만 적어도 같은 요청문으로 다시 분석한다).",
          "- 다시 물을 때 코드 조각은 이 실행에서 고친 뒤의 모습이다(이미 고친 줄은 그대로 두고 실패한 곳만 고치게 한다). "
          "다시 물은 답이 실패하면 이 실행의 결과가 그대로 남는다.",
          "- `- diff 함께:` 를 `예` 로 하면 그 조각에서 이미 바꾼 줄(전→후)도 참고로 함께 보낸다. `아니오`(기본)는 고친 뒤의 코드만 보낸다. F5 에는 쓰지 않는다.",
@@ -33108,8 +33423,11 @@ def _retry_open_base(base, list_path):
             LOGR.warn("%s: 구조 분석이 필요한 요청이라 재처리로 할 수 없어 다시 하지 않습니다. 요청문을 고쳐 새로 실행하세요" % t["id"])
             v = "no"
         if v == "yes" and "F5" in t["cats"] and not c:
-            LOGR.warn("%s(F5 요청을 이해하지 못함): 코멘트(바꾼 요청문)가 없어 다시 하지 않습니다. 같은 요청문은 같은 결과가 납니다" % t["id"])
-            v = "no"
+            if t["sites"] and all(_call_fail_note(x.get("note")) for x in t["sites"]):   # (0.22.1) 요청문이 아니라 분석 호출이 실패했던 것(서버 오류): 같은 요청문으로 다시 분석한다
+                LOGR.info("%s(F5): 지난번에 요청문의 분석 호출이 실패한 주제라, 코멘트 없이 같은 요청문으로 다시 분석합니다" % t["id"])
+            else:
+                LOGR.warn("%s(F5 요청을 이해하지 못함): 코멘트(바꾼 요청문)가 없어 다시 하지 않습니다. 같은 요청문은 같은 결과가 납니다" % t["id"])
+                v = "no"
         (sel if v == "yes" else conf if v == "confirm" else []).append(t)
     if not sel and not conf:
         raise UserInputError("재처리 목록에서 '- 다시: 예' 나 '확인함' 으로 고른 주제가 없습니다: %s" % lp)
@@ -33242,7 +33560,9 @@ def _retry_prepare(ctx, ri):
         if "F5" in t["cats"]:
             aid = json.loads(t["key"])[1]
             for a in ctx.request.get("asks_raw") or []:
-                if a["id"] == aid:
+                if a["id"] == aid and not t["comment"]:        # (0.22.1) 분석 호출이 실패했던 요청: 요청문은 그대로 둔다
+                    LOGR.info("%s: 요청 %s 를 같은 요청문으로 다시 분석합니다(지난번은 분석 호출 실패): %s" % (t["id"], aid, a["text"][:120]))
+                elif a["id"] == aid:
                     a.setdefault("text_before", a["text"])
                     a["text"] = t["comment"]
                     LOGR.info("%s: 요청 %s 를 바꾼 요청문으로 다시 분석합니다: %s" % (t["id"], aid, t["comment"][:120]))
@@ -33887,9 +34207,27 @@ def run_pipeline(ctx, plan):
         LOGM.warn("sLLM 에 보내지 못한 이슈 %d건이 대기로 남았습니다. 지금의 결과는 받은 응답까지만 반영한 것입니다. "
                   "retry_list.md 의 F1 에서 골라 --retry \"%s\" 로 보냅니다" % (n_pending, ctx.run_dir))
         return EXIT_PENDING
+    try:
+        n_callfail = _call_fail_count(ctx)                     # (0.22.1) 서버 오류·연결 끊김으로 답을 받지 못한 이슈
+    except Exception:
+        n_callfail = 0
+    if n_callfail:                                             # 수동 검토(1)와 구별한다: 사람이 고칠 것이 아니라 서버를 확인하고 다시 보낼 것이다
+        LOGM.warn("sLLM 호출 실패로 답을 받지 못한 이슈 %d건이 남았습니다(서버 오류, 연결 끊김, 형식이 아닌 응답). 지금의 결과는 받은 응답까지만 반영한 것입니다. "
+                  "서버를 확인한 뒤(vupdate llmcheck) retry_list.md 에서 골라 --retry \"%s\" 로 다시 보냅니다(종료 코드 4)" % (n_callfail, ctx.run_dir))
+        return EXIT_PENDING
     if n_unv:
         LOGM.warn("컴파일 검사를 다 하지 못한 변경 파일 %d개(검증 수준 L2). 완료가 아니라 확인 필요로 끝냅니다. 파일과 사유는 report.md 2절" % n_unv)
-    return EXIT_REVIEW if (n_manual or n_unv) else EXIT_OK
+    try:
+        n_review = st.one("SELECT COUNT(*) FROM edits WHERE status IN ('verified','static_ok') AND review=1") or 0   # (0.22.1) 요약의 '적용했지만 확인할 수정'과 같은 수
+        bk_used = _bk_used_unfixed(ctx)                        # (0.22.1) 쓰이는데 고치지 않은 백업 이름 파일
+    except Exception:
+        n_review, bk_used = 0, []
+    if n_review:
+        LOGM.warn("적용했지만 사람이 확인할 수정 %d건이 있어 확인 필요(종료 코드 1)로 끝냅니다. 목록은 report.md 7절, 내용은 diff/" % n_review)
+    if bk_used:
+        LOGM.warn("이름이 백업 같아 탐지·수정하지 않았지만 쓰이고 있는 파일 %d개가 있어 확인 필요(종료 코드 1)로 끝냅니다(예: %s). 목록은 backup_excluded.md"
+                  % (len(bk_used), bk_used[0][0]))
+    return EXIT_REVIEW if (n_manual or n_unv or n_review or bk_used) else EXIT_OK
 
 
 # ============================================================================
@@ -34832,8 +35170,10 @@ def cmd_llmcheck(args):
 # ============================================================================
 # [M11 명령줄]  run / preflight / status / rules / selftest (llmcheck, compile-check 는 M12)
 # 목적: 사용자가 부르는 진입점. 인자를 검증해 실행 문맥(ctx)을 만들고 실행기를 부른다.
-# 종료 코드: 0 완료(수동 검토 없음) / 1 완료(수동 검토 있음) / 2 단계 실패 / 3 입력 오류
-#            4 sLLM 에 보내지 못한 작업이 대기로 남음(호출 예산, 서버 한도). retry_list.md 에서 골라 run --retry 로 보낸다
+# 종료 코드: 0 완료(사람이 확인할 것 없음) / 1 완료(확인 필요: 수동 검토, 적용했지만 확인할 수정, 컴파일 검사 미수행, 고치지 않은 쓰이는 백업 이름 파일)
+#            2 단계 실패 / 3 입력 오류
+#            4 sLLM 의 답을 받지 못한 작업이 남음(보내지 못함: 호출 예산·서버 한도 / 호출 실패: 서버 오류·연결 끊김). retry_list.md 에서 골라 run --retry 로 보낸다
+#            5 설정(config/include_dirs.json) 검토 후 재실행(--compile-check)
 # ============================================================================
 LOGA = Log("M11.명령줄")
 
@@ -35445,7 +35785,7 @@ def _selftest_busy_trunc(work, check):
     wp = os.path.join(ctx.run_dir, "out", "changed", "Src", "Many.cpp")
     txt = read_bytes(wp).decode("cp949") if os.path.isfile(wp) else ""
     fixed = txt.count("SetWindowLongPtr(h, GWLP_USERDATA, (LONG_PTR)p[")
-    check("과부하 응답(429) 2회 뒤에 기다렸다 다시 보내 성공함", srv.n_busy == 2 and code == EXIT_OK and fixed == 12)
+    check("과부하 응답(429) 2회 뒤에 기다렸다 다시 보내 성공함", srv.n_busy == 2 and code == EXIT_REVIEW and fixed == 12)   # (0.22.1) sLLM 수정은 '확인할 수정'이라 끝난 실행의 종료 코드는 1
     check("잘린 응답: 같은 요청을 반복하지 않고 수정 지점을 나눠 다시 보내 12곳을 모두 고침",
           n_trunc == 1 and n_done >= 2 and fixed == 12 and len(set(srv.seen)) == len(srv.seen))
 

@@ -21,6 +21,7 @@ sys.path.insert(0, vdir)
 import vupdate as V
 import vtest_shim  # noqa: F401  (0.15.0) --out 을 시험 전용 환경변수로
 os.environ["VUPDATE_PREJUDGE"] = "0"   # (0.14.6) 이 시험은 sLLM 에 보낸 보안 함수 줄을 받는 쪽 검사가 판정하는 것을 본다(미리 판정은 test_v144·v146)
+NEW221 = tuple(int(x) for x in V.VERSION.split(".")[:3]) >= (0, 22, 1)   # (0.22.1) 종료 코드 1 의 뜻이 넓어지고(확인할 수정, 쓰이는 백업 이름 파일), 요청 대상의 미수정은 수동 검토, gets 는 지침의 꼴만 받는다
 
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
@@ -504,8 +505,8 @@ check("요청문(찾기): 낱말이 낱말 단위로 든 호출 이름을 고르
 check("요청문(수정): 의도별로 대상을 찾아 고치고, 조건 의도는 모든 수정 요청에 붙음",
       "Catalog(a + 1);" in src and "void Catalog(int n);" in src and "사용자 요청: Catalog 호출의 인자에 1을 더한다" in e_prompt
       and "[공통 요청]" in e_prompt and "주석은 바꾸지 않는다" in e_prompt and "WriteLog2" not in src)
-check("요청문: 모델이 고칠 필요가 없다고 본 줄(선언)은 수동 검토로 올리지 않음(종료 코드 0)",
-      code == 0 and "Catalog" not in out_of(os.path.join(work, "s2"), "manual_review.md"))
+check("요청문: 대상이 아닌 줄(선언)은 수동 검토로 올리지 않음(종료 코드는 0.22.1 부터 1: 받은 sLLM 수정이 '확인할 수정'이다. 그 앞은 0)",
+      code == (1 if NEW221 else 0) and "Catalog" not in out_of(os.path.join(work, "s2"), "manual_review.md"))
 
 # (0.15.0) 호출 예산(--max-calls) 대신 서버가 바쁜 것으로 수정 요청을 대기로 남긴다
 m = ask_mock([intent("modify", "Catalog 호출의 인자에 1을 더한다", names=["Catalog"], construct="call")],
@@ -522,7 +523,7 @@ m0.close()
 m.close()
 n_an = sum(1 for p in m0.prompts if is_analysis(p))
 check("요청문과 대기: 수정 요청이 대기로 남으면 종료 코드 4, 재처리하면 분석 결과를 다시 묻지 않고 남은 수정 요청만 보냄",
-      code1 == 4 and code2 == 0 and n_an == 1 and "Catalog(a + 1);" in out_of(os.path.join(work, "s2r"), "changed", "Src", "Svc.cpp"))
+      code1 == 4 and code2 == (1 if NEW221 else 0) and n_an == 1 and "Catalog(a + 1);" in out_of(os.path.join(work, "s2r"), "changed", "Src", "Svc.cpp"))   # (0.22.1) 끝난 재처리는 확인할 수정이 있어 1
 
 m = ask_mock([intent("modify", "if 문의 조건식을 괄호로 한 번 더 감싼다", construct="if")])
 code, text = cli(*BASE, "--package", pkg, "--llm-endpoint", m.url, "--ask", "모든 if 문의 조건식을 괄호로 한 번 더 감싸 줘", "--out", os.path.join(work, "s2c"))

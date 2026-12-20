@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 vdir, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 sys.path.insert(0, vdir)
 import vupdate as V
+NEW221 = tuple(int(x) for x in V.VERSION.split(".")[:3]) >= (0, 22, 1)   # (0.22.1) 종료 코드 1 의 뜻이 넓어지고(확인할 수정, 쓰이는 백업 이름 파일), 요청 대상의 미수정은 수동 검토, gets 는 지침의 꼴만 받는다
 import vtest_shim  # noqa: F401  (0.15.0) 옛 시험은 옛 기본값으로
 
 shutil.rmtree(work, ignore_errors=True)
@@ -496,8 +497,12 @@ f, cnt = ask_ans("NO_CHANGE: 이미 앞줄에서 p 를 검사한다")
 m = Mock(f)
 re2 = run("e2", make_pkg("V146E", (("Src/E.cpp", SRC_E),)), m, ask=["WriteLog 를 부르기 전에 NULL 검사를 넣어 줘"])
 m.close()
-check("B4 두 번째 답에 까닭이 있으면(NO_CHANGE: 까닭) 그 까닭과 함께 '고치지 않음'으로 받음",
-      any(x[2] == "skipped" and "이미 요청대로: 이미 앞줄에서 p 를 검사한다" in (x[3] or "") for x in issues_of(re2)))
+if NEW221:                                             # (0.22.1) 까닭이 있어도 건너뜀이 아니라 수동 검토(요청이 이뤄졌는지 도구가 확인하지 못했다)
+    check("B4 두 번째 답에 까닭이 있으면(NO_CHANGE: 까닭) 그 까닭과 함께 수동 검토에 올림(맞는지 사람이 확인)",
+          any(x[2] == "manual" and "sLLM 이 고치지 않음(NO_CHANGE. 모델의 까닭: 이미 앞줄에서 p 를 검사한다)" in (x[3] or "") for x in issues_of(re2)))
+else:
+    check("B4 두 번째 답에 까닭이 있으면(NO_CHANGE: 까닭) 그 까닭과 함께 '고치지 않음'으로 받음",
+          any(x[2] == "skipped" and "이미 요청대로: 이미 앞줄에서 p 를 검사한다" in (x[3] or "") for x in issues_of(re2)))
 
 # ---------------------------------------------------------------- 로그 이름과 호출 목록
 logs = sorted(os.path.basename(x) for x in glob.glob(os.path.join(rd_["run"], "logs", "llm", "task*_prompt.txt")))
