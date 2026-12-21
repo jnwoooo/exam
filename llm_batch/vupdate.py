@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.22.1"
+VERSION = "0.22.2"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -8957,17 +8957,20 @@ def resolve_project_includes(ctx, projects):
                         break
                 else:
                     raws.append(("\0못 읽음:" + sh, ""))
-            rel, ab, skip = [], [], []
+            rel, ab, skip, imap = [], [], [], []               # (0.22.2) imap: 적힌 글마다의 결과(설정 파일의 '원본 설정' 줄이 쓴다)
             for raw, this_dir in raws:
                 if raw.startswith("\0"):
                     skip.append((raw[1:], "속성 시트를 읽지 못함"))
+                    imap.append({"raw": raw[1:].replace("못 읽음:", "", 1), "src": "속성 시트", "rel": [], "abs": [], "why": "속성 시트를 읽지 못함"})
                     continue
                 rr, aa, why = _inc_expand(ctx, raw, pdir, slns, macros, this_dir)
                 if why:
                     skip.append((raw.strip(), why))
+                imap.append({"raw": raw.strip(), "src": "프로젝트" if this_dir is None else "속성 시트", "rel": list(rr), "abs": list(aa), "why": why})
                 rel += [x for x in rr if x not in rel]
                 ab += [x for x in aa if x not in ab]
             c["inc_rel"], c["inc_abs"], c["inc_skip"], c["sln_dirs"] = rel, ab, skip, slns
+            c["inc_map"] = imap                                # (0.22.2) [{"raw": 적힌 글, "src": 프로젝트·속성 시트·IncludePath, "rel", "abs", "why"}]
             c["inc_own"] = list(rel)                           # (0.15.4) 이 구성만의 폴더(헤더 자동 추가가 구성마다 실제 경로를 본다)
             c["inc_own_abs"] = list(ab)                        # (0.20.4) 이 구성만의 밖 폴더(IncludePath 를 이 다음에 둔다)
             _cfg_sheet_props(ctx, c, pdir, slns, macros)       # (0.20.4) 구조체 정렬과 IncludePath(프로젝트 값 > 시트 값)
@@ -9020,6 +9023,7 @@ def _cfg_sheet_props(ctx, c, pdir, slns, macros):
         rr, aa, why = _inc_expand(ctx, raw, pdir, slns, macros, sdir)
         if why:
             c.setdefault("inc_skip", []).append((raw, "IncludePath: " + why))
+        c.setdefault("inc_map", []).append({"raw": str(raw).strip(), "src": "IncludePath", "rel": list(rr), "abs": list(aa), "why": why})   # (0.22.2)
         rel += [x for x in rr if x not in rel]
         ab += [x for x in aa if x not in ab]
     c["ip_rel"], c["ip_abs"], c["ip_sys"], c["zp_notes"] = rel, ab, sysm, notes
@@ -34252,6 +34256,8 @@ _INCDIRS_HEAD = [                                              # 새로 만드�
     "// 폴더는 패키지 기준 경로로 적는다. 패키지 밖의 폴더는 절대 경로로 적는다(구분자는 / 를 쓴다. 예: \"D:/Common/Inc\").",
     "// 'vupdate compile-check' 가 못 찾은 헤더의 후보를 주석 줄로 적어 둔다. 쓸 줄의 맨 앞 // 만 지우고 저장한 뒤 같은 명령을 다시 실행한다.",
     "// 'vupdate' 표시가 붙은 주석 줄은 실행할 때마다 도구가 다시 쓴다. 주석을 지운 줄과 직접 적은 줄은 도구가 건드리지 않는다.",
+    "// 표시의 뜻: [vupdate 선택] 은 못 찾은 헤더마다 한 묶음이다. 묶음마다 그 헤더에 쓸 폴더를 고른다(묶음이 여럿이면 줄도 여럿 켠다. 한 묶음에서 여러 줄을 켜면 위의 줄이 먼저 쓰인다).",   # (0.22.2)
+    "// 표시의 뜻: [vupdate 원본 설정] 은 프로젝트 파일에 적혀 있던 include 폴더다(쓰는 것, 쓰지 못하는 것과 까닭). 고를 때 참고한다.",   # (0.22.2)
 ]
 _CC_INC_RE = re.compile(r'^[ \t]*#[ \t]*(include|import)[ \t]*([<"])([^>"\r\n]+)[>"]')   # include·import 줄: (지시어, 괄호, 적힌 글)
 _CC_GEN_SUFFIX = ("_i.h", "_h.h", "_p.h", "_i.c", ".tlh", ".tli")   # 빌드할 때 만들어지는 파일로 보이는 이름의 끝(MIDL, #import)
@@ -34718,7 +34724,8 @@ def compile_check(ctx, standalone=False):
         low = norm_rel(pf).lower()                             # 설정의 키
         have_r = [d for k, v in ud["rel"].items() if k == low or k.startswith(low + "|") for d in v]   # 이미 쓰는 패키지 기준 폴더
         have_a = [d for k, v in ud["abs"].items() if k == low or k.startswith(low + "|") for d in v]   # 이미 쓰는 패키지 밖 폴더
-        per[pf] = {"project": pf, "tus": 0, "ok": 0, "blocked": 0, "failed": 0, "auto": [], "choose": OrderedDict(), "missing": OrderedDict(),
+        per[pf] = {"project": pf, "cfg": pick_config(projects[pf], plat),   # (0.22.2) cfg: 점검에 쓴 구성(원본 설정 줄이 쓴다)
+                   "tus": 0, "ok": 0, "blocked": 0, "failed": 0, "auto": [], "choose": OrderedDict(), "missing": OrderedDict(),
                    "rule": [], "other": [], "have_rel": list(OrderedDict.fromkeys(have_r)), "have_abs": list(OrderedDict.fromkeys(have_a))}
 
     def add_auto(p, d, header, file_, ev, conf):
@@ -34784,8 +34791,11 @@ def compile_check(ctx, standalone=False):
             b["auto"].append((a["dir"], "[vupdate 자동] %s: 후보 1곳(%s)%s" % (a["header"], a["evidence"], "" if a["confirmed"] else ". 컴파일 확인 전")))
         for e in p["choose"].values():                         # 골라야 할 헤더: 후보를 모두 주석 줄로
             same = len({shas.get(c[1]) for c in e["cands"]}) == 1 and len(e["cands"]) > 1   # 후보의 내용이 모두 같은가
-            b["lines"].append("[vupdate 선택] %s (%s의 include): 후보 %d곳. 쓸 폴더 한 줄만 맨 앞의 // 를 지운다%s%s" % (
-                e["header"], e["where"], len(e["cands"]), ". 후보의 내용은 모두 같다" if same else "",
+            # (0.22.2) 묶음은 못 찾은 헤더마다 하나다. '한 줄만'은 전체에서 한 줄로 읽혀, 헤더마다 고른다는 뜻으로 고쳐 적는다
+            how = ("후보 1곳(근거가 없어 자동으로 쓰지 않았다). 맞는 폴더면 그 줄의 맨 앞 // 를 지운다" if len(e["cands"]) == 1 else
+                   "후보 %d곳. 이 헤더에 쓸 폴더의 줄에서 맨 앞 // 를 지운다(헤더마다 따로 고른다)" % len(e["cands"]))
+            b["lines"].append("[vupdate 선택] %s (%s의 include): %s%s%s" % (
+                e["header"], e["where"], how, ". 후보의 내용은 모두 같다" if same else "",
                 "" if e["confirmed"] else ". 컴파일 확인 전(앞의 헤더가 풀린 뒤 다시 확인한다)"))
             for d, f_, lb in e["cands"]:
                 if d is None:                                  # 폴더 하나로 가리킬 수 없는 후보
@@ -34799,6 +34809,8 @@ def compile_check(ctx, standalone=False):
         if not b["lines"]:                                     # 적을 주석이 없다
             clean = not p["blocked"] and not p["failed"]       # 모두 통과했는가
             b["lines"].append("[vupdate 확인] 못 찾은 헤더 없음" if clean else "[vupdate 확인] 여기에 적을 것은 없음(다른 문제는 실행 폴더의 out/compile_check.md)")
+        elif p["choose"] or p["missing"]:                      # (0.22.2) 사용자가 정할 것이 있는 프로젝트: 원본 프로젝트의 include 설정을 맨 앞에 적는다
+            b["lines"] = _cc_orig_lines(ctx, p.get("cfg")) + b["lines"]
         blocks[pf] = b
         res["new_auto"] += len(p["auto"])
         res["n_choose"] += len(p["choose"])
@@ -34822,6 +34834,56 @@ def compile_check(ctx, standalone=False):
     return _cc_finish(ctx, res, per)
 
 
+def _cc_orig_lines(ctx, cfg, cap_bad=20, cap_ok=12):
+    """(0.22.2) 설정 파일의 프로젝트 구역에 적는 '원본 설정' 주석 줄([vupdate 원본 설정] …). 골라야 할 헤더나 패키지에 없는 헤더가 있는 프로젝트에만 적는다.
+    프로젝트 파일(과 속성 시트, IncludePath)에 적혀 있던 include 폴더를 알린다: 적힌 수, 쓰는 것, 쓰지 못하는 것(적힌 글과 까닭).
+    쓰지 못하는 것: 매크로를 풀지 못한 글, 속성 시트를 읽지 못한 것, 풀었지만 그 폴더가 패키지나 이 PC 에 없는 것.
+    헤더를 못 찾은 까닭과 폴더가 몇 개 더 필요한지를 가늠하는 근거다(전에는 후보 줄만 적어, 원본이 폴더를 몇 개 쓰는지 알 수 없었다).
+    cfg: 점검에 쓴 구성(resolve_project_includes 가 inc_map 을 채운다). inc_map 이 없으면(옛 실행의 저장소) 적지 않는다"""
+    imap = (cfg or {}).get("inc_map")
+    if imap is None:
+        return []
+    tag = "[vupdate 원본 설정] "
+    show = lambda x: "[%s]" % " ".join(str(x).replace('"', "'").split())[:120]   # 적힌 글 그대로(따옴표와 줄바꿈만 손본다)
+
+    def gone(e):
+        """풀린 폴더가 하나도 없으면 그 폴더들의 글(패키지에 없음, 이 PC 에 없음). 하나라도 있으면 빈 목록"""
+        rel = [(d, os.path.isdir(os.path.join(ctx.package, *d.split("/")) if d else ctx.package)) for d in e.get("rel") or []]
+        ab = [(a, os.path.isdir(a)) for a in e.get("abs") or []]
+        if any(ok for _x, ok in rel + ab):
+            return []
+        return ["%s(패키지에 없음)" % (d or ".") for d, _ok in rel] + ["%s(이 PC 에 없음)" % norm_rel(a) for a, _ok in ab]
+
+    bad, ok = [], []                                           # (항목, 까닭), 항목
+    for e in imap:
+        why = e.get("why") or ""
+        if not why:
+            g = gone(e)
+            why = ("풀었지만 그 폴더가 없다: %s" % ", ".join(g[:3])) if g else ""
+        (bad.append((e, why)) if why else ok.append(e))
+    own = [e for e in imap if e.get("src") == "프로젝트"]       # 프로젝트 파일에 직접 적힌 것
+    n_bad_own = sum(1 for e, _w in bad if e.get("src") == "프로젝트")
+    name = (cfg or {}).get("name") or "?"
+    if own:
+        head = "프로젝트 파일(구성 %s)에 적힌 include 폴더 %d개: 쓰는 것 %d개, 쓰지 못하는 것 %d개" % (name, len(own), len(own) - n_bad_own, n_bad_own)
+    else:
+        head = "프로젝트 파일(구성 %s)에 적힌 include 폴더 없음" % name
+    ext = len(imap) - len(own)                                 # 속성 시트·IncludePath 에서 온 것
+    if ext:
+        head += ". 속성 시트·IncludePath 에서 온 것 %d개(쓰지 못하는 것 %d개)" % (ext, len(bad) - n_bad_own)
+    if bad:
+        head += ". 쓰지 못하는 폴더에 있던 헤더가 아래의 못 찾은 헤더일 수 있다"
+    L = [tag + head]
+    for e, why in bad[:cap_bad]:                               # 쓰지 못하는 것: 적힌 글과 까닭
+        src = "" if e.get("src") == "프로젝트" else " (%s)" % e.get("src")
+        L.append(tag + "쓰지 못함: %s %s%s" % (show(e["raw"]), why, src))
+    if len(bad) > cap_bad:
+        L.append(tag + "쓰지 못함: 외 %d개(풀지 못한 것의 전체 목록은 preflight.md 의 '풀지 못한 include 폴더')" % (len(bad) - cap_bad))
+    if ok:                                                     # 쓰는 것: 적힌 글만 한 줄로
+        L.append(tag + "쓰는 것: %s%s" % (" ".join(show(e["raw"]) for e in ok[:cap_ok]), (" 외 %d개" % (len(ok) - cap_ok)) if len(ok) > cap_ok else ""))
+    return L
+
+
 def _cc_todo(res):
     """(0.22.0) 컴파일 환경 점검 뒤에 할 일(위에서부터)"""
     c, todo = res["compiler"], []
@@ -34835,7 +34897,8 @@ def _cc_todo(res):
         todo.append("프로젝트 파일(.vcxproj, .vcproj)이 없어 헤더 점검을 하지 않았다(문자 집합, 정의, include 폴더를 알 수 없다). 제공처에 프로젝트 파일을 요청한다")
         return todo
     if res["n_choose"]:
-        todo.append("`config/include_dirs.json` 의 `[vupdate 선택]` %d건: 후보 가운데 쓸 폴더 한 줄만 맨 앞의 `//` 를 지운다" % res["n_choose"])
+        todo.append("`config/include_dirs.json` 의 `[vupdate 선택]` %d건: 건마다(못 찾은 헤더마다) 후보 가운데 그 헤더에 쓸 폴더를 골라 그 줄의 맨 앞 `//` 를 지운다"
+                    "(한 건에서 여러 줄을 켜면 위의 줄이 먼저 쓰인다). 같은 프로젝트 구역의 `[vupdate 원본 설정]` 줄에 원본 프로젝트가 쓰던 include 폴더와 쓰지 못한 항목이 있다(고를 때 참고)" % res["n_choose"])   # (0.22.2) '한 줄만'이 전체에서 한 줄로 읽혔다
     if res["n_missing"]:
         todo.append("`config/include_dirs.json` 의 `[vupdate 못 찾음]` %d건: 그 헤더가 있는 폴더를 한 줄 적는다(패키지 밖이면 절대 경로). "
                     "구할 수 없는 헤더면 그대로 둔다. 그러면 이 점검은 계속 5로 끝나므로 코드 수정은 --compile-check 없이 실행한다"

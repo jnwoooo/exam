@@ -21,6 +21,7 @@ shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
 checks = []                                                     # (이름, 통과)
 NEW = tuple(int(x) for x in V.VERSION.split(".")[:3]) >= (0, 22, 0)   # 이 판의 기능이 있는가
+NEW222 = tuple(int(x) for x in V.VERSION.split(".")[:3]) >= (0, 22, 2)   # (0.22.2) 새 파일의 머리말이 표시의 뜻을 적는가
 FROM_VS = "2005"                                                # 원본 판(없어진 winable.h 를 바꾸는 규칙이 켜지는 판)
 
 
@@ -245,7 +246,8 @@ try:
     check("E3. 고른 뒤 다시 실행: 통과(종료 코드 0)", code3 == 0 and "판정: **통과**" in cc3)
     check("E4. 사용자가 주석을 지운 줄과 직접 적은 줄은 글자 그대로 남음", '"App/V1"   // [vupdate 후보] App/V1/dup.h' in t3 and '"App/Nowhere"   // 내가 적은 줄' in t3
           and json.dumps(ext_dir.replace("\\", "/")) in t3 and re.search(r'^\s*"App/Inc",\s*// \[vupdate 자동\] one\.h', t3, re.M) is not None)
-    check("E5. 풀린 것의 주석 줄(선택·후보·못 찾음·예)은 지워짐", "[vupdate 선택]" not in t3 and "App/V2" not in t3 and "[vupdate 못 찾음]" not in t3 and "[vupdate 예]" not in t3)
+    b3 = t3[t3.index("{"):] if NEW222 and "{" in t3 else t3   # (0.22.2) 머리말의 '표시의 뜻' 줄은 빼고 본다
+    check("E5. 풀린 것의 주석 줄(선택·후보·못 찾음·예)은 지워짐", "[vupdate 선택]" not in b3 and "App/V2" not in b3 and "[vupdate 못 찾음]" not in b3 and "[vupdate 예]" not in b3)
     check("E6. 재실행 결과: 적혀 있던 폴더가 쓰였는지 알림(쓰이지 않은 App/Nowhere)", re.search(r"\| App/App\.vcxproj \| App/Nowhere \| 패키지 안 \| 쓰이지 않음 \|", cc3) is not None
           and re.search(r"\| App/App\.vcxproj \| App/V1 \| 패키지 안 \| 1개 \|", cc3) is not None and "패키지 밖 | 1개" in cc3
           and "쓰이지 않은 것 1개" in sm3)
