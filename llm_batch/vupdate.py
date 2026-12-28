@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.22.4"
+VERSION = "0.22.5"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -21708,11 +21708,23 @@ def _hold_evidence(ctx, t, reasons, only_reasons=False):
     doc_names = set(re.findall(r"[A-Za-z_]\w+", str((t.get("fmt") or {}).get("guidance") or "") + " " + (rt_.split("[API 명세]", 1)[1] if "[API 명세]" in rt_ else "")))
     not_found = []                                             # (0.20.0) 조각에 나온 이름인데 패키지에서 정의를 찾지 못한 것
     own_params = _task_param_names(ctx, t)                     # (0.22.4) 대상 함수들의 인자 이름(구현 머리와 헤더 선언)
+
+    def own_local(n):
+        """(0.22.5) 대상 줄이나 그 앞에서 선언한 지역 변수·인자인가(대상 줄에서 선언한 것은 그 줄 앞에서 찾으면 보이지 않는다). 밖에서 찾을 정의가 없다"""
+        for l_, _i in t["plan"]["members"]:
+            for q in (ls1[l_ - 1], text1.find(";", ls1[l_ - 1]) + 1, ls1[l_] if l_ < len(ls1) else len(text1)):
+                try:
+                    r_ = lookup_decl(ctx, t["path"], t["plan"]["aux"]["struct1"], q, n, t["plan"].get("big") or ()) if q > 0 else None
+                except Exception:
+                    r_ = None
+                if r_ and r_.get("kind") in ("local", "param"):
+                    return True
+        return False
     dup = t["ev_dup"] = []                                     # (0.20.1) 찾았지만 이미 준 근거와 같아 다시 붙이지 않은 것(재질문을 안 한 까닭을 가리려고)
     for n in names[:10]:
         snip = _need_decl_snippet(ctx, t, n) or find_symbol_snippet(ctx, n, t.get("path"))
         if not snip:
-            if n not in _REF_SKIP and n not in own_params and re.search(r"(?<!\w)%s(?!\w)" % re.escape(n), view_code) and not _const_index(ctx).get(n) \
+            if n not in _REF_SKIP and n not in own_params and n not in _WIN_PTR_TYPES and not own_local(n) and re.search(r"(?<!\w)%s(?!\w)" % re.escape(n), view_code) and not _const_index(ctx).get(n) \
                     and n not in doc_names and n not in API_SPECS and n not in API_NEXT:   # (0.21.0) 지침·API 명세가 설명한 이름은 '찾지 못함'이 아니다
                 not_found.append(n)
             continue
@@ -26032,6 +26044,144 @@ def _norm_ret(x):
     return x + ";"
 
 
+_SENT_WRITE = (r"(?<![\w.>:])%s\s*(?:=(?!=)|[-+*/%%&|^]=|<<=|>>=|\+\+|--)|(?:\+\+|--)\s*%s(?!\w)|>>\s*%s(?!\w)|(?<!&)&\s*%s(?!\w)"
+               r"|(?<!\w)(?!(?:return|else|case|goto|delete|throw|new|do)\b)[A-Za-z_]\w*[\s*&]+%s\s*[;,\[]")   # (0.22.5) 변수에 쓰거나(대입, 증감, >>), 주소·참조를 넘기거나, 같은 이름을 다시 선언한 곳
+_SENT_PURE = frozenset("""if while switch for return sizeof assert ASSERT VERIFY _ASSERT _ASSERTE ATLASSERT DEBUG_ASSERT TRACE TRACE0 TRACE1 TRACE2 TRACE3 ATLTRACE
+printf fprintf sprintf _stprintf wsprintf snprintf _snprintf sprintf_s _stprintf_s abs min max""".split())   # (0.22.5) 이름만 넘겨도 값을 바꾸지 않는 호출
+_SENT_NAME = re.compile(r"^(?:INVALID_\w+|SOCKET_ERROR|WAIT_FAILED|E_\w+|EOF|\w*(?:FAIL|ERROR|_ERR|NOT_?FOUND|INVALID)\w*|(?:\w+::)*npos)$")
+_SENT_OKNAME = re.compile(r"^(?:ERROR_SUCCESS|NO_ERROR|S_OK|\w*(?:SUCCESS|NO_?ERR(?:OR)?)\w*)$")
+_ASSERT_CALL = re.compile(r"\b(ASSERT|VERIFY|_ASSERTE?|assert|ATLASSERT|DEBUG_ASSERT)\s*\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)")
+
+
+def _sentinel_kind(ctx, rel, expr, ret):
+    """(0.22.5) 기본 반환값의 글이 '실패·결과 없음' 을 뜻하는가. 돌려주는 값: (참/거짓, 거짓일 때의 까닭)
+    음수(-1 등), 포인터·핸들 반환형의 NULL/0, BOOL 반환형의 FALSE/0, 실패 이름(E_FAIL, INVALID_HANDLE_VALUE, npos, *_NOT_FOUND …), 값이 음수인 상수.
+    정수 반환형의 0 과 TRUE·S_OK 는 성공일 수 있어 실패값으로 보지 않는다"""
+    x = " ".join(expr.split())
+    while True:                                                # 감싼 괄호와 형변환을 벗긴다
+        y = re.sub(r"^\(\s*(?:const\s+)?[A-Za-z_][\w:]*(?:\s+[A-Za-z_]\w*)*\s*\**\s*\)\s*(?=[-~\w(])", "", x)
+        if y.startswith("(") and y.endswith(")") and y[1:-1].count("(") == y[1:-1].count(")") and "(" not in y[1:-1]:
+            y = y[1:-1].strip()
+        if y == x:
+            break
+        x = y
+    ptr = "*" in ret or bool(re.match(r"^(?:H[A-Z]+|LP\w+|P[A-Z]{2,}\w*)$", ret) and ret != "HRESULT")   # 포인터나 핸들
+    boolean = ret in ("BOOL", "bool", "BOOLEAN", "VARIANT_BOOL")
+    zero = bool(re.match(r"^(?:0[xX]0+|0+)[uUlL]*$", x))
+    if re.match(r"^-\s*(?:0[xX][0-9a-fA-F]+|\d+)[uUlL]*$", x) and not re.match(r"^-\s*0+[uUlL]*$", x) or re.match(r"^~\s*0[uUlL]*$", x):
+        return (False, "BOOL 반환형에서는 0 이 아니면 참이다") if boolean else (True, "")
+    if x in ("NULL", "nullptr") or zero:
+        if ptr or (boolean and zero):
+            return True, ""
+        return False, "정수 0 은 성공을 뜻할 수도 있다"
+    if x in ("FALSE", "false", "VARIANT_FALSE"):
+        return (True, "") if boolean else (False, "반환형 %s 에서 FALSE(0)는 성공을 뜻할 수도 있다" % (ret or "-"))
+    if _SENT_OKNAME.match(x):
+        return False, "성공을 뜻하는 값이다"
+    if _SENT_NAME.match(x):
+        return True, ""
+    if re.match(r"^[A-Za-z_]\w*$", x):
+        try:
+            r = _const_eval(ctx, rel, x)
+            v = r.get("value") if isinstance(r, dict) else (r[0] if isinstance(r, (tuple, list)) and r else r)
+        except Exception:
+            v = None
+        if isinstance(v, int) and v < 0:
+            return True, ""
+    return False, "실패나 '결과 없음' 을 뜻하는 값인지 확인하지 못했다"
+
+
+def _ret_default(ctx, rel, d, f, ret, tposs):
+    """(0.22.5) 함수의 기본 반환값: 대상 줄 앞에서 지역 변수를 실패 뜻의 값으로 초기화하고(int result = -1;) 함수 끝에서 그 변수를 돌려주는 꼴.
+    대상 줄까지 그 변수를 바꾸지 않았으면 실패 분기의 'return 변수;' 는 이 함수가 이미 쓰는 '결과 없음' 값을 돌려준다.
+    돌려주는 값: None(그런 꼴이 아님) 또는 {"var", "val", "line", "ret_line", "ok", "why"}
+    확실할 때만 ok 다. 바꾸었을 수 있는 곳(대입, 증감, 주소·참조 넘김, 다시 선언, 앞으로 되돌아오는 반복·goto)이 하나라도 있으면 ok 가 아니다"""
+    code, struct = d.code, d.struct
+    b0, e0 = f["body_start"], f["end"]
+    last = None
+    for last in re.finditer(r"\breturn\b\s*(?:\(\s*([A-Za-z_]\w*)\s*\)|([A-Za-z_]\w*))\s*;", struct[b0:e0]):
+        pass
+    if last is None or struct[b0 + last.end():e0].strip() != "}":
+        return None                                            # 함수의 마지막 문장이 return 변수; 가 아니다
+    var = last.group(1) or last.group(2)
+    if var in _REF_SKIP or var in ("TRUE", "FALSE"):
+        return None
+    blocks = d.get_blocks()
+    fb = block_at(blocks, b0 + last.start())
+    if fb < 0 or blocks[fb]["kind"] != "func":
+        return None
+    tposs = [p for p in tposs if b0 < p < e0]
+    if not tposs:
+        return None
+    end = max(struct.find(";", p, e0) for p in tposs)          # 대상 문장의 끝까지 본다
+    end = max(end, max(tposs))
+    first = min(tposs)
+    v = re.escape(var)
+    rx = re.compile(_SENT_WRITE % (v, v, v, v, v))
+
+    def top(p):
+        """함수 바로 아래의, 조건·반복·괄호에 걸리지 않은 문장인가"""
+        a = max(struct.rfind(c, b0, p) for c in ";{}") + 1
+        seg = struct[a:p]
+        pre = d.text[b0:p]
+        npp = len(re.findall(r"(?m)^[ \t]*#[ \t]*if", pre)) - len(re.findall(r"(?m)^[ \t]*#[ \t]*endif", pre))   # 조건부 컴파일 안이면 늘 실행된다고 할 수 없다
+        return block_at(blocks, p) == fb and not re.search(r"\b(?:if|else|for|while|do|switch|case)\b", seg) and seg.count("(") == seg.count(")") and npp <= 0
+    sets = [m for m in re.finditer(r"(?<![\w.>:])%s\s*(?:=(?!=)\s*([^;,{}]+?)|\(\s*([^();]+)\s*\)|\{\s*([^{};]+)\s*\})\s*(?=[;,])" % v, code[b0:first])]
+    sets = [m for m in sets if top(b0 + m.start())]
+    if not sets:
+        return None                                            # 대상 줄 앞에 늘 실행되는 초기화가 없다
+    m = sets[-1]
+    val = " ".join(d.text[b0 + m.start():b0 + m.end()].split())
+    val = re.sub(r"^%s\s*(?:=\s*)?" % v, "", val).strip()
+    if m.group(1) is None:
+        val = val.strip("(){} ")
+    out = {"var": var, "val": val, "line": d.line_of(b0 + m.start()), "ret_line": d.line_of(b0 + last.start()), "ok": False, "why": ""}
+    try:
+        dc = lookup_decl(ctx, rel, struct, first, var)
+    except Exception:
+        dc = None
+    if not dc or dc.get("kind") not in ("local", "param"):
+        out["why"] = "지역 변수인지 확인하지 못했다"
+        return out
+    dt = str(dc.get("text") or "")
+    if re.search(r"\bstatic\b", dt) or re.search(r"&\s*%s(?!\w)" % v, dt):
+        out["why"] = "정적 변수나 참조라 앞에서 바뀌었을 수 있다"
+        return out
+    stop = end                                                 # 되돌아오는 경로: 대상을 감싼 반복의 끝, 앞 라벨로 가는 goto 까지 본다
+    for p in tposs:
+        k = block_at(blocks, p)
+        while k >= 0 and k != fb:
+            if blocks[k]["kind"] in ("for", "while", "do"):
+                stop = max(stop, blocks[k]["close"])
+            k = blocks[k]["parent"]
+    for ml in re.finditer(r"(?m)^[ \t]*([A-Za-z_]\w*)[ \t]*:(?!:)", struct[b0:end]):
+        for g in re.finditer(r"\bgoto\s+%s\s*;" % re.escape(ml.group(1)), struct[end:e0]):
+            stop = max(stop, end + g.end())
+    a0 = b0 + m.end()
+    bad = [w.start() for w in rx.finditer(code, a0, stop)]
+    for w in re.finditer(r"[(,]\s*%s\s*(?=[,)])" % v, code[a0:stop]):   # 이름만 넘긴 인자: 참조로 받는 함수면 바뀔 수 있다
+        p, dep = a0 + w.start(), 0
+        q = p if code[p] == "(" else p - 1
+        while q > b0 and not (code[q] == "(" and dep == 0):
+            dep += 1 if code[q] == ")" else (-1 if code[q] == "(" else 0)
+            q -= 1
+        cal = re.search(r"([A-Za-z_]\w*)\s*$", code[b0:q])
+        if cal and cal.group(1) not in _SENT_PURE:
+            bad.append(p)
+    early = [x for x in re.finditer(r"&\s*%s(?!\w)" % v, code[b0:a0]) if code[b0 + x.start() - 1] != "&"]   # 초기화 앞에서 주소·참조를 넘겨 두었다
+    if early:
+        bad.append(b0 + early[0].start())
+    if "[&" in code[b0:stop] or re.search(r"\[\s*&", code[b0:stop]):
+        out["why"] = "람다가 변수를 참조로 잡을 수 있다"
+        return out
+    if bad:
+        out["why"] = "%d줄에서 값을 바꾸거나 바꿀 수 있어, 대상 줄에서 아직 %s 라고 할 수 없다" % (d.line_of(min(bad)), val)
+        return out
+    ok, why = _sentinel_kind(ctx, rel, val, ret)
+    out["ok"], out["why"] = ok, why
+    return out
+
+
 def _fail_ref(ctx, rel, d, fn, members):
     """(0.15.5) 요청(ASK) 작업에 붙이는 [참고: 이 함수의 실패 처리]. 도구가 함수 전체(스냅샷)에서 찾는다.
     - 반환형: 함수 머리에서 수식어(static, WINAPI 등)를 뺀 것. 없으면 생성자·소멸자
@@ -26039,6 +26189,8 @@ def _fail_ref(ctx, rel, d, fn, members):
     - void·생성자·소멸자면 return; 정리 라벨(goto 로 쓰이는 라벨)이 있으면 goto 라벨;
     - 대상 줄 앞에서 열고 아직 닫지 않은 자원(fopen, malloc, new, CreateFile 등). 있으면 return 은 쓸 수 없고 goto 만. goto 도 없으면 HOLD
     - 쓸 수 있는 처리가 없으면 HOLD. 로그 호출은 다루지 않는다
+    - (0.22.5) 기본 반환값: 대상 줄 앞에서 result = -1 처럼 초기화하고 그대로 두었다가 함수 끝에서 return result; 하면 'return result;' 도 쓸 수 있다(_ret_default)
+    - (0.22.5) ASSERT 는 릴리스 빌드에서 빠지므로 NULL 처리로 보지 않는다고 적는다. 대상 줄이 ASSERT(p) 면 p 는 '닫지 않은 자원' 에서 뺀다(p 가 NULL 인 분기에서는 닫을 것이 없다)
     돌려주는 값: (글, {"allowed": [...], "hold": 사유 또는 "", "ret": 반환형}) 또는 ("", None)"""
     row = ctx.store.q("SELECT * FROM functions WHERE path=? AND sig_start=? LIMIT 1", (rel, fn[0]["sig_start"]))
     if not row:
@@ -26058,7 +26210,7 @@ def _fail_ref(ctx, rel, d, fn, members):
     ctor = not ret or short.startswith("~") or ("::" in name and name.split("::")[-2] == short)
     blocks = d.get_blocks()
     body = code[b0:e0]
-    vals = OrderedDict()
+    vals, seen_at = OrderedDict(), {}                          # (0.22.5) seen_at: 'return 변수;' 가 있는 자리와 그 조건
     for mm in re.finditer(r"\breturn\b[^;{}]*;", body):
         p = b0 + mm.start()
         cond = ""
@@ -26074,6 +26226,7 @@ def _fail_ref(ctx, rel, d, fn, members):
         if cond and _FAIL_COND.search(cond):
             v = _norm_ret(text[p:b0 + mm.end()])
             vals[v] = vals.get(v, 0) + 1
+            seen_at.setdefault(v, []).append((p, cond))
     labels = []
     for ml in re.finditer(r"(?m)^[ \t]*([A-Za-z_]\w*)[ \t]*:(?!:)", body):
         lb = ml.group(1)
@@ -26081,6 +26234,21 @@ def _fail_ref(ctx, rel, d, fn, members):
             labels.append(lb)
     tpos = min(i["start"] for _l, i in members)
     tl0 = d.line_starts[d.line_of(tpos) - 1]
+    labels = [lb for lb in labels if b0 + [x.start() for x in re.finditer(r"(?m)^[ \t]*%s[ \t]*:(?!:)" % re.escape(lb), body)][-1] > tl0]   # (0.22.5) 앞에 있는 라벨은 다시 하기지 정리 경로가 아니다
+    tend = max(code.find(";", i["start"], e0) for _l, i in members)   # 마지막 대상 문장의 끝
+    gone = []                                                  # (0.22.5) 다른 분기에서는 실패값이지만 대상 줄에서는 값이 다른 'return 변수;'
+    for v in list(vals):
+        mv = re.match(r"^return ([A-Za-z_]\w*);$", v)
+        if not mv or tend < tl0:
+            continue
+        w = re.escape(mv.group(1))
+        wr = re.compile(_SENT_WRITE % (w, w, w, w, w))
+        if wr.search(code, tl0, tend + 1):
+            continue                                           # 대상 문장이 그 변수를 채운다: 그 값을 돌려주는 것이 맞다
+        if not any(not re.search(r"(?<!\w)%s(?!\w)" % w, cond) and not wr.search(code, min(p, tl0), max(p, tl0)) for p, cond in seen_at[v]):
+            gone.append(v)                                     # 그 사이에 값을 바꾸거나, 그 변수를 검사한 분기(지나왔으면 실패값이 아니다)다
+    for v in gone:
+        del vals[v]
     res = []
     if b0 < tl0:
         zone = code[b0:tl0]
@@ -26097,26 +26265,59 @@ def _fail_ref(ctx, rel, d, fn, members):
                 continue                                       # 대상 줄 앞에서 닫음
             if not any(r[0] == var for r in res):
                 res.append((var, how, d.line_of(p)))
-    allowed, hold = [], ""
+    tlines = [(d.line_starts[l_ - 1], d.line_starts[l_] if l_ < len(d.line_starts) else len(code))
+              for l_ in sorted({d.line_of(i["start"]) for _l, i in members if b0 < i["start"] < e0})]   # (0.22.5) 이 함수의 대상 줄(원본)
+    in_assert = {w for a_, z_ in tlines for ma in _ASSERT_CALL.finditer(code[a_:z_]) for w in re.findall(r"[A-Za-z_]\w*", ma.group(2))}
+    if len(tlines) == 1 and sum(r[0] in in_assert for r in res) == 1:   # 대상이 ASSERT(p) 한 줄: p 가 NULL 인 분기를 넣을 자리다. ASSERT(p && q) 처럼 둘이면 하나가 열려 있을 수 있어 빼지 않는다
+        res = [r for r in res if r[0] not in in_assert]
+    acq_t = {mm.group(1) for a_, z_ in tlines for mm in _RES_ACQ.finditer(code[a_:min(z_ + 200, e0)]) if a_ + mm.start() < z_} | in_assert   # 대상 줄에서 얻은 것
+    asserts = []
+    for ma in _ASSERT_CALL.finditer(code, tl0, e0):
+        hit = [w for w in re.findall(r"[A-Za-z_]\w*", ma.group(2)) if w in acq_t]
+        if hit and not any(re.search(r"(?<!\w)%s(?!\w)" % re.escape(hit[0]), mi.group(1)) and _FAIL_COND.search(mi.group(1))
+                           for mi in re.finditer(r"\bif\s*\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)", code[tl0:e0])):
+            asserts.append((" ".join(ma.group(0).split())[:80], d.line_of(ma.start()), hit[0]))
+    dft = None
+    try:                                                       # (0.22.5) 함수 끝에서 돌려주는 변수의 기본값
+        dft = _ret_default(ctx, rel, d, f, ret, [d.line_starts[d.line_of(i["start"]) - 1] for _l, i in members]) if not ctor and ret != "void" else None
+    except Exception as e:
+        LOG6.debug("%s %s: 기본 반환값을 정리하지 못함(%s)" % (rel, name, e))
+    allowed, hold, same = [], "", []
+    use_vals = list(vals)
     if res:
         allowed = ["goto %s;" % lb for lb in labels]
         if not allowed:
             hold = "대상 줄 앞에서 연 자원(%s)이 있고 정리 경로(goto 라벨)가 없다" % ", ".join("%s(%s)" % (v, h) for v, h, _l in res)
     else:
-        allowed = list(vals) + (["return;"] if (ret == "void" or ctor) and "return;" not in vals else []) + ["goto %s;" % lb for lb in labels]
+        if dft and dft["ok"]:
+            rv = "return %s;" % dft["var"]
+            if rv not in use_vals:
+                use_vals.append(rv)
+            same = [_norm_ret("return " + dft["val"])]         # 'return -1;' 로 써도 같은 값이다(받는 쪽 검사에서만 받는다)
+        allowed = use_vals + (["return;"] if (ret == "void" or ctor) and "return;" not in vals else []) + ["goto %s;" % lb for lb in labels]
         if not allowed:
-            hold = "이 함수가 실패 분기에서 쓰는 반환값이 없어 실패 처리를 정할 근거가 없다(반환형 %s)" % (ret or "-")
+            hold = "이 함수가 실패 분기에서 쓰는 반환값이 없어 실패 처리를 정할 근거가 없다(반환형 %s%s)" % (
+                ret or "-", (". %s 의 기본값 %s: %s" % (dft["var"], dft["val"], dft["why"])) if dft and dft["why"] else "")
     L = ["", "[참고: 이 함수의 실패 처리] 도구가 함수 전체에서 찾은 것이다. 고칠 수 없다.",
          "- 함수: %s (%s)" % (name, ("반환형 " + ret) if not ctor else "생성자·소멸자: 값을 돌려주지 않음"),
-         "- 이 함수가 실패 분기에서 쓰는 반환: %s" % (", ".join("`%s`(%d번)" % kv for kv in vals.items()) or "없음"),
+         "- 이 함수가 실패 분기에서 쓰는 반환: %s" % (", ".join("`%s`(%d번)" % kv for kv in vals.items())
+                                                      or ("if 안에서 쓰는 것은 없음. 아래 기본 반환값을 쓴다" if dft and dft["ok"] and not res else "없음")),   # (0.22.5)
          "- 정리 경로: %s" % (", ".join("`goto %s;`" % lb for lb in labels) or "없음"),
+         ("- %s 은(는) 다른 분기에 있으나 대상 줄에서는 그 변수의 값이 실패값이 아닐 수 있어 쓰지 않는다" % ", ".join("`%s`" % x for x in gone)) if gone else None,
+         ("- 기본 반환값: `%s = %s`(%d줄)로 초기화하고 대상 줄까지 바꾸지 않으며, 함수 끝(%d줄)에서 `return %s;` 한다. 이 함수는 %s 을(를) '결과 없음·실패' 값으로 쓰고 있으므로 "
+          "대상 줄의 실패 분기에서 `return %s;` 로 돌려줄 수 있다" % (dft["var"], dft["val"], dft["line"], dft["ret_line"], dft["var"], dft["val"], dft["var"])) if dft and dft["ok"] else
+         ("- 기본 반환값: `%s = %s`(%d줄)가 있으나 실패 반환의 근거로 쓰지 않는다(%s)" % (dft["var"], dft["val"], dft["line"], dft["why"])) if dft else None,
          "- 대상 줄 앞에서 열고 아직 닫지 않은 자원: %s" % (", ".join("%s(%s, %d줄)" % r for r in res) or "없음")]
+    L = [x for x in L if x is not None]
+    if asserts:
+        L.append("- %s: 디버그 빌드에서만 멈춘다. 릴리스 빌드의 NULL 처리가 아니므로, 이것이 있어도 NULL 처리가 있는 것으로 보지 않는다"
+                 % ", ".join("`%s`(%d줄)" % (x, l_) for x, l_, _v in asserts[:3]))
     if hold:
         L.append("- NULL·실패 확인을 넣는 요청이면: %s. 실패 처리를 지어내지 말고 고치지 않은 채 HOLD: 사유 를 쓴다." % hold)
     else:
         L.append("- NULL·실패 확인을 넣는 요청이면: 실패 분기에는 다음 중 하나만 쓴다: %s. 다른 값을 지어내거나 주석만 넣거나 빈 분기를 두지 않는다."
                  % ", ".join("`%s`" % a for a in allowed))
-    return "\n".join(L) + "\n", {"allowed": allowed, "hold": hold, "ret": ret, "ctor": ctor}
+    return "\n".join(L) + "\n", {"allowed": allowed, "same": same, "hold": hold, "ret": ret, "ctor": ctor}
 
 
 def _fail_check(t, e):
@@ -26137,7 +26338,7 @@ def _fail_check(t, e):
         for x in OrderedDict.fromkeys(new):
             if fr["hold"]:
                 why.append("보류(실패 처리 근거 없음): %s. `%s` 을(를) 넣지 말고 HOLD: 사유 를 쓴다" % (fr["hold"], x))
-            elif x not in fr["allowed"]:
+            elif x not in fr["allowed"] and x not in (fr.get("same") or ()):   # (0.22.5) 기본 반환값과 같은 값을 바로 쓴 것(return -1;)도 받는다
                 why.append("새로 쓴 `%s` 은(는) 이 함수의 실패 처리에 없다. 쓸 수 있는 처리: %s. 없으면 HOLD: 사유 를 쓴다"
                            % (x, ", ".join("`%s`" % a for a in fr["allowed"])))
     return why
