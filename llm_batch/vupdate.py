@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.22.2"
+VERSION = "0.22.4"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -425,7 +425,8 @@ VERSION_MAP = {
 }
 STD_ORDER = ["c++14", "c++17", "c++20", "c++23preview", "c++23", "c++latest"]
 # (0.16.0) 언어 표준의 순위(c++23preview 와 c++23 은 같은 판)와, 그 표준을 고를 수 있는 첫 VS(제품 연도, 표시용 업데이트)
-STD_RANK = {"c++14": 0, "c++17": 1, "c++20": 2, "c++23preview": 3, "c++23": 3, "c++latest": 4}
+# (0.22.3) c++latest 는 컴파일러 판마다 뜻이 다르므로 c++23 과 같은 순위로 처리한다(그보다 새 표준의 규칙은 없다). 컴파일 옵션은 /std:c++latest 그대로 쓴다
+STD_RANK = {"c++14": 0, "c++17": 1, "c++20": 2, "c++23preview": 3, "c++23": 3, "c++latest": 3}
 STD_MIN_VS = OrderedDict([("c++14", (2015, "VS2015 Update 3")), ("c++17", (2017, "VS2017 15.3")), ("c++20", (2019, "VS2019 16.11")),
                           ("c++23preview", (2022, "VS2022 17.13")), ("c++23", (2026, "VS2026 의 MSVC 14.52")),
                           ("c++latest", (2015, "VS2015 Update 3"))])
@@ -833,6 +834,12 @@ def build_env(args):
             LOGC.warn("언어 표준 %s 은(는) 준수 모드(/permissive-)를 함께 켠다(c++20 은 VS2019 16.11, c++latest 는 16.8 부터). "
                       "준수 모드를 켠 것으로 처리한다. 끄려면 프로젝트에 /permissive 를 따로 줘야 한다" % std)
     env["notes"] = []                                         # (0.16.0) 환경값의 주의 사항(보고서와 sLLM 요청의 [환경]에 들어간다)
+    lat = [n for n, v in (("원본", from_std), ("대상", std)) if v == "c++latest"]   # (0.22.3) c++latest 를 준 쪽
+    if lat:                                                   # 받되 c++23 기준으로 처리하고 알린다
+        note = ("%s 언어 표준 c++latest 는 컴파일러 판마다 뜻이 달라 c++23 기준으로 규칙을 고른다. 컴파일 검사는 /std:c++latest 를 그대로 쓴다. "
+                "c++23 보다 새로운 표준의 변경은 규칙으로 찾지 않는다" % "·".join(lat))
+        env["notes"].append(note)                             # 보고서와 sLLM 요청의 [환경]
+        LOGC.warn(note)                                       # 실행 로그
     env["msvc"], env["msvc_src"] = None, ""                    # (0.16.3) 대상 MSVC 판(끝 두 자리). --to-msvc 또는 컴파일러의 판 줄
     if getattr(args, "to_msvc", None):
         env["msvc"], env["msvc_src"] = parse_msvc(args.to_msvc, to_vs), "--to-msvc"
@@ -8009,7 +8016,8 @@ RULES.append(   # (0.16.4) B안. 다른 규칙이 잡은 줄은 빼므로 맨 �
      "when": {"since": 2005, "standing": True, "compat": 3, "need_cl": True},
      "title": "원본을 대상 컴파일러로 컴파일할 때 나는 오류 가운데 한 줄·한 함수 안에서 고칠 수 있는 것(형식 생략, 모호한 오버로드, 2단계 이름 조회, 좁히기 등)",
      "guidance": "상세에 대상 컴파일러가 이 줄에서 낸 오류 코드와 메시지, 고치는 방법이 있다. 그 오류만 고친다. 이 줄과 이 함수 안에서만 고치고, "
-                 "다른 파일의 선언이나 함수의 인터페이스를 바꿔야 하면 HOLD: [범위밖] 고쳐야 할 곳 을 쓴다(NO_CHANGE 가 아님). 도구가 고친 뒤 다시 컴파일해 새 오류가 없는지 본다."})
+                 "다른 파일의 선언이나 함수의 인터페이스를 바꿔야 하면 HOLD: [범위밖] 고쳐야 할 곳 을 쓴다(NO_CHANGE 가 아님). "
+                 "이 조각의 구현 머리를 이미 있는 헤더 선언에 맞추는 것은 인터페이스 변경이 아니므로 고친다. 도구가 고친 뒤 다시 컴파일해 새 오류가 없는지 본다."})
 
 
 def coverage_rows(rules):
@@ -10543,7 +10551,9 @@ _BUILD_LLM_ERR = OrderedDict([
     ("C2440", "형식을 바꿀 수 없다. 문자열 상수는 const char* 로 받고, 메시지 맵 처리 함수는 LRESULT f(WPARAM, LPARAM) 꼴로 맞춘다(선언이 다른 파일이면 HOLD: [범위밖] 그 선언)"),
     ("C2664", "인자의 형식이 맞지 않는다. const 를 맞추거나 알맞게 캐스팅한다. 함수의 선언을 바꿔야 하면 HOLD: [범위밖] 그 선언"),
     ("C2555", "재정의한 가상 함수의 반환 형식이 기반 클래스와 다르다. 기반 클래스(MFC 등)의 새 시그니처에 맞춘다"),
-    ("C2511", "재정의한 함수의 시그니처가 클래스 선언과 다르다. 선언(헤더)과 정의를 맞춘다. 맞출 곳이 다른 파일(헤더)이면 HOLD: [범위밖] 그 선언"),
+    ("C2511", "클래스 밖 구현(Class::함수)의 시그니처와 같은 선언이 클래스에 없다. 헤더 선언이 [참고]에 있고 이 조각에 그 구현이 있으면, 헤더는 바꾸지 말고 "
+              "이 파일의 구현 시그니처(반환형, 인자의 수·형식·차례, const)를 선언과 정확히 일치시킨다. 이것은 이 조각 안의 수정이다(범위 밖이 아니다). "
+              "인자 이름은 달라도 되고, 선언의 기본값은 구현에 다시 적지 않는다. 선언 자체나 다른 호출부를 바꿔야만 풀릴 때만 HOLD: [범위밖] 그 선언"),   # (0.22.4)
     ("C2259", "추상 클래스를 만들 수 없다. 기반 클래스의 순수 가상 함수 시그니처(새 MFC 등)에 맞춰 재정의를 고친다"),
     ("C7510", "의존 이름 앞에 typename 또는 template 이 필요하다. 붙인다"),
     ("C2760", "구문 오류(준수 모드). 의존 형식 이름 앞에 typename 을 붙인다"),
@@ -20358,6 +20368,55 @@ def shift_pos(pos, edits):
     return pos + delta
 
 
+# (0.22.4) 두 좌표를 섞지 않는다.
+#   원본 좌표: 스냅샷의 줄·위치. functions 표, get_doc, 헤더·구현의 파일:줄, 이슈의 start·line 이 쓴다
+#   물음 좌표: 규칙 수정(과 재처리의 반영 수정)을 넣은 본문 text1 의 줄·위치. 작업의 members 의 줄, ls1, 조각(la~lb), struct1 이 쓴다
+# 규칙이 앞의 줄을 지우거나 더하면 둘이 어긋난다. 함수·선언을 찾을 때는 원본 좌표로 바꿔 견준다.
+def _member_src_line(d0, line, i):
+    """(0.22.4) 대상 하나(물음의 줄 line, 이슈 i)의 원본 줄 번호. 이슈의 start(스냅샷 위치)로 정한다. 이슈 행이 아니면(시험의 가짜 작업) line 그대로"""
+    try:
+        p = i["start"]
+    except (TypeError, KeyError, IndexError):
+        return line
+    if d0 is None or not isinstance(p, int) or not 0 <= p <= len(d0.text):
+        return line
+    return d0.line_of(p)
+
+
+def _src_pos(aux, pos):
+    """(0.22.4) 물음 본문(text1)의 위치 -> 스냅샷의 위치. 규칙이나 앞 실행이 새로 쓴 글 안이면 None. aux 에 수정 목록이 없으면 pos 그대로"""
+    a = aux or {}
+    for eds in (a.get("view_edits"), a.get("src_edits")):      # 나중에 넣은 수정부터 되돌린다
+        if eds and pos is not None:
+            pos = _view_unshift(pos, eds)
+    return pos
+
+
+def _cur_line(aux, d0, ls1, src_line):
+    """(0.22.4) 스냅샷의 줄 번호 -> 물음 본문의 줄 번호. 규칙이 지우거나 바꾼 줄이면 None"""
+    a = aux or {}
+    if not 0 < src_line <= len(d0.line_starts):
+        return None
+    p = d0.line_starts[src_line - 1]
+    if a.get("src_edits"):
+        p = shift_pos(p, a["src_edits"])
+    if p is not None and a.get("view_edits"):
+        p = _view_pos_in(p, a["view_edits"])
+    return None if p is None else bisect.bisect_right(ls1, p)
+
+
+def _src_line(aux, d0, ls1, line):
+    """(0.22.4) 물음 본문의 줄 번호 -> 스냅샷의 줄 번호. 새로 쓴 글 안이면 가장 가까운 앞줄로 잡고, 없으면 line 그대로"""
+    a = aux or {}
+    if not (a.get("src_edits") or a.get("view_edits")):
+        return line
+    for l in range(min(line, len(ls1)), 0, -1):
+        p = _src_pos(a, ls1[l - 1])
+        if p is not None:
+            return d0.line_of(p)
+    return line
+
+
 def reject_edits(ctx, ids_reasons):
     """수정 레코드를 기각하고, 연결된 이슈를 수동 검토로 돌린다."""
     st = ctx.store
@@ -21450,7 +21509,7 @@ def _need_decl_snippet(ctx, t, name):
             p_ = r["pos"]
             while p_ < len(aux["struct1"]) and aux["struct1"][p_].isspace():
                 p_ += 1
-            where = "%s:%d" % (t["path"], bisect.bisect_right(t["ls1"], p_))
+            where = "%s:%d" % (t["path"], _src_line(aux, get_doc(ctx, t["path"]), t["ls1"], bisect.bisect_right(t["ls1"], p_)))   # (0.22.4) 원본 줄
     except Exception:
         where = t["path"]
     out = "// %s 의 선언(%s, %s)\n%s" % (name, kind_ko, where, " ".join(str(r["text"]).split())[:400])
@@ -21476,33 +21535,29 @@ _EV_SKIP = _KW_DECL_STOP | {"int", "char", "void", "unsigned", "signed", "long",
                             "strcat", "strncat", "sprintf", "memcpy", "memset", "memmove", "printf", "sscanf", "gets"}   # 근거로 찾지 않는 이름
 
 
-def _fn_param_names(d, f):
-    """(0.19.1) 함수 정의 머리(functions 의 한 행)의 인자 이름 목록(차례대로, 이름 없는 인자는 빈 글)"""
-    head = d.text[f["sig_start"]:f["body_start"]]
-    a, b = head.find("("), head.rfind(")")
-    if a < 0 or b <= a:
-        return []
+def _head_param_names(head):
+    """(0.22.4) 함수 머리 글의 인자 이름 목록(차례대로, 이름 없는 인자는 빈 글). 주석과 기본값은 이름으로 보지 않는다"""
     out = []
-    for x, y in _sx_split(head, a + 1, b):
-        piece = re.sub(r"=.*$", "", head[x:y], flags=re.S)       # 기본값은 뺀다
-        piece = re.sub(r"\[[^\]]*\]", "", piece)                # 배열 차원은 뺀다
-        ids = [w for w in re.findall(r"[A-Za-z_]\w*", piece) if w not in ("const", "volatile", "void", "struct", "class", "unsigned", "signed")]
-        out.append(ids[-1] if len(ids) >= 2 else "")             # 타입만 있는 인자는 이름 없음
+    for p, _dv in _param_pieces(head) or []:
+        nm = _param_name_at(p)
+        out.append(p[nm[0]:nm[1]] if nm else "")               # 타입만 있는 인자는 이름 없음
     return out
 
 
+def _fn_param_names(d, f):
+    """(0.19.1) 함수 정의 머리(functions 의 한 행)의 인자 이름 목록(차례대로, 이름 없는 인자는 빈 글)"""
+    return _head_param_names(d.text[f["sig_start"]:f["body_start"]])
+
+
 def _fn_param_range(d, f):
-    """(0.19.3) 함수 정의 머리의 인자 수 범위 (최소, 최대). 기본값이 있는 인자는 최소에서 빼고, '...' 이 있으면 최대는 None. (void) 는 0개"""
-    head = d.text[f["sig_start"]:f["body_start"]]
-    a, b = head.find("("), head.rfind(")")
-    if a < 0 or b <= a:
+    """(0.19.3) 함수 정의 머리의 인자 수 범위 (최소, 최대). 기본값이 있는 인자는 최소에서 빼고, '...' 이 있으면 최대는 None. (void) 는 0개.
+    (0.22.4) 주석 안의 '=' (int n/*=0*/)는 기본값이 아니다"""
+    ps = _param_pieces(d.text[f["sig_start"]:f["body_start"]])
+    if ps is None:
         return None
-    pieces = [head[x:y].strip() for x, y in _sx_split(head, a + 1, b)]
-    pieces = [x for x in pieces if x and x != "void"]          # 빈 인자 목록과 (void)
-    if any(x == "..." for x in pieces):
-        n = len([x for x in pieces if x != "..."])
-        return n - len([x for x in pieces if "=" in x]), None
-    return len(pieces) - len([x for x in pieces if "=" in x]), len(pieces)
+    pieces = [x for x in ps if x[0] != "..."]
+    lo = len(pieces) - len([x for x in pieces if x[1]])
+    return lo, (None if len(pieces) != len(ps) else len(pieces))
 
 
 def _caller_sites(ctx, fname, limit=3, nargs=None, target=None):
@@ -21597,6 +21652,24 @@ def _caller_rows(ctx, fname, used, site):
     return rows_, br
 
 
+def _task_param_names(ctx, t):
+    """(0.22.4) 대상 함수들의 인자 이름 집합(구현 머리와 헤더 선언의 이름). 그 함수 안에서 정해지는 이름이라 밖에서 찾을 정의가 없고,
+    헤더와 구현에서 이름이 달라도 시그니처와는 관계없다. '찾지 못함' 목록에서 뺀다. 함수·타입 이름으로도 쓰이면(이름 뒤에 '(' 나 '::') 빼지 않는다"""
+    d0 = (t.get("plan") or {}).get("d")
+    if d0 is None:
+        return set()
+    out = set()
+    try:
+        for f_ in _task_fns(ctx, t):
+            out.update(_fn_param_names(d0, f_))
+        for info in _target_pairs(ctx, t).values():
+            out.update(_head_param_names(info.get("decl_text") or ""))
+    except Exception as e:
+        LOG6.debug("작업 %s: 대상 함수의 인자 이름을 읽지 못함(%s)" % (t.get("id"), e))
+    code = mask_code(str(t.get("view") or ""))[0]
+    return {n for n in out if n and not re.search(r"(?<![\w])%s\s*(?:\(|::)" % re.escape(n), code)}
+
+
 def _hold_evidence(ctx, t, reasons, only_reasons=False):
     """(0.19.1) sLLM 이 근거 부족(HOLD)으로 답한 작업에 붙일 근거를 코드에서 찾는다. 돌려주는 값: (붙일 글, 찾은 근거 목록, 사람이 볼 요약 또는 찾아본 이름)
     찾는 것: (1) 보류 사유와 대상 줄에 나온 이름의 선언·정의(그 자리에서 보이는 선언, 타입·매크로·함수 정의)
@@ -21606,7 +21679,7 @@ def _hold_evidence(ctx, t, reasons, only_reasons=False):
     (호출자 근거, 정의)을 머리 바로 아래 [누락] 줄에 적는다. 그래서 본문이 잘려도 무엇이 빠졌는지 모델에게 가고,
     작업 기록(ev_caller_over, ev_dropped)·찾은 근거·사람용 요약도 실제로 넣은 것과 같다.
     (0.20.0) 예산은 고정 8000자가 아니라 이 작업의 남는 송신 토큰이다(_ev_budget_tok. 8000자는 바닥값). 정의는 줄 경계에서만 자른다.
-      조각에 나온 이름인데 패키지에서 정의를 찾지 못한 것은 '찾지 못함' 으로 적는다(없다는 것도 근거다).
+      조각에 나온 이름인데 패키지에서 정의를 찾지 못한 것은 '찾지 못함' 으로 적는다(없다는 것도 근거다). (0.22.4) 대상 함수의 인자 이름은 뺀다.
       '앞서 준 것은 요약' 은 '{', '};' 같은 짧은 줄이 아니라 이름이 든 코드 줄로 견준다.
       only_reasons: 기각 재질문에서 쓴다. 대상 줄이 아니라 기각 사유에 나온 이름만 찾는다(부르는 곳은 찾지 않는다)."""
     have = " ".join(" ".join(str(t.get(k) or "") for k in ("view", "refs_text", "extra", "prompt")).split())
@@ -21634,11 +21707,12 @@ def _hold_evidence(ctx, t, reasons, only_reasons=False):
     rt_ = str(t.get("refs_text") or "")                        # (0.21.0) 도구가 이미 설명한 이름: [수정 지침]과 [API 명세]에 나온 이름(SDK 함수·상수)
     doc_names = set(re.findall(r"[A-Za-z_]\w+", str((t.get("fmt") or {}).get("guidance") or "") + " " + (rt_.split("[API 명세]", 1)[1] if "[API 명세]" in rt_ else "")))
     not_found = []                                             # (0.20.0) 조각에 나온 이름인데 패키지에서 정의를 찾지 못한 것
+    own_params = _task_param_names(ctx, t)                     # (0.22.4) 대상 함수들의 인자 이름(구현 머리와 헤더 선언)
     dup = t["ev_dup"] = []                                     # (0.20.1) 찾았지만 이미 준 근거와 같아 다시 붙이지 않은 것(재질문을 안 한 까닭을 가리려고)
     for n in names[:10]:
         snip = _need_decl_snippet(ctx, t, n) or find_symbol_snippet(ctx, n, t.get("path"))
         if not snip:
-            if n not in _REF_SKIP and re.search(r"(?<!\w)%s(?!\w)" % re.escape(n), view_code) and not _const_index(ctx).get(n) \
+            if n not in _REF_SKIP and n not in own_params and re.search(r"(?<!\w)%s(?!\w)" % re.escape(n), view_code) and not _const_index(ctx).get(n) \
                     and n not in doc_names and n not in API_SPECS and n not in API_NEXT:   # (0.21.0) 지침·API 명세가 설명한 이름은 '찾지 못함'이 아니다
                 not_found.append(n)
             continue
@@ -21686,7 +21760,8 @@ def _hold_evidence(ctx, t, reasons, only_reasons=False):
             rr = ctx.store.q("SELECT end FROM functions WHERE path=? AND sig_start=?", (t["path"], f_["sig_start"]))
             fe = rr[0]["end"] if rr else len(text1)
         fa, fb = d0.line_of(f_["sig_start"]), d0.line_of(max(fe - 1, f_["sig_start"]))
-        tl_f = "\n".join(text1[ls1[l - 1]:(ls1[l] if l < len(ls1) else len(text1))] for l, _i in t["plan"]["members"] if fa <= l <= fb)
+        tl_f = "\n".join(text1[ls1[l - 1]:(ls1[l] if l < len(ls1) else len(text1))] for l, _i in t["plan"]["members"]
+                         if fa <= _member_src_line(d0, l, _i) <= fb)   # (0.22.4) 함수 범위와는 원본 줄로 견주고, 글은 물음 본문에서 읽는다
         tl_f_code = mask_code(tl_f)[0] if tl_f else ""          # 이 함수 안의 대상 줄
         pnames = _fn_param_names(d0, f_)
         used = [(k, p) for k, p in enumerate(pnames) if p and re.search(r"(?<!\w)%s(?!\w)" % re.escape(p), ("" if only_reasons else tl_f_code) + " " + " ".join(reasons))]   # (0.20.0) 기각 근거는 사유에 나온 인자만
@@ -21779,19 +21854,60 @@ def _ev_budget_tok(ctx, t):
 _EV_CALLER_FN_MAX = 16                                         # (0.19.8) 부르는 곳을 찾는 함수 수의 안전 상한(작업의 대상 줄 상한 limits.task_max_targets 기본 8 보다 크다)
 
 
-def _param_types(head):
-    """(0.19.4) 함수 머리 글의 인자 형식 목록(이름·기본값을 뺀 꼴). 참고 비교용이다"""
-    a, b = head.find("("), head.rfind(")")
-    if a < 0 or b <= a:
+def _param_pieces(head):
+    """(0.22.4) 함수 머리 글을 인자마다 나눈 [(형식과 이름, 기본값이 있는가)]. 인자 목록을 찾지 못하면 None
+    주석을 먼저 지우고(_arg_clean) 문자열·글자 상수를 가린 다음에 쉼표와 '=' 를 본다. 전에는 '=' 뒤를 먼저 잘라 abc x/*=NULL*/ 의
+    주석 앞부분이 남았고 그 '*' 를 포인터로 읽었다(abc 를 abc * 로). 인자 목록은 짝 괄호까지다(생성자의 초기화 목록 ': m(a)' 은 넣지 않는다)"""
+    t = mask_code(_arg_clean(head or ""))[0]
+    a = t.find("(")
+    m = re.match(r"\s*(?:[\w:~*&<>,\s]*?\boperator\s*\(\s*\)|(?:.*?\b__declspec\s*\([^()]*\))+[^()]*)", t, re.S)   # operator() 와 __declspec(…) 의 괄호는 인자 목록이 아니다
+    if m:
+        a = t.find("(", m.end())
+    if a < 0:
+        return None
+    b = _paren_close(t, a)
+    if b < 0:
         return None
     out = []
-    for x, y in _sx_split(head, a + 1, b):
-        p = re.sub(r"=.*$", "", head[x:y]).strip()            # 기본값
+    for x, y in _sx_split(t, a + 1, b):
+        body, eq, _dv = t[x:y].partition("=")                  # 기본값
+        body = " ".join(body.split())
+        if body and body != "void":                            # 빈 인자 목록과 (void)
+            out.append((body, bool(eq)))
+    return out
+
+
+_PARAM_TYPE_WORDS = {"const", "volatile", "struct", "class", "enum", "union", "unsigned", "signed", "void", "int", "char", "long", "short", "float", "double", "bool",
+                     "wchar_t", "__int64", "__int32", "__int16", "__int8"}   # (0.22.4) 인자 이름이 될 수 없는 낱말
+
+
+def _param_name_at(piece):
+    """(0.22.4) 인자 글(주석·기본값을 뺀 것)에서 인자 이름의 (시작, 끝). 이름이 없으면 None. 형식의 끝 낱말을 이름으로 보지 않는다:
+    'long long', 'ns::Type*' 처럼 이름을 생략한 선언이면 None. 함수 포인터 void (*cb)(int) 의 이름은 cb"""
+    m = re.search(r"\(\s*[*&]\s*([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)*\)", piece)
+    if m:
+        return m.span(1)
+    ws = [w for w in re.finditer(r"[A-Za-z_]\w*", re.sub(r"\[[^\]]*\]", lambda x: " " * len(x.group(0)), piece))]
+    if not ws or ws[-1].group(0) in _PARAM_TYPE_WORDS or re.search(r"::\s*$", piece[:ws[-1].start()]) or "<" in piece[ws[-1].end():] or ">" in piece[ws[-1].end():]:
+        return None
+    ahead = [w.group(0) for w in ws[:-1]]                      # 이름 앞에 형식이 있어야 이름이다
+    if not [w for w in ahead if w not in ("const", "volatile", "struct", "class", "enum", "union")]:
+        return None
+    return ws[-1].span()
+
+
+def _param_types(head):
+    """(0.19.4) 함수 머리 글의 인자 형식 목록(이름·기본값·주석을 뺀 꼴). 참고 비교용이다. (0.22.4) 인자 나누기는 _param_pieces"""
+    ps = _param_pieces(head)
+    if ps is None:
+        return None
+    out = []
+    for p, _dv in ps:
+        nm = _param_name_at(p)                                 # 인자 이름을 뺀다
+        if nm:
+            p = p[:nm[0]] + " " + p[nm[1]:]
         p = re.sub(r"\[[^\]]*\]", "[]", p)                     # 배열 크기
         toks = re.findall(r"[A-Za-z_]\w*|\*|&|\[\]|\.\.\.", p)
-        ids = [k for k, w in enumerate(toks) if re.match(r"[A-Za-z_]", w) and w not in ("const", "volatile", "struct", "class", "unsigned", "signed")]
-        if len(ids) >= 2:                                      # 마지막 이름은 인자 이름
-            toks.pop(ids[-1])
         if toks and toks != ["void"]:
             out.append(" ".join(toks))
     return out
@@ -21816,6 +21932,7 @@ def _ref_recheck(ctx, t):
             continue                                           # 이미 '붙이지 않음' 이라고 적은 줄
         verdicts = []
         for l, _i in (t.get("plan") or {}).get("members") or []:
+            l = _member_src_line(d, l, _i)                     # (0.22.4) 스냅샷 본문에서 찾으므로 원본 줄로
             a = ls[l - 1]
             b = ls[l] if l < len(ls) else len(d.struct)
             for cm in re.finditer(r"(?<![\w~])%s\s*\(" % re.escape(name), d.struct[a:b]):
@@ -21853,6 +21970,7 @@ def _task_fns(ctx, t):
         out.append(f_)
         seen.add((f_["name"], f_["sig_start"]))
     for l, _i in (t.get("plan") or {}).get("members") or []:
+        l = _member_src_line(d0, l, _i)                        # (0.22.4) 함수 범위가 원본 좌표이므로 대상도 원본 줄로 견준다(전에는 수정 후 줄이라 앞 함수가 지워지면 다른 함수에 이어졌다)
         inner = [x for x in spans if x[0] <= l <= x[1]]
         if not inner:
             continue
@@ -21931,30 +22049,36 @@ def _ev_path_check(ctx, t, iid):
     info = _target_pairs(ctx, t).get(iid)
     line = next((l for l, i in (t.get("plan") or {}).get("members") or [] if _iid(i) == iid), 0)
     row = next((i for _l, i in (t.get("plan") or {}).get("members") or [] if _iid(i) == iid), None)
+    cur = line                                                 # (0.22.4) 물음 본문의 줄
+    line = _member_src_line((t.get("plan") or {}).get("d"), line, row)   # 구현 머리의 줄 범위(원본)와 견주고, 메모에도 원본 줄을 적는다
+    shown = ""
+    if line != cur:                                            # 규칙 수정으로 줄이 밀렸다: 모델이 보는 조각의 줄도 적는다
+        vl_ = (t.get("vline_of") or {}).get(cur)
+        shown = "(원본 줄. 코드 조각의 %d번째 줄)" % vl_ if vl_ else "(원본 줄)"
     if not info:
         return False, "", False                                # (0.21.0) 클래스 메서드가 아니면 대조할 것이 없다: 메모에 '대조가 없음'을 사실처럼 적지 않는다
     if info["cmp"] == "ambig":                                 # (0.20.5) 오버로드 대응이 불분명: 단정하지 않는다
-        return False, "대상 줄 %d(%s): 오버로드 %d개 가운데 대응하는 선언을 하나로 정하지 못함(고칠 길이 없다고 단정하지 않음)" % (
-            line, info["fn"], info.get("n_cand", 0)), False
+        return False, "대상 줄 %d%s(%s): 오버로드 %d개 가운데 대응하는 선언을 하나로 정하지 못함(고칠 길이 없다고 단정하지 않음)" % (
+            line, shown, info["fn"], info.get("n_cand", 0)), False
     if not info.get("decl_rel"):
-        return False, "대상 줄 %d(%s): 대응 선언을 찾지 못함" % (line, info["fn"]), False
+        return False, "대상 줄 %d%s(%s): 대응 선언을 찾지 못함" % (line, shown, info["fn"]), False
     where = "%s:%d" % (info["decl_rel"], info["decl_line"])
     if info["decl_rel"] == t.get("path"):
-        return False, "대상 줄 %d(%s): 선언 %s 이 같은 파일" % (line, info["fn"], where), False
+        return False, "대상 줄 %d%s(%s): 선언 %s 이 같은 파일" % (line, shown, info["fn"], where), False
     if not _decl_in_prompt(t, info):
-        return False, "대상 줄 %d(%s): 선언 %s 이 물음에 들어갔는지 확인하지 못함" % (line, info["fn"], where), False
+        return False, "대상 줄 %d%s(%s): 선언 %s 이 물음에 들어갔는지 확인하지 못함" % (line, shown, info["fn"], where), False
     head = info["impl_head"][0] <= line <= info["impl_head"][1] and info["impl_rel"] == t.get("path")
     if info["cmp"] != "same":
-        return False, "대상 줄 %d(%s): 선언 %s(물음에 있음)과 구현 %s:%d 의 인자 형식이 %s(구현을 선언에 맞추는 길이 있을 수 있다)" % (
-            line, info["fn"], where, info["impl_rel"], info["impl_line"], "다름" if info["cmp"] == "diff" else "견주지 못함"), True
+        return False, "대상 줄 %d%s(%s): 선언 %s(물음에 있음)과 구현 %s:%d 의 인자 형식이 %s(구현을 선언에 맞추는 길이 있을 수 있다)" % (
+            line, shown, info["fn"], where, info["impl_rel"], info["impl_line"], "다름" if info["cmp"] == "diff" else "견주지 못함"), True
     if not head:                                               # (0.21.0) 확인한 사실만 적는다('고칠 수 있다'고 단정하지 않는다: 본문 줄이라도 헤더의 멤버 형식 등 조각 밖을 고쳐야 할 수 있다)
-        return False, "대상 줄 %d(%s): 함수 본문 줄이다(구현 머리가 아님). 선언 %s(물음에 있음)과 시그니처가 같아 선언·구현이 어긋나는 문제는 아니다" % (line, info["fn"], where), True
+        return False, "대상 줄 %d%s(%s): 함수 본문 줄이다(구현 머리가 아님). 선언 %s(물음에 있음)과 시그니처가 같아 선언·구현이 어긋나는 문제는 아니다" % (line, shown, info["fn"], where), True
     code = _issue_err_code(row)
     if code not in _SIG_ERR_CODES:                            # (0.20.5) 시그니처 컴파일 오류일 때만 조기 보류의 근거로 쓴다
-        return False, "대상 줄 %d(%s): 선언 %s(물음에 있음), 시그니처 같음, 구현 머리 줄이지만 이 대상이 시그니처 컴파일 오류가 아님(%s)" % (
-            line, info["fn"], where, code or (row["rule_id"] if hasattr(row, "keys") and "rule_id" in row.keys() else "규칙 이슈")), True
-    return True, "대상 줄 %d(%s, %s): 선언 %s(물음에 있음)과 구현 머리 %s:%d 의 시그니처(반환형·인자·const·참조 한정자)가 같고 대상 줄이 구현 머리다" % (
-        line, info["fn"], code, where, info["impl_rel"], info["impl_line"]), True
+        return False, "대상 줄 %d%s(%s): 선언 %s(물음에 있음), 시그니처 같음, 구현 머리 줄이지만 이 대상이 시그니처 컴파일 오류가 아님(%s)" % (
+            line, shown, info["fn"], where, code or (row["rule_id"] if hasattr(row, "keys") and "rule_id" in row.keys() else "규칙 이슈")), True
+    return True, "대상 줄 %d%s(%s, %s): 선언 %s(물음에 있음)과 구현 머리 %s:%d 의 시그니처(반환형·인자·const·참조 한정자)가 같고 대상 줄이 구현 머리다" % (
+        line, shown, info["fn"], code, where, info["impl_rel"], info["impl_line"]), True
 
 
 def _ev_field_where(ctx, t, aux, line, fld):
@@ -21991,7 +22115,7 @@ def _ev_field_where(ctx, t, aux, line, fld):
     dtxt = re.sub(r"^(?:(?:public|private|protected)\s*:\s*)+", "", " ".join(mm.group(0).split()))[:100]
     if crel != t.get("path"):
         return "사유의 이름 %s: %s 의 필드 선언 `%s` 이 %s:%d(다른 파일: 이 작업의 조각 밖)" % (fld, tname, dtxt, crel, dl)
-    inside = int(t.get("la") or 0) <= dl <= int(t.get("lb") or 0)
+    inside = int(t.get("la") or 0) <= (_cur_line(aux, cd, ls1, dl) or 0) <= int(t.get("lb") or 0)   # (0.22.4) 조각의 범위는 물음 좌표다
     return "사유의 이름 %s: %s 의 필드 선언 `%s` 이 %s:%d(같은 파일, %s)" % (fld, tname, dtxt, crel, dl, "조각 안" if inside else "조각 밖")
 
 
@@ -22035,7 +22159,8 @@ def _ev_name_where(ctx, t, holds):
             dl = bisect.bisect_right(ls1, p_) if p_ >= 0 else 0
             inside = bool(dl) and la <= dl <= lb
             out.append("사유의 이름 %s: %s 선언 `%s` 이 이 파일 %d줄(%s)" % (
-                w, "지역 변수" if r["kind"] == "local" else "함수 인자", dtxt, dl, "조각 안" if inside else "조각 밖"))
+                w, "지역 변수" if r["kind"] == "local" else "함수 인자", dtxt, _src_line(aux, P["d"], ls1, dl) if dl and P.get("d") is not None else dl,   # (0.22.4) 원본 줄
+                "조각 안" if inside else "조각 밖"))
         elif r.get("rel"):
             kind = ("클래스 %s 의 멤버" % r["cls"]) if r.get("cls") else ("멤버" if r["kind"] == "member" else "전역")
             loc = "%s:%d" % (r["rel"], r["line"]) if r.get("line") else r["rel"]
@@ -22043,7 +22168,7 @@ def _ev_name_where(ctx, t, holds):
             if r["rel"] != t.get("path"):
                 out.append("사유의 이름 %s: %s 선언 `%s` 이 %s(다른 파일: 이 작업의 조각 밖)" % (w, kind, dtxt, loc))
             else:
-                inside = bool(r.get("line")) and la <= r["line"] <= lb
+                inside = bool(r.get("line")) and la <= (_cur_line(aux, get_doc(ctx, r["rel"]), ls1, r["line"]) or 0) <= lb   # (0.22.4) 조각의 범위는 물음 좌표다
                 out.append("사유의 이름 %s: %s 선언 `%s` 이 %s(같은 파일, %s)" % (w, kind, dtxt, loc, "조각 안" if inside else "조각 밖"))
     return out
 
@@ -22166,6 +22291,9 @@ def _decl_impl_info(ctx, d0, f):
         return info
     ln, decl, dt, sd = pick
     diffs = _sig_diffs(sd, si)
+    if sd["ok"] and si["ok"]:                                  # (0.22.4) 판정(cmp)과 근거 글의 '인자 형식 같음·다름' 이 같은 값을 쓴다
+        dt = sd["params"]
+        info["it"] = it = si["params"]
     info.update(decl_rel=e["rel"], decl_line=ln, decl_text=decl, dt=dt, sig_decl=sd, sig_impl=si,
                 diffs=[k for k, _ko in diffs] if diffs is not None else None,
                 cmp="unknown" if (diffs is None or dt is None or it is None) else ("same" if not diffs else "diff"))
@@ -25400,7 +25528,7 @@ def lookup_decl(ctx, rel, struct, pos, name, big=()):
     return None
 
 
-def _decl_where(rel, dc, kind_ko, ls1=None, struct1=None, frag=None):
+def _decl_where(rel, dc, kind_ko, ls1=None, struct1=None, frag=None, ctx=None):
     """(0.21.0) [참고: 선언]의 변수·멤버 줄 끝에 붙이는 갈래와 선언 위치. 모델이 '이 선언을 이 조각에서 고칠 수 있는가'를 알 수 있게 한다.
     지역·인자: 이 파일 N줄(조각 밖). 멤버·전역: 파일:줄, 다른 파일이면 '다른 파일'. 참고의 글은 모두 읽기 전용이다"""
     k = kind_ko.get(dc.get("kind"), dc.get("kind") or "?")
@@ -25410,14 +25538,18 @@ def _decl_where(rel, dc, kind_ko, ls1=None, struct1=None, frag=None):
             return k
         while struct1 and p < len(struct1) and struct1[p].isspace():   # 선언 위치는 앞 문장의 ';' 바로 뒤다
             p += 1
-        return "%s, 이 파일 %d줄. 조각 밖" % (k, bisect.bisect_right(ls1, p))
+        ln = bisect.bisect_right(ls1, p)
+        if ctx is not None:                                    # (0.22.4) 파일의 줄은 원본 줄로 적는다
+            ln = _src_line((getattr(ctx, "_aux", None) or {}).get(rel), get_doc(ctx, rel), ls1, ln)
+        return "%s, 이 파일 %d줄. 조각 밖" % (k, ln)
     drel, dl = dc.get("rel"), dc.get("line")
     if not drel:
         return k
     loc = "%s:%d" % (drel, dl) if dl else drel
     if drel != rel:
         return "%s, 선언 %s. 다른 파일이라 이 조각에서 고칠 수 없다" % (k, loc)
-    if dl and ls1 and frag and bisect.bisect_right(ls1, frag[0]) <= dl <= bisect.bisect_right(ls1, max(frag[0], frag[1] - 1)):
+    dl1 = _cur_line((getattr(ctx, "_aux", None) or {}).get(rel), get_doc(ctx, rel), ls1, dl) if (ctx is not None and dl and ls1) else dl   # (0.22.4) 조각의 범위는 물음 좌표다
+    if dl1 and ls1 and frag and bisect.bisect_right(ls1, frag[0]) <= dl1 <= bisect.bisect_right(ls1, max(frag[0], frag[1] - 1)):
         return "%s, 선언 %s. 같은 파일, 조각 안" % (k, loc)
     return "%s, 선언 %s. 같은 파일의 조각 밖" % (k, loc)
 
@@ -25498,7 +25630,7 @@ def _decl_refs(ctx, rel, struct1, text1, ls1, big, members, a, b, limit):
                     for x in _macro_ref_lines(ctx, rel, n2, "초기값의 매크로. "):   # (0.20.0) 초기값의 매크로 값
                         add(x, 0, n2)
                 elif not (d2["kind"] in ("local", "param") and a <= d2.get("pos", -1) < b):
-                    add("- %s: %s  (%s)" % (n2, d2["text"], _decl_where(rel, d2, kind_ko, ls1, struct1, (a, b))), 0, n2)
+                    add("- %s: %s  (%s)" % (n2, d2["text"], _decl_where(rel, d2, kind_ko, ls1, struct1, (a, b), ctx)), 0, n2)
                     type_ref(d2["text"], n2)
 
     done_l, ptr_params = set(), {}
@@ -25518,7 +25650,10 @@ def _decl_refs(ctx, rel, struct1, text1, ls1, big, members, a, b, limit):
             pos = ps + m.start()
             if re.match(r"\s*\(", struct1[ps + m.end():ps + m.end() + 4]):       # 함수 호출: 머리글 한 줄
                 try:                                           # (0.19.6) 이름만으로 첫 후보를 고르지 않는다: 클래스·이름공간·파일 가시성·인자 수로 하나를 정한다
-                    cr = _call_ref(ctx, rel, struct1, pos, name)
+                    sp_ = _src_pos((getattr(ctx, "_aux", None) or {}).get(rel), pos)   # (0.22.4) 원본 위치. 새로 쓴 글 안이면 그 대상의 원본 위치
+                    if sp_ is None:
+                        sp_ = _i["start"] if hasattr(_i, "keys") and "start" in _i.keys() else pos
+                    cr = _call_ref(ctx, rel, struct1, pos, name, sp_)
                 except Exception as e:
                     LOG6.debug("%s: 호출 %s 의 참고를 고르지 못함(%s)" % (rel, name, e))
                     cr = None
@@ -25543,7 +25678,7 @@ def _decl_refs(ctx, rel, struct1, text1, ls1, big, members, a, b, limit):
             if dc["kind"] == "param" and (dc.get("is_pointer") or dc.get("is_array")):
                 ptr_params.setdefault(line, []).append(name)   # (0.21.0) 대상 줄이 쓰는 포인터·배열 인자: 가리키는 버퍼의 크기는 부르는 곳에 있다
             if not (dc["kind"] in ("local", "param") and a <= dpos < b):   # (0.20.0) 조각 안의 선언은 선언 줄만 다시 붙이지 않는다
-                add("- %s: %s  (%s%s)" % (name, dc["text"], _decl_where(rel, dc, kind_ko, ls1, struct1, (a, b)), "" if dc.get("certain") else ", 확정 아님"), 0, name)
+                add("- %s: %s  (%s%s)" % (name, dc["text"], _decl_where(rel, dc, kind_ko, ls1, struct1, (a, b), ctx), "" if dc.get("certain") else ", 확정 아님"), 0, name)
             deps(dc["text"], name, dpos if dpos >= 0 else pos)  # 의존 정보는 선언이 조각 안이든 밖이든 따로 붙인다
     try:                                                       # (0.19.6) 대상 줄이 속한 함수마다 선언·구현 대조(근거 보강과 같은 것)를 처음 물음에도 넣는다
         d0 = get_doc(ctx, rel)
@@ -25561,7 +25696,8 @@ def _decl_refs(ctx, rel, struct1, text1, ls1, big, members, a, b, limit):
         for f_ in (tfns_ if ptr_params else []):
             fe = ctx.store.q("SELECT end FROM functions WHERE path=? AND sig_start=?", (rel, f_["sig_start"]))
             fa_, fb_ = d0.line_of(f_["sig_start"]), d0.line_of(max((fe[0]["end"] if fe else f_["sig_start"]) - 1, f_["sig_start"]))
-            mine = OrderedDict.fromkeys(n_ for l_, ns in ptr_params.items() if fa_ <= l_ <= fb_ for n_ in ns)
+            src_l = {l_: _member_src_line(d0, l_, i_) for l_, i_ in members}   # (0.22.4) 대상 줄 -> 원본 줄
+            mine = OrderedDict.fromkeys(n_ for l_, ns in ptr_params.items() if fa_ <= src_l.get(l_, l_) <= fb_ for n_ in ns)
             pn = _fn_param_names(d0, f_)
             used = [(k, p_) for k, p_ in enumerate(pn) if p_ in mine]
             if not used or n_fn >= 2:
@@ -25569,6 +25705,10 @@ def _decl_refs(ctx, rel, struct1, text1, ls1, big, members, a, b, limit):
             n_fn += 1
             sites = _caller_sites(ctx, f_["name"], limit=4, target={"path": rel, "sig_start": f_["sig_start"]})
             if not sites:
+                hp_ = _param_pieces(d0.text[f_["sig_start"]:f_["body_start"]]) or []
+                used = [(k, p_) for k, p_ in used if k < len(hp_) and not re.search(r"\bvoid\s*\*", hp_[k][0])]   # (0.22.4) void* 는 버퍼가 아닐 때가 많다: 찾은 것이 없으면 적지 않는다(잡음)
+                if not used:
+                    continue
                 add("- 함수 %s 의 인자 %s: 가리키는 버퍼의 크기는 부르는 쪽이 정한다. 패키지에서 이 함수를 부르는 곳을 찾지 못했다(크기의 근거 없음)"
                     % (f_["name"], ", ".join(p_ for _k, p_ in used)), 2, "%s 를 부르는 곳" % f_["name"])
                 continue
@@ -25666,7 +25806,7 @@ def _member_type(e, name):
     return None
 
 
-def _call_target(ctx, rel, struct1, pos, name):
+def _call_target(ctx, rel, struct1, pos, name, src_pos=None):
     """(0.19.6) 호출 name( 의 꼴: 한정자, 객체, 인자 수, 감싼 함수. 돌려주는 값: {"qual", "rooted", "obj", "chain", "nargs", "encl", "encl_row"}
     (0.19.7) 한정자는 전체(A::C)를 보존한다. 객체는 이름 사슬(root.node -> ["root", "node"])로 읽고, 괄호·첨자가 낀 식이면 chain 을 None 으로 둔다."""
     pre = struct1[max(0, pos - 300):pos]
@@ -25713,21 +25853,23 @@ def _call_target(ctx, rel, struct1, pos, name):
         nargs = len([x for x in args if x]) if len(args) == 1 else len(args)
     encl, encl_row = None, None
     for r in ctx.store.q("SELECT name, path, sig_start, body_start, end FROM functions WHERE path=?", (rel,)):
-        if r["body_start"] <= pos < r["end"]:
+        if r["body_start"] <= (pos if src_pos is None else src_pos) < r["end"]:   # (0.22.4) 함수 범위는 원본 좌표다
             encl, encl_row = r["name"], dict(r)
     return {"qual": re.sub(r"\s+", "", mq.group(2))[:-2] if mq else ("" if glob_ else None), "rooted": bool(mq and mq.group(1)) or glob_,
             "obj": obj, "chain": chain, "nargs": nargs, "encl": encl, "encl_row": encl_row}
 
 
-def _call_ref(ctx, rel, struct1, pos, name):
+def _call_ref(ctx, rel, struct1, pos, name, src_pos=None):
     """(0.19.6) 호출 name( 의 참고로 붙일 함수 정의 하나를 고른다. 이름만 같은 다른 클래스·다른 인자 구조의 함수를 붙이지 않는다.
     차례: 소속 -> 파일 가시성(_pick_by_file) -> 인자 수(_fn_param_range). 하나로 정하지 못하면 amb, 맞는 것이 없으면 none(첫 후보를 붙이지 않는다).
     (0.19.7) 소속은 전체 이름으로 견준다: 정의의 소속 = 감싼 이름공간 + 한정자(_fn_full_scope).
       한정 호출 A::C::ping( 은 소속이 A::C 인 것만(앞에 :: 가 없으면 쓰는 곳의 이름공간 안쪽부터 바깥으로 찾는다)
       객체 호출은 이름 사슬(root.node.hit)의 형식을 끝까지(_resolve_class, _member_type) 확인한 때만. 사슬 중간을 같은 이름의 지역 변수로 보지 않는다
       한정 없는 호출은 감싼 메서드의 클래스(전체 이름), 없으면 쓰는 곳의 이름공간 안쪽부터의 자유 함수
+    (0.22.4) src_pos: struct1 이 규칙 수정을 반영한 본문이면 pos 에 대응하는 원본 위치(감싼 함수·이름공간을 찾는 데 쓴다). 없으면 pos
     돌려주는 값: {"kind": ok|amb|none, "name", "path", "line", "sig", "why", "n_name"}"""
-    ct = _call_target(ctx, rel, struct1, pos, name)
+    ct = _call_target(ctx, rel, struct1, pos, name, src_pos)
+    spos = pos if src_pos is None else src_pos
     esc = name.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     rows = [dict(r) for r in ctx.store.q("SELECT name, path, sig_start, body_start, end FROM functions WHERE name=? OR name LIKE ? ESCAPE '\\'",
                                          (name, "%::" + esc)) if r["name"] == name or r["name"].endswith("::" + name)]
@@ -25737,7 +25879,7 @@ def _call_ref(ctx, rel, struct1, pos, name):
     for r in rows:
         r["scope"] = _fn_full_scope(ctx, r)                         # 전체 소속
     names_txt = ", ".join(sorted({("%s::%s" % (r["scope"], name)) if r["scope"] else name for r in rows}))[:140]
-    here = _ns_chain(ctx, rel, pos)                            # 쓰는 곳의 이름공간
+    here = _ns_chain(ctx, rel, spos)                            # 쓰는 곳의 이름공간
     own = _fn_full_scope(ctx, ct["encl_row"]) if ct["encl_row"] and "::" in (ct["encl"] or "") else ""
     want_list, basis = None, ""
     if ct["qual"] == "" and ct["rooted"]:                      # (0.19.8) ::f( : 전역 이름공간의 자유 함수만(감싼 이름공간의 같은 이름이 아님)
@@ -25759,7 +25901,7 @@ def _call_ref(ctx, rel, struct1, pos, name):
                 return res
             cur_full, cur_e = own, None
             if len(ct["chain"]) > 1:
-                cur_e, cur_full = _resolve_class(ctx, rel, pos, own)
+                cur_e, cur_full = _resolve_class(ctx, rel, spos, own)
             rest = ct["chain"][1:]
         else:
             try:
@@ -25769,7 +25911,7 @@ def _call_ref(ctx, rel, struct1, pos, name):
             if not dec or dec.get("kind") == "candidates":
                 res.update(kind="amb", why="객체 %s 의 선언을 하나로 찾지 못해 같은 이름의 후보 %d곳(%s)을 붙이지 않는다" % (ct["chain"][0], len(rows), names_txt))
                 return res
-            cur_e, cur_full = _resolve_class(ctx, rel, pos, _decl_before(str(dec.get("text") or ""), ct["chain"][0]))
+            cur_e, cur_full = _resolve_class(ctx, rel, spos, _decl_before(str(dec.get("text") or ""), ct["chain"][0]))
             rest = ct["chain"][1:]
         for mname in rest:                                     # 사슬의 멤버를 차례로 따라간다
             if cur_e is None:
@@ -26028,7 +26170,7 @@ def _make_task(rel, d, text1, ls1, big, members, la, lb, fn, guidance, env_txt, 
         if i["rule_id"] == "R-T3-BUILD-ERR" and i["detail"]:      # (0.16.4) 대상 컴파일러가 이 줄에서 낸 오류와 고치는 방법
             targets.append("  (컴파일 오류) %s" % i["detail"][:400])
     context = note_ctx
-    if fn and fn[0]["start_line"] < la:
+    if fn and fn[0]["start_line"] < _src_line(aux, d, ls1, la):   # (0.22.4) 함수의 줄은 원본 좌표다
         context += "\n[참고: 이 조각이 속한 함수]\n%s\n" % d.text[fn[0]["sig_start"]:fn[0]["body_start"]].strip()[:600]
     refs_text = ""
     enc_t = dec_t = scrt_t = ftxt = ""                         # (0.20.0) 참고의 부분들. 선언 참고는 나머지를 다 만든 뒤 남는 송신 토큰으로 채운다
@@ -26061,7 +26203,7 @@ def _make_task(rel, d, text1, ls1, big, members, la, lb, fn, guidance, env_txt, 
     api = _api_spec_block("\n".join(targets), view if wide_api else "", (aux or {}).get("ctx").env if (aux or {}).get("ctx") else None,   # 조각의 다른 호출(대상이 아닌 줄)의 명세는 고칠 것처럼 보이는 잡음이었다. 요청문·컴파일 오류 작업은 조각 전체를 본다
                           scrt=any(i["rule_id"] == "R-T3-CRT-SECURE-REST" for _l, i in members))   # (0.15.3) 이 작업의 호출에 대한 명세만. (0.20.1) 보안 CRT 작업은 받는 함수만 꼴을
     fmt = {"env": env_txt, "guidance": "\n".join(guidance), "targets": "\n".join(targets),
-           "context": "", "path": rel, "start_line": la, "end_line": lb, "code": view}
+           "context": "", "path": rel, "start_line": _src_line(aux, d, ls1, la), "end_line": _src_line(aux, d, ls1, lb), "code": view}   # (0.22.4) '원본 N~M줄' 은 원본 좌표로
     ref_meta = {}
     if aux and aux.get("limit", 0) > 0:
         lim_c = int(aux["limit"])
@@ -26099,6 +26241,7 @@ def _make_task(rel, d, text1, ls1, big, members, la, lb, fn, guidance, env_txt, 
     return {"path": rel, "refs_text": refs_text, "issue_ids": [i["id"] for _l, i in members], "text1": text1, "ls1": ls1, "segs": segs,
             "view": view, "codec": d.codec, "t_first": members[0][0], "t_last": members[-1][0], "la": la, "lb": lb,
             "vline_of": dict(vline_of),                       # (0.20.5) 대상 줄 -> 조각 안 줄 번호(HOLD 사유를 대상에 잇는다)
+            "pos_of": {_iid(i): {"src": _member_src_line(d, l, i), "cur": l, "view": vline_of.get(l)} for l, i in members},   # (0.22.4) 대상마다 원본 줄, 수정 후 줄, 조각 안 줄
             "fmt": fmt, "ref_meta": ref_meta,                 # (0.20.0) 선언 참고의 예산(기본 토큰, 남은 글자, 쓴 글자)
             "plan": {"d": d, "big": big, "fn": fn, "guidance": guidance, "env": env_txt, "members": list(members), "aux": aux},
             "view_edits": list((aux or {}).get("view_edits") or []), "view_post": (aux or {}).get("view_post"),
@@ -26370,6 +26513,7 @@ def plan_tasks(ctx, only_ids=None):
         struct1 = mask_preprocessor(mask_code(text1)[0])
         aux = {"ctx": ctx, "struct1": struct1, "blocks1": block_tree(_apply_brace_macros(struct1))[0], "text1": text1,   # (0.20.4) 원문: 리터럴 길이(C1·C2)와 근거의 원문 줄
                "limit": int(lim.get("ref_chars", 1500) or 0) if lim.get("ref_decl", True) else 0,
+               "src_edits": [dict(e) for e in e0],             # (0.22.4) 스냅샷 -> text1 의 규칙 수정: 위치를 원본으로 되돌릴 때 쓴다
                "view_edits": vE, "view_post": text_post if vE else None,   # (0.14.1) 조각에 반영한 기준 실행의 수정과 반영 전 본문
                "ipos": ipos}                                   # (0.21.0) 이슈의 자리
         ctx._aux[rel] = aux
@@ -36117,7 +36261,7 @@ USAGE = [
     ("환경값", [
         ("--from-vs, --to-vs", "필수", "", "2005, 2008, 2010, 2012, 2013, 2015, 2017, 2019, 2022, 2026 가운데 원본과 대상. 대상이 원본보다 뒤여야 한다"),
         ("--to-cpp", "C++17 로", "--to-cpp c++17", "대상 언어 표준. c++14(기본), c++17, c++20, c++23preview, c++23, c++latest. 대상 VS 가 2015 이상일 때만 뜻이 있고, "
-         "대상 VS 가 그 표준을 지원해야 한다(c++17 은 2017, c++20 은 2019, c++23preview 는 2022, c++23 은 2026 부터)"),
+         "대상 VS 가 그 표준을 지원해야 한다(c++17 은 2017, c++20 은 2019, c++23preview 는 2022, c++23 은 2026 부터). c++latest 는 c++23 기준으로 규칙을 고르고 경고한다"),
         ("--to-cpp", "C++20 으로", "--to-cpp c++20", "c++20 이상이면 준수 모드가 함께 켜진다"),
         ("--from-cpp", "원본이 이미 C++17", "vupdate run --package {PKG} --from-vs 2017 --to-vs 2022 --from-cpp c++17 --to-cpp c++20",
          "원본 언어 표준. 원본 VS 가 2015 이상일 때만 준다(기본 c++14). 원본에서 이미 맞춘 판의 규칙(c++17 규칙)은 끈다"),
@@ -36353,7 +36497,8 @@ def build_parser():
     r.add_argument("--to-cpp", dest="to_cpp", metavar="c++14|c++17|c++20|c++23preview|c++23|c++latest",
                    help="대상 C++ 언어 표준(/std:). --to-vs 가 컴파일러(제품·툴셋)라면 이것은 그 컴파일러로 빌드할 언어의 판이다. "
                         "기본 c++14(VS2015 이상의 기본값). c++17 이상이면 그 판에서 없어진 기능(auto_ptr, std::tr1 등)의 규칙이 켜진다. "
-                        "대상 VS 가 지원하지 않는 표준은 받지 않는다(c++17 은 2017, c++20 은 2019, c++23preview 는 2022, c++23 은 2026 부터)")
+                        "대상 VS 가 지원하지 않는 표준은 받지 않는다(c++17 은 2017, c++20 은 2019, c++23preview 는 2022, c++23 은 2026 부터). "
+                        "(0.22.3) c++latest 는 c++23 기준으로 규칙을 고르고 경고한다(컴파일 옵션은 그대로)")
     r.add_argument("--from-cpp", dest="from_cpp", metavar="c++14|c++17|c++20|c++23preview|c++23|c++latest",
                    help="원본 C++ 언어 표준. 원본 VS 가 2015 이상일 때만 준다(기본 c++14. 2013 이전은 고르는 설정이 없다). "
                         "원본이 이미 그 판으로 빌드하던 코드면 그 판의 규칙을 끈다(예: --from-cpp c++17 이면 c++17 규칙은 끈다)")

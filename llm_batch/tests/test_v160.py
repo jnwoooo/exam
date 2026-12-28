@@ -70,8 +70,10 @@ check("언어 표준: 지원하면 받음(2022+c++23preview, 2026+c++23, 2017+c+
       not err(to_cpp="c++23preview") and not err(to_vs="2026", to_cpp="c++23") and not err(to_vs="2017", to_cpp="c++17")
       and not err(to_vs="2015", to_cpp="c++latest"))
 check("원본 표준이 대상보다 높으면 0.15 와 같은 오류를 먼저 낸다", "보다 낮습니다" in err(from_vs="2017", from_cpp="c++20", to_cpp="c++17"))
-check("c++23preview 와 c++23 은 같은 순위, c++latest 는 그보다 위",
-      V.std_rank("c++23preview") == V.std_rank("c++23") < V.std_rank("c++latest") and V.std_rank("c++20") < V.std_rank("c++23"))
+NEW223 = tuple(int(x) for x in V.VERSION.split(".")[:3]) >= (0, 22, 3)   # (0.22.3) c++latest 를 c++23 기준으로 처리하는가
+check("c++23preview 와 c++23 은 같은 순위, c++latest 는 그보다 위(0.22.3 부터 c++23 과 같음)",
+      V.std_rank("c++23preview") == V.std_rank("c++23")
+      and (V.std_rank("c++latest") == V.std_rank("c++23") if NEW223 else V.std_rank("c++23") < V.std_rank("c++latest")) and V.std_rank("c++20") < V.std_rank("c++23"))
 check("준수 모드: c++latest 는 대상 VS2019 부터만 켜고, c++20·c++23preview 는 켠다",
       env(to_vs="2017", to_cpp="c++latest")["conformance"] == "off" and env(to_vs="2019", to_cpp="c++latest")["conformance"] == "on"
       and env(to_cpp="c++20")["conformance"] == "on" and env(to_cpp="c++23preview")["conformance"] == "on")
