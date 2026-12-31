@@ -45,7 +45,7 @@ body = json.loads("\n".join(l for l in full.splitlines() if not l.strip().starts
 flat = "".join(l[len("  //   "):] if l.startswith("  //   ") else "\n" for l in full.splitlines())   # 110 자로 나눈 설명을 잇는다
 keys = [max(a.option_strings, key=len).lstrip("-") for _k, a in V._run_actions()]
 check("2: options-example 이 이 판의 모든 run 옵션을 담고(JSONC 로 읽힘) 판 번호가 맞음",
-      list(body) == keys and full.startswith("// vupdate %s 의 run 옵션 예시" % V.VERSION))
+      sorted(body) == sorted(keys) and full.startswith("// vupdate %s 의 run 옵션 전체 예시" % V.VERSION))   # (0.22.6) 차례는 묶음별이다
 check("2: 최소 예시에 to-os 를 넣음(없으면 WINVER 는 수동 검토), 설명에 0.16.16~ 의 보류 동작이 있음",
       mini.get("to-os") == "Windows 10" and "주지 않으면 값을 추정해 올리지 않고 수동 검토" in flat and "Release|x64" in flat)
 cfg = os.path.join(vdir, "config")

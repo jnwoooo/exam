@@ -581,7 +581,7 @@ exj = json.loads("\n".join(l for l in ex.split("\n") if not re.match(r"^\s*//", 
 mini = json.load(open(os.path.join(exdir, "run_options.min.json"), encoding="utf-8"))
 ns2 = V.build_parser().parse_args(json_to_args(mini))
 check("options-example: 모든 run 옵션을 설명 주석과 함께(주석을 빼면 JSON), 최소 예시는 실제 요청문(ask)으로 실행 옵션이 됨",
-      set(exj) == {k for k, _a in V._run_actions()} and "// --fix-level" in ex and "// --scrt-track" not in ex and ns2.ask == mini["ask"] and "구조체" in " ".join(ns2.ask))
+      set(exj) == {k for k, _a in V._run_actions()} and '"fix-level": ' in ex and "scrt-track" not in ex and ns2.ask == mini["ask"] and "구조체" in " ".join(ns2.ask))
 ps = open(os.path.join(vdir, "Invoke-VupdateJson.ps1"), "rb").read()
 check("Invoke-VupdateJson.ps1: BOM, CRLF, 주석 줄 빼기, 켬/끔·배열·null 처리", ps[:3] == b"\xef\xbb\xbf" and b"\r\n" in ps and b"\n" not in ps.replace(b"\r\n", b"")
       and "'^\\s*//'".encode() in ps and b"System.Array" in ps and b"$Flags" in ps)

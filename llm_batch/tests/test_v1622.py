@@ -49,7 +49,8 @@ subprocess.run([sys.executable, os.path.join(vdir, "vupdate.py"), "options-examp
 full = open(os.path.join(out, "run_options.example.jsonc"), encoding="utf-8").read()
 mini = json.load(open(os.path.join(out, "run_options.min.json"), encoding="utf-8"))
 body = json.loads("\n".join(l for l in full.splitlines() if not l.strip().startswith("//")))
-check("3: 옵션 예시(전체·최소)에 build-error-files 3000 이 있음", body.get("build-error-files") == "3000" and mini.get("build-error-files") == "3000")
+check("3: 전체 예시에 build-error-files 의 기본값 3000 이 적혀 있고 값은 비어 있음(0.22.6: 적으면 server.json 의 값을 덮는다)",
+      "build-error-files" in body and body["build-error-files"] is None and "[기본] 3000 (server.json 의 limits.build_error_files" in full and "build-error-files" not in mini)
 cfg = os.path.join(vdir, "config")
 if os.path.isfile(os.path.join(cfg, "run_options.example.jsonc")):
     check("3: 배포된 config/run_options.example.jsonc, run_options.min.json 이 이 판의 생성 결과와 같고 server.json 에 build_error_files 3000",

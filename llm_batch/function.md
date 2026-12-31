@@ -2,7 +2,7 @@
 
 | 항목 | 내용 |
 |---|---|
-| 대상 | `vupdate.py` (36910 줄) — 최상위 함수 1041 개, 클래스 10 개 |
+| 대상 | `vupdate.py` (37006 줄) — 최상위 함수 1042 개, 클래스 10 개 |
 | 줄 | 누르면 그 함수의 `def` 줄로 간다(GitHub·VS Code) |
 | 하는 일 | 함수 설명의 첫 문장(판 표시는 뺌) |
 | 쓰는 단계 | 그 단계 함수에서 호출을 따라가 닿는 단계. **굵게** = 단계 함수 자신, 공통 = S 단계 8 개 이상, 명령 = run 밖의 명령(llmcheck·selftest 등)만, 적재 시 = 모듈을 읽을 때(규칙 표·로거), — (호출 없음) = vupdate.py 안에서 부르는 곳이 없음(시험 코드만 쓰는 것 포함. 정리 후보) |
@@ -37,7 +37,7 @@
 - [M12 컴파일 환경 점검 — compile-check (0.22.0. 138_추가_0.22.0.md)](#s23) — 21 개, 34583 줄부터
 - [M12 부가명령 — 서버 점검(llmcheck)](#s24) — 4 개, 35365 줄부터
 - [M11 명령줄 — run / preflight / status / rules / selftest (llmcheck, compile-check 는 M12)](#s25) — 20 개, 35579 줄부터
-- [M13 사용 예 — 옵션별 사용 예(vupdate examples)](#s26) — 10 개, 36444 줄부터
+- [M13 사용 예 — 옵션별 사용 예(vupdate examples)](#s26) — 11 개, 36444 줄부터
 
 <a id="s01"></a>
 ## M01 공통 — 상수, 로그, 작은 유틸
@@ -1241,7 +1241,8 @@
 | [36598](vupdate.py#L36598) | `_run_actions` | run 명령의 옵션 [(키, argparse action)] | 시작 |
 | [36612](vupdate.py#L36612) | `_opt_kind` | 옵션의 꼴: flag(켬/끔), list(여러 번 줄 수 있음), value | 시작 |
 | [36621](vupdate.py#L36621) | `run_options_of` | 이번 실행의 run 옵션 전체를 {옵션: 값} 으로 | 시작 |
-| [36649](vupdate.py#L36649) | `cmd_options_example` | 모든 run 옵션을 설명 주석과 함께 담은 예시와 최소 예시를 만든다 | 명령 |
-| [36683](vupdate.py#L36683) | `cmd_examples` | 명령 examples: 옵션별 사용 예 | 명령 |
-| [36688](vupdate.py#L36688) | `build_parser` | 명령줄 인자 정의 | 명령 |
-| [36879](vupdate.py#L36879) | `main` | 진입점: 인자 해석 → 명령 실행 | 명령 |
+| [36643](vupdate.py#L36643) | `_opt_cfg` | 비우면 서버 설정을 따르는 옵션의 기본값 글 | 적재 시 |
+| [36738](vupdate.py#L36738) | `cmd_options_example` | 모든 run 옵션을 설명 주석과 함께 담은 예시와 최소 예시를 만든다 | 명령 |
+| [36779](vupdate.py#L36779) | `cmd_examples` | 명령 examples: 옵션별 사용 예 | 명령 |
+| [36784](vupdate.py#L36784) | `build_parser` | 명령줄 인자 정의 | 명령 |
+| [36975](vupdate.py#L36975) | `main` | 진입점: 인자 해석 → 명령 실행 | 명령 |

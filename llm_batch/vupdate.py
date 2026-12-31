@@ -141,7 +141,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 목적: 모든 구획이 같이 쓰는 최소한의 도구. 로그 접두어 규칙을 여기서 보장한다.
 # ============================================================================
 APP = "vupdate"
-VERSION = "0.22.5"
+VERSION = "0.22.6"
 
 STAGES = [("S0", "준비"), ("S1", "인벤토리"), ("S2", "탐지"), ("S3", "설정흡수"),
           ("S4", "규칙적용"), ("S5", "영향분석"), ("S6", "sLLM수정"), ("S7", "병합"),
@@ -36640,40 +36640,136 @@ def run_options_of(args, base=None):
     return data
 
 
-_OPT_EXAMPLES = {"package": "D:/src/PKG_A", "from-vs": "2008", "to-vs": "2022", "compat-llm": "3", "to-os": "Windows 10",   # (0.16.21) to-os: 없으면 WINVER 는 수동 검토
-                 "build-error-files": "3000",                 # (0.16.22) 원본 컴파일 오류를 모으는 번역 단위 수의 상한(기본값)
-                 "hold-evidence-rounds": "1",                 # (0.19.5) 근거 보강 재질문 횟수(기본 1, 1~5)
-                 "ask": ["WriteLog 호출에 줄 번호 인자(__LINE__)를 추가한다", "g_data 배열을 구조체 배열로 바꾼다"]}
+def _opt_cfg(sec, key):
+    """(0.22.6) 비우면 서버 설정을 따르는 옵션의 기본값 글. 값은 내장 기본값(DEFAULT_SERVER)에서 읽어 설명이 코드와 어긋나지 않게 한다"""
+    v = DEFAULT_SERVER[sec][key]
+    return "%s (server.json 의 %s.%s. 여기에 적으면 그 값보다 앞선다)" % (json.dumps(v), sec, key)
+
+
+_RETRY_RUN_OPTS = ("max-parallel", "llm-endpoint", "fix-level", "post-check", "ask-match", "hold-evidence-rounds", "vs-path", "sdk-path")   # (0.22.6) 재처리에서 바꿀 수 있는 run 옵션
+# (0.22.6) 전체 예시(run_options.example.jsonc)에 넣는 항목: (묶음, [(옵션, 적어 둘 값, 기본값 글, 고를 수 있는 값, [설명 줄])])
+# 적어 둘 값: 기본값이 늘 같은 옵션은 그 값, 비웠을 때 다른 옵션이나 server.json 을 따르는 옵션은 None(null).
+_OPT_DOCS = [
+    ("대상", [
+        ("package", "D:/src/PKG_A", "없음(꼭 적는다)", "", ["대상 패키지 폴더. 원본은 고치지 않는다"]),
+        ("from-vs", "2008", "없음(꼭 적는다)", ", ".join(str(y) for y in sorted(VERSION_MAP)), ["원본 Visual Studio 의 제품 연도"]),
+        ("to-vs", "2022", "없음(꼭 적는다)", ", ".join(str(y) for y in sorted(VERSION_MAP)), ["대상 Visual Studio 의 제품 연도. 원본보다 뒤여야 한다"]),
+        ("only", None, "전체", "", ["처리할 파일 범위. 패키지 기준 경로의 와일드카드(예: \"Src/Net/*\"). 여럿이면 배열"]),
+    ]),
+    ("컴파일러와 언어", [
+        ("to-cpp", None, "c++14 (대상 VS 가 2015 이상일 때)", ", ".join(STD_ORDER), [
+            "대상 C++ 언어 표준. 그 표준에서 없어진 기능(auto_ptr 등)의 규칙이 켜진다",
+            "쓸 수 있는 VS: c++17 은 2017, c++20 은 2019, c++23preview 는 2022, c++23 은 2026 부터",
+            "c++latest 는 c++23 기준으로 규칙을 고르고 경고한다. 대상 VS 가 2013 이하면 비운다(적으면 입력 오류)"]),
+        ("from-cpp", None, "c++14 (원본 VS 가 2015 이상일 때)", ", ".join(STD_ORDER), [
+            "원본 C++ 언어 표준. 원본이 이미 그 표준으로 빌드하던 코드면 그 표준의 규칙을 끈다", "원본 VS 가 2013 이하면 비운다(적으면 입력 오류)"]),
+        ("platform", "keep", "keep", "keep, x86, x64", [
+            "대상 플랫폼. x64 면 64비트 규칙이 켜진다", "컴파일 검사도 이 플랫폼의 프로젝트 구성으로 한다(x64 면 Release|x64, Debug|x64 순. keep 이면 Release|Win32 먼저)"]),
+        ("conformance", None, "off. to-cpp 가 c++20 이상이면 on", "off, on", [
+            "준수 모드(/permissive-). on 이면 표준에 엄격한 검사로 확인하고 그 규칙이 켜진다", "c++20 이상에서는 off 로 적어도 켠다(VS2015·2017 의 c++latest 는 예외)"]),
+        ("from-msvc", None, "없음", "예: 14.30", ["원본 MSVC 툴셋 판. 같은 VS 안에서 업데이트만 옮길 때 to-msvc 와 함께 적는다(from-vs 와 to-vs 가 같은 경우)"]),
+        ("to-msvc", None, "컴파일러가 있으면 그 판을 읽는다", "예: 14.38, 14.44, 14.50, 14.51, 14.52", [
+            "대상 MSVC 툴셋 판. 컴파일러가 없는 PC 에서 알려 준다", "비우고 컴파일러도 없으면 VS2026 은 14.51 이상으로 본다"]),
+        ("vs-path", None, "자동으로 찾는다. 환경변수 VUPDATE_VS_PATH 가 있으면 그 값", "", ["Visual Studio 설치 폴더. 자동으로 찾은 것이 틀릴 때만 적는다"]),
+        ("sdk-path", None, "자동으로 찾는다. 환경변수 VUPDATE_SDK_PATH 가 있으면 그 값", "", ["Windows SDK 폴더(예: \"C:/Program Files (x86)/Windows Kits/10\")"]),
+    ]),
+    ("OS 와 DB", [
+        ("from-os", None, "없음", "예: Windows 7", ["원본 OS. sLLM 물음의 [환경]과 보고서에 적힌다"]),
+        ("to-os", "Windows 10", "없음", "예: Windows 10, Windows 11, Windows Server 2022", [
+            "대상 OS. 낮은 WINVER·_WIN32_WINNT 를 이 OS 의 값으로 올린다", "주지 않으면 값을 추정해 올리지 않고 수동 검토로 둔다"]),
+        ("from-db", None, "없음", "예: 2008, 2008R2, 2012, 2014, 2016, 2017, 2019, 2022, 2025, Oracle 11g", [
+            "원본 DB. from-db 와 to-db 에 SQL Server 의 판을 적으면 그 사이에 바뀐 것의 규칙이 켜진다", "다른 DB 는 sLLM 물음의 [환경]과 보고서에만 적힌다"]),
+        ("to-db", None, "없음", "from-db 와 같다", ["대상 DB. 원본보다 앞선 판이면 입력 오류"]),
+    ]),
+    ("요청", [
+        ("ask", ["WriteLog 호출에 줄 번호 인자(__LINE__)를 추가한다", "g_data 배열을 구조체 배열로 바꾼다"], "없음", "", [
+            "하려는 일을 글로 적은 요청문. 여럿이면 배열로 나눠 적는다(각각 따로 분석한다). sLLM 이 필요하다", "예시 글이다. 실제 요청으로 바꾸거나, 요청이 없으면 null 로 둔다"]),
+        ("ask-match", None, _opt_cfg("limits", "ask_match_level"), "1, 2, 3, 4", [
+            "요청문의 이름을 코드에서 찾는 범위. 넓힐수록 관계없는 이름이 섞인다(잡힌 것은 out/ask_trace.md)",
+            "1: 정확히 같은 이름 / 2: 대소문자만 다른 이름까지 / 3: 그 낱말이 든 이름까지(tc -> m_nTc) / 4: 그 글자가 든 이름까지"]),
+        ("request", None, "없음", "", ["정형 요청 파일(경로 또는 config/requests 안의 이름). 배열 -> 구조체의 필드 이름을 직접 정할 때 쓴다", "형식: config/requests/EXAMPLE.json"]),
+    ]),
+    ("고치는 범위와 깊이", [
+        ("scope", "build", "build", ", ".join(SCOPES), [
+            "어느 단계의 문제까지 고칠지. 프로젝트 설정 안내는 늘 낸다",
+            "build: 1~3단계(빌드 실패, 실행·동작) / warn: + 4단계 경고(strcpy 같은 보안 CRT 경고 줄 포함) / all: + 5단계 권고",
+            "suppress: build 와 같이 분석하되 고친 코드 사본을 만들지 않는다"]),
+        ("compat-llm", "3", "3", "1, 2, 3", [
+            "환경 호환성 항목의 처리 깊이. 위 단계는 아래 단계의 일을 모두 한다",
+            "1: 규칙의 기계적 변경과 설정 처리 / 2: + 크기를 확인한 배열의 strcpy, strcat, sprintf 를 보안 함수로(scope 가 warn 이상일 때만)",
+            "3: + 남은 항목을 sLLM 에 맡긴다. 시작 전에 sLLM 연결을 확인하고, 닿지 않으면 멈춘다(종료 코드 2)"]),
+        ("fix-level", None, _opt_cfg("limits", "fix_level"), "1, 2, 3", [
+            "자동 수정의 적극성",
+            "3: 선언을 바꾼 수정이면 영향받는 곳까지 함께 고친다. 보안 함수는 전역·필드·포인터·인자까지 따라가 크기를 확인한다",
+            "2: 선언을 바꾸는 sLLM 수정은 받지 않는다. 보안 함수는 전역·2차원 배열까지만 따라간다 / 1: 2 와 같되 보안 함수를 따라가지 않는다"]),
+        ("no-llm", False, "false", "false, true", ["true 면 sLLM 을 쓰지 않는다. 규칙 수정만 하고 sLLM 대상은 수동 검토로 보낸다. ask 도 분석하지 못한다"]),
+        ("rules", None, "config/rules.json (없으면 내장 규칙만)", "", ["추가 규칙 파일. 형식: config/EXAMPLE_rules.json"]),
+    ]),
+    ("컴파일 확인", [
+        ("compile-check", None, _opt_cfg("limits", "compile_check"), "false, true", [
+            "true 면 고치기 전에 컴파일 환경을 점검한다(컴파일러가 도는가, 원본의 헤더를 찾는가). 통과하면 이어서 진행한다",
+            "config/include_dirs.json 을 검토해야 하면 종료 코드 5, 컴파일러를 쓸 수 없으면 2 로 멈춘다", "no-compile 과 같이 켤 수 없다. 점검만 하려면 명령 'vupdate compile-check'"]),
+        ("build-error-files", None, _opt_cfg("limits", "build_error_files"), "0 이상의 정수", [
+            "원본을 대상 설정으로 컴파일해 오류를 모을 소스(.cpp 등) 수의 상한. 0 이면 하지 않는다", "compat-llm 3 이고 컴파일러가 있을 때만 한다"]),
+        ("no-compile", False, "false", "false, true", ["true 면 고친 파일의 컴파일 검사를 하지 않는다. 원본 컴파일 오류도 모으지 않는다"]),
+    ]),
+    ("sLLM", [
+        ("llm-endpoint", None, "환경변수 VUPDATE_LLM_ENDPOINT, 없으면 server.json 의 llm.endpoint", "", ["sLLM 주소(예: \"http://localhost:8000/v1\")"]),
+        ("max-parallel", None, _opt_cfg("llm", "max_parallel").replace("여기에 적으면 그 값보다 앞선다", "그 값 이하로만 낮출 수 있다"), "1 이상의 정수", ["sLLM 동시 요청 수"]),
+        ("hold-evidence-rounds", None, _opt_cfg("llm", "hold_evidence_rounds"), "1, 2, 3, 4, 5", [
+            "sLLM 이 근거 부족(HOLD)으로 답하면 도구가 코드에서 근거를 찾아 다시 묻는 횟수", "더 찾은 근거가 없으면 횟수가 남아도 멈춘다"]),
+        ("post-check", None, _opt_cfg("limits", "post_check"), "false, true", ["true 면 컴파일로 확인할 수 없는 파일의 수정을 sLLM 이 재검토한다(호출이 늘어난다)"]),
+        ("server-config", None, "config/server.json", "", ["서버 설정 파일"]),
+    ]),
+    ("실행 방식", [
+        ("dry-run", False, "false", "false, true", ["true 면 탐지까지만 하고 보고한다. 코드를 고치지 않는다"]),
+        ("retry", None, "없음", "", [
+            "끝난 실행 폴더(예: \"D:/vupdate/out/PKG_A/20261231_090000\"). 그 폴더의 out/retry_list.md 에서 '- 다시: 예' 로 고른 것만 sLLM 에 다시 묻는다",
+            "패키지와 옵션은 기준 실행의 값을 쓴다. 함께 바꿀 수 있는 것: " + ", ".join(_RETRY_RUN_OPTS)]),
+        ("console-encoding", None, "시스템 기본값", "예: utf-8", ["콘솔 출력 인코딩"]),
+    ]),
+]
+_OPT_MINI = OrderedDict([                                      # (0.22.6) 최소 예시. 기본값과 같거나 server.json 이 정하는 옵션(build-error-files)은 넣지 않는다
+    ("package", "D:/src/PKG_A"), ("from-vs", "2008"), ("to-vs", "2022"), ("to-os", "Windows 10"), ("from-db", "2008"), ("to-db", "2025"),
+    ("scope", "build"), ("compat-llm", "3"),
+    ("ask", ["WriteLog 호출에 줄 번호 인자(__LINE__)를 추가한다", "g_data 배열을 구조체 배열로 바꾼다"])])
 
 
 def cmd_options_example(args):
-    """(0.14.6) 모든 run 옵션을 설명 주석과 함께 담은 예시와 최소 예시를 만든다"""
+    """(0.14.6) 모든 run 옵션을 설명 주석과 함께 담은 예시와 최소 예시를 만든다. (0.22.6) 항목과 설명은 _OPT_DOCS 가 정한다"""
     out = os.path.abspath(getattr(args, "out", None) or ".")
     os.makedirs(out, exist_ok=True)
-    acts = _run_actions()
-    L = ["// vupdate %s 의 run 옵션 예시. Invoke-VupdateJson.ps1 -Options 이 파일 로 실행한다." % VERSION,
-         "// 꼴: \"옵션\": 값. 줄 전체가 // 로 시작하는 줄은 설명이다(PowerShell 이 읽기 전에 뺀다. 값 뒤에 // 를 붙이지 않는다).",
-         "// null 이나 \"\" 는 주지 않은 것이다. 켬/끔 옵션은 true/false. 여러 번 주는 옵션(ask, only)은 글 하나(\"…\") 또는 배열([\"…\", \"…\"]).",
-         "// 실행이 끝나면 실행 폴더의 run.json 의 options 에 이번 옵션이 남는다. run.json 을 -Options 로 주면 같은 옵션으로 다시 돈다.",
-         "// 경로의 역슬래시는 두 번(\\\\) 쓰거나 / 를 쓴다. 요청문(ask)은 실제 요청 글을 그대로 적는다.", "{"]
-    for n, (key, a) in enumerate(acts):
-        kind = _opt_kind(a)
-        hlp = " ".join(str(a.help or "").replace("%%", "%").split())
-        L.append("  // --%s%s" % (key, (" (%s)" % {"flag": "켬/끔: true 면 켠다", "list": "여러 개: 배열"}[kind]) if kind != "value" else ""))
-        for k in range(0, len(hlp), 110):
-            L.append("  //   " + hlp[k:k + 110])
-        if getattr(a, "choices", None):
-            L.append("  //   고를 수 있는 값: " + ", ".join(str(c) for c in a.choices))
-        if key in RUN_TOP_OPTS:
-            L.append("  //   (run 앞에 붙는 공통 옵션)")
-        v = _OPT_EXAMPLES.get(key, False if kind == "flag" else None)
-        L.append("  %s: %s%s" % (json.dumps(key), json.dumps(v, ensure_ascii=False), "," if n < len(acts) - 1 else ""))
+    docs = [(g, list(rows)) for g, rows in _OPT_DOCS]
+    acts = OrderedDict(_run_actions())
+    known = {r[0] for _g, rows in docs for r in rows}
+    docs = [(g, [r for r in rows if r[0] in acts]) for g, rows in docs]   # 없앤 옵션은 예시에서도 빠진다
+    rest = [(k, False if _opt_kind(a) == "flag" else None, "-", ", ".join(str(c) for c in a.choices or []),
+             [" ".join(str(a.help or "").replace("%%", "%").split())]) for k, a in acts.items() if k not in known]
+    if rest:                                                   # 설명을 아직 적지 않은 새 옵션도 빠뜨리지 않는다(명령줄 도움말을 그대로 쓴다)
+        docs.append(("그 밖", rest))
+    L = ["// vupdate %s 의 run 옵션 전체 예시. 실행: .\\Invoke-VupdateJson.ps1 -Options 이 파일" % VERSION,
+         "//",
+         "// - 꼭 적는 것: package, from-vs, to-vs. 나머지는 그대로 두면 [기본]의 값으로 돈다(예시 값을 적어 둔 to-os 와 ask 는 확인해서 바꾼다).",
+         "// - null 과 \"\" 는 적지 않은 것과 같다. 값이 null 인 옵션은 [기본]에 적은 대로 정해진다.",
+         "// - 여럿을 적을 수 있는 옵션(ask, only)은 글 하나(\"…\") 또는 배열([\"…\", \"…\"])로 적는다.",
+         "// - // 로 시작하는 줄만 설명으로 본다. 값 뒤에는 // 를 붙이지 않는다. 경로는 / 를 쓰거나 \\\\ 처럼 두 번 적는다.",
+         "// - 실행 폴더의 run.json 을 -Options 로 주면 그 실행과 같은 옵션으로 다시 돈다.", "{"]
+    n, total = 0, sum(len(rows) for _g, rows in docs)
+    for g, rows in docs:
+        L += ["", "  // ===== %s =====" % g] if rows else []
+        for key, val, dflt, allow, lines in rows:
+            n += 1
+            L += ["", "  // %s" % lines[0]] + ["  //   %s" % x for x in lines[1:]]
+            L.append("  //   [기본] %s" % dflt)
+            if allow:
+                L.append("  //   [값] %s" % allow)
+            L.append("  %s: %s%s" % (json.dumps(key), json.dumps(val, ensure_ascii=False), "," if n < total else ""))
     L.append("}")
     full = os.path.join(out, "run_options.example.jsonc")
     write_text(full, "\n".join(L) + "\n")
-    mini = OrderedDict([("_설명", "최소 실행 옵션. 요청문(ask)은 실제 요청 글을 그대로 적는다. 다른 옵션은 run_options.example.jsonc 를 본다")])
-    mini.update((k, _OPT_EXAMPLES[k]) for k in ("package", "from-vs", "to-vs", "to-os", "compat-llm", "build-error-files", "ask"))
-    mini["from-db"], mini["to-db"] = "2008", "2025"
+    mini = OrderedDict([("_설명", "최소 실행 옵션. package, from-vs, to-vs 는 꼭 적는다. DB 를 쓰지 않으면 from-db, to-db 를, 요청이 없으면 ask 를 지운다. "
+                                  "적지 않은 옵션은 기본값으로 돈다(전체 목록과 기본값: run_options.example.jsonc)")])
+    mini.update(_OPT_MINI)
     small = os.path.join(out, "run_options.min.json")
     write_text(small, json.dumps(mini, ensure_ascii=False, indent=2) + "\n")
     print("예시를 만들었습니다:\n  %s (모든 옵션, 설명 주석)\n  %s (최소 실행 옵션)\n실행: .\\Invoke-VupdateJson.ps1 -Options %s" % (full, small, small))
@@ -36775,7 +36871,7 @@ def build_parser():
     r.add_argument("--dry-run", dest="dry_run", action="store_true", help="탐지까지만 수행(S0~S2)하고 보고")
     r.add_argument("--retry", help="(0.14.0) 끝난 실행 폴더(<도구 폴더>/out/<패키지 이름>/<시각>). 그 폴더의 run.json 에서 패키지와 옵션을 읽는다. 그 실행의 out/retry_list.md 에서 '- 다시: 예'로 고른 실패 주제만 sLLM 에 다시 묻는다. "
                         "결과는 새 실행 폴더(기준 폴더 이름_r1, _r2 …)에 나온다. 패키지, 환경값, 요청, 옵션은 기준 실행의 값을 쓴다"
-                        "(바꿀 수 있는 것: --max-parallel, --llm-endpoint, --fix-level, --post-check, --ask-match, --vs-path, --sdk-path. "
+                        "(바꿀 수 있는 것: --max-parallel, --llm-endpoint, --fix-level, --post-check, --ask-match, --hold-evidence-rounds, --vs-path, --sdk-path. "
                         "--fix-level 은 다시 묻는 곳에만 쓴다(설정 때문에 막힌 F6 주제는 --fix-level 3 으로 다시 묻는다). "
                         "스냅샷은 원본 패키지에서 다시 만든다(원본이 바뀌었으면 재처리하지 않는다))")
     r.add_argument("--no-compile", dest="no_compile", action="store_true",
@@ -36792,7 +36888,7 @@ def build_parser():
     r.add_argument("--compat-llm", dest="compat_llm", nargs="?", const="(값 없음)", default=None, metavar="1|2|3",
                    help="환경 호환성 항목의 처리 깊이. 위 단계는 아래 단계의 일을 모두 한다. 1: 기계적 변경만 한다(규칙의 수정과 설정 처리). "
                         "규칙이 고치지 못한 것은 수동 검토 목록에 올린다. 2: 1 에 더해, 선언을 읽어 판정하는 기계적 변환까지 한다"
-                        "(같은 함수의 char 지역 배열에 쓰는 strcpy, strcat, sprintf 를 보안 CRT 함수로. sLLM 을 쓰지 않는다). "
+                        "(크기를 확인한 char 배열에 쓰는 strcpy, strcat, sprintf 를 보안 CRT 함수로. --scope warn 이상일 때만. sLLM 을 쓰지 않는다). "
                         "3: 2 에 더해, 기계적 변경 뒤에 남은 항목을 sLLM 의 판단에 맡긴다(고치지 않으면 컴파일되지 않는 것: 없어진 gets, x64 의 SetWindowLong 등. "
                         "그리고 남은 사용 중단 경고 줄: 보안 CRT, Winsock). 3(기본, 0.16.2) 은 호출이 늘 수 있다. "
                         "(0.17.2) 3 이면 단계를 돌기 전에 sLLM 에 닿는지(주소, 키, 모델 목록 또는 짧은 채팅) 확인하고, 닿지 않으면 작업을 시작하지 않고 멈춘다(종료 코드 2). "

@@ -218,7 +218,7 @@ full_ex = open(os.path.join(ex_dir, "run_options.example.jsonc"), encoding="utf-
 check("D1. 기본 보강 횟수는 1(처음 요청 1회 + 보강 1회)", rounds_default == 1 and V.DEFAULT_SERVER["llm"]["hold_evidence_rounds"] == 1 and o0.get("hold_evidence_rounds") is None)
 check("D2. run 옵션 --hold-evidence-rounds 3 을 받음", o3.get("hold_evidence_rounds") == 3)
 check("D3. 1~5 밖(6)은 받지 않음", bad)
-check("D4. 전체 옵션 예시(run_options.example.jsonc)에 hold-evidence-rounds 와 고를 수 있는 값 1~5", '"hold-evidence-rounds": "1"' in full_ex and "고를 수 있는 값: 1, 2, 3, 4, 5" in full_ex)
+check("D4. 전체 옵션 예시(run_options.example.jsonc)에 hold-evidence-rounds 와 고를 수 있는 값 1~5", '"hold-evidence-rounds": null' in full_ex and "[기본] 1 (server.json 의 llm.hold_evidence_rounds" in full_ex and "[값] 1, 2, 3, 4, 5" in full_ex)
 srv.shutdown()
 
 check("판 0.19.5 이상", tuple(int(x) for x in V.VERSION.split(".")) >= (0, 19, 5))

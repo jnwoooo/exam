@@ -39,8 +39,8 @@
   (요청문. 형식 없이 글로 적는다. sLLM 이 의도별로 나누고 도구가 대상을 찾아 수정 요청을 보낸다. 결과는 out\ask_plan.json)
 .EXAMPLE
   .\Invoke-VersionUpdate.ps1 -Package D:\src\PKG_A -FromVs 2008 -ToVs 2022 -CompatLlm 3
-  (환경 호환성 항목의 처리 깊이. 1: 기계적 변경만(기본), 2: 1 + 선언을 읽어 판정하는 기계적 변환(지역 배열에 쓰는 보안 CRT 호출),
-   3: 2 + 기계적 변경 뒤에 남은 것을 sLLM 에. 옵션별 사용 예는 vupdate examples)
+  (환경 호환성 항목의 처리 깊이. 1: 기계적 변경만, 2: 1 + 선언을 읽어 판정하는 기계적 변환(지역 배열에 쓰는 보안 CRT 호출),
+   3(기본): 2 + 기계적 변경 뒤에 남은 것을 sLLM 에. 옵션별 사용 예는 vupdate examples)
 #>
 param(
     [string]$Package,
